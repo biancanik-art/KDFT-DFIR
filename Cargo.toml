@@ -32,7 +32,7 @@ clap = { version = "4.5", features = ["derive"] }
 codepage-strings = "1"
 disk-forensic = "0.8.6"
 encoding_rs = "=0.8.35"
-evtx = { version = "0.12.2", default-features = false }
+evtx = { version = "0.15.1", default-features = false }
 ewf = "0.2.3"
 flate2 = "=1.1.9"
 # Vendored, not crates.io: see the notice at the top of crates/ext4-vendored/src/lib.rs
@@ -54,14 +54,14 @@ positioned-io = "0.2"
 positioned-io2 = "0.3.4"
 quick-xml = "0.41"
 rayon = "1"
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "2"
 vdi = "0.2.0"
 zeroize = { version = "1.8", features = ["serde"] }
-zip = { version = "=9.0.0", default-features = false, features = ["deflate"] }
+zip = { version = "=9.0.5", default-features = false, features = ["deflate"] }
 xpress-huffman = { version = "=0.1.2", features = ["std"] }
 
 [patch.crates-io]

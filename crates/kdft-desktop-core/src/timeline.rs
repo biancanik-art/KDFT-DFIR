@@ -149,7 +149,7 @@ impl NativeTimelineService {
             "{} SELECT COUNT(*) FROM filtered_events",
             timeline_events_cte(text_search)
         );
-        let total_matching: usize = conn.query_row(
+        let total_matching = conn.query_row(
             &count_sql,
             rusqlite::named_params! {
                 ":evidence_id": query.evidence_id,
@@ -160,8 +160,10 @@ impl NativeTimelineService {
                 ":from_sort": from_sort,
                 ":to_sort": to_sort,
             },
-            |row| row.get(0),
+            |row| row.get::<_, i64>(0),
         )?;
+        let total_matching = usize::try_from(total_matching)
+            .context("timeline match count exceeds this platform's address space")?;
 
         let page_sql = format!(
             "{} SELECT page.entry_id, page.evidence_id, page.timestamp_utc,
@@ -270,7 +272,7 @@ impl NativeTimelineService {
             "{} SELECT COUNT(*) FROM filtered_events",
             timeline_events_cte(text_search)
         );
-        let total_matching: usize = tx.query_row(
+        let total_matching = tx.query_row(
             &count_sql,
             rusqlite::named_params! {
                 ":evidence_id": query.evidence_id,
@@ -281,8 +283,10 @@ impl NativeTimelineService {
                 ":from_sort": from_sort,
                 ":to_sort": to_sort,
             },
-            |row| row.get(0),
+            |row| row.get::<_, i64>(0),
         )?;
+        let total_matching = usize::try_from(total_matching)
+            .context("timeline export count exceeds this platform's address space")?;
 
         let export_sql = format!(
             "{} SELECT filtered_events.entry_id, filtered_events.evidence_id,

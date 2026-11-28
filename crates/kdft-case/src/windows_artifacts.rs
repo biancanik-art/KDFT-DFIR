@@ -554,6 +554,7 @@ struct EvtxEcmdAdapterDetails {
     records_matched_to_native: u64,
     external_only_records_added: u64,
     records_without_id: u64,
+    record_ids_out_of_range: u64,
     ambiguous_record_ids: u64,
     malformed_records: u64,
     oversized_records: u64,
@@ -579,6 +580,7 @@ impl EvtxEcmdAdapterDetails {
             records_matched_to_native: 0,
             external_only_records_added: 0,
             records_without_id: 0,
+            record_ids_out_of_range: 0,
             ambiguous_record_ids: 0,
             malformed_records: 0,
             oversized_records: 0,
@@ -2716,25 +2718,38 @@ fn persist_evtxecmd_record(
     details.fields_indexed = details
         .fields_indexed
         .saturating_add(u64::try_from(fields.len()).unwrap_or(u64::MAX));
-    let matches = if let Some(record_id) = record_id {
-        let mut statement = tx.prepare_cached(
-            "SELECT id, metadata_json
-             FROM filesystem_entries
-             WHERE json_extract(metadata_json, '$.windows_artifact_derived') = 1
-               AND CAST(json_extract(metadata_json, '$.windows_artifact_source_entry_id') AS INTEGER) = ?1
-               AND CAST(json_extract(metadata_json, '$.evtx_record_id') AS INTEGER) = ?2
-             ORDER BY id
-             LIMIT 2",
-        )?;
-        let mut rows = statement.query(params![candidate.entry_id, record_id])?;
-        let mut found = Vec::<(i64, String)>::new();
-        while let Some(row) = rows.next()? {
-            found.push((row.get(0)?, row.get(1)?));
+    let matches = match record_id {
+        Some(record_id) => match i64::try_from(record_id) {
+            Ok(record_id) => {
+                let mut statement = tx.prepare_cached(
+                    "SELECT id, metadata_json
+                     FROM filesystem_entries
+                     WHERE json_extract(metadata_json, '$.windows_artifact_derived') = 1
+                       AND CAST(json_extract(metadata_json, '$.windows_artifact_source_entry_id') AS INTEGER) = ?1
+                       AND CAST(json_extract(metadata_json, '$.evtx_record_id') AS INTEGER) = ?2
+                     ORDER BY id
+                     LIMIT 2",
+                )?;
+                let mut rows = statement.query(params![candidate.entry_id, record_id])?;
+                let mut found = Vec::<(i64, String)>::new();
+                while let Some(row) = rows.next()? {
+                    found.push((row.get(0)?, row.get(1)?));
+                }
+                found
+            }
+            Err(_) => {
+                // SQLite INTEGER values are signed 64-bit. Do not coerce an
+                // untrusted external identifier into a different value and
+                // risk enriching the wrong native record; retain it as an
+                // external-only row with an explicit adapter disclosure.
+                details.record_ids_out_of_range = details.record_ids_out_of_range.saturating_add(1);
+                Vec::new()
+            }
+        },
+        None => {
+            details.records_without_id = details.records_without_id.saturating_add(1);
+            Vec::new()
         }
-        found
-    } else {
-        details.records_without_id = details.records_without_id.saturating_add(1);
-        Vec::new()
     };
 
     if matches.len() == 1 {

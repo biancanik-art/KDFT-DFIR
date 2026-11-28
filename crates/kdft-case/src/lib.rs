@@ -76220,7 +76220,7 @@ mod tests {
         let source_db_before = sha256_hex(&fs::read(&source_path)?);
         let source_journal_before = sha256_hex(&fs::read(&source_journal)?);
         let (recovered, _guard) = open_sqlite_copy_read_only(&source_path)?;
-        assert!(!recovered.is_readonly(rusqlite::DatabaseName::Main)?);
+        assert!(!recovered.is_readonly("main")?);
         let value: String =
             recovered.query_row("SELECT value FROM recovery_test", [], |row| row.get(0))?;
         assert_eq!(value, "committed");
