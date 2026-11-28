@@ -258,6 +258,18 @@ impl NativeWorkflowService {
     }
 
     pub fn list_evidence(request: EvidenceListRequest) -> Result<EvidencePage> {
+        // Public callers may hand us an older supported case. Prepare its
+        // schema once before taking the bounded read-only snapshot.
+        kdft_case::case_info(&request.case_path)
+            .context("validating case before listing evidence")?;
+        Self::list_evidence_prepared(request)
+    }
+
+    /// Lists evidence after a caller has already opened/prepared the case.
+    ///
+    /// Desktop case-open and evidence-attach paths use this to avoid running
+    /// schema migration a second time immediately before the read-only page.
+    pub fn list_evidence_prepared(request: EvidenceListRequest) -> Result<EvidencePage> {
         let after_id = request.after_id.unwrap_or(0);
         if after_id < 0 {
             bail!("evidence cursor cannot be negative");
@@ -629,6 +641,55 @@ struct EvidenceSnapshot {
     generation: i64,
 }
 
+const EVIDENCE_LIST_SQL: &str = "SELECT e.id,
+            substr(e.source_kind, 1, 256),
+            substr(e.source_path, 1, 4096),
+            CASE WHEN length(e.source_path) > 4096 THEN 1 ELSE 0 END,
+            substr(e.display_name, 1, 1024),
+            CASE WHEN length(e.display_name) > 1024 THEN 1 ELSE 0 END,
+            e.size_bytes,
+            e.read_file_system_requested,
+            substr(e.attach_status, 1, 256),
+            substr(e.encryption_status, 1, 256),
+            substr(e.attached_at, 1, 128),
+            substr(e.indexed_at, 1, 128),
+            substr(e.notes, 1, 1024),
+            CASE WHEN length(e.notes) > 1024 THEN 1 ELSE 0 END,
+            substr(e.display_timezone, 1, 128),
+            substr((SELECT j.status FROM evidence_jobs j
+             WHERE j.case_id = e.case_id AND j.evidence_id = e.id
+               AND j.job_type = CASE WHEN e.source_kind = 'browser_history'
+                   THEN 'browser_history_import' ELSE 'filesystem_index' END
+             ORDER BY j.id DESC LIMIT 1), 1, 256),
+            substr(e.sha256_hex, 1, 128),
+            substr(e.hashed_at, 1, 128),
+            substr(e.sha256_scope, 1, 256),
+            (SELECT CASE
+                WHEN j.job_type = 'content_head_backfill' THEN
+                    CASE WHEN j.status = 'completed' THEN 1 ELSE 0 END
+                ELSE json_extract(
+                    CASE WHEN json_valid(j.parameters_json)
+                        THEN j.parameters_json ELSE '{}' END,
+                    '$.capture_content'
+                )
+             END
+             FROM evidence_jobs j
+             WHERE j.case_id = e.case_id AND j.evidence_id = e.id
+               AND j.job_type IN ('filesystem_index', 'content_head_backfill')
+               AND j.status IN (
+                   'completed', 'completed_with_diagnostics', 'truncated',
+                   'cancelled', 'failed'
+               )
+             ORDER BY j.id DESC LIMIT 1),
+            substr(e.integrity_status, 1, 64),
+            substr(e.expected_sha256, 1, 128),
+            substr(e.integrity_details_json, 1, 4096)
+     FROM evidence_sources e
+     WHERE e.attach_status <> 'superseded'
+       AND ((?3 IS NULL AND e.id > ?1) OR e.id = ?3)
+     ORDER BY e.id
+     LIMIT ?2";
+
 fn read_evidence_snapshot(
     case_path: &Path,
     after_id: i64,
@@ -636,10 +697,6 @@ fn read_evidence_snapshot(
     expected_generation: Option<i64>,
     exact_id: Option<i64>,
 ) -> Result<EvidenceSnapshot> {
-    // Open through kdft-case first so supported older cases receive the same
-    // schema migrations as every other application surface. The bounded read
-    // itself uses a fresh query-only snapshot below.
-    kdft_case::case_info(case_path).context("validating case before listing evidence")?;
     let mut conn = Connection::open_with_flags(
         case_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -668,76 +725,24 @@ fn read_evidence_snapshot(
 
     let fetch_limit = i64::from(limit) + 1;
     let items = {
-        let mut statement = tx.prepare_cached(
-            "SELECT e.id,
-                    substr(e.source_kind, 1, 256),
-                    substr(e.source_path, 1, 4096),
-                    CASE WHEN length(e.source_path) > 4096 THEN 1 ELSE 0 END,
-                    substr(e.display_name, 1, 1024),
-                    CASE WHEN length(e.display_name) > 1024 THEN 1 ELSE 0 END,
-                    e.size_bytes,
-                    e.read_file_system_requested,
-                    substr(e.attach_status, 1, 256),
-                    substr(e.encryption_status, 1, 256),
-                    substr(e.attached_at, 1, 128),
-                    substr(e.indexed_at, 1, 128),
-                    substr(e.notes, 1, 1024),
-                    CASE WHEN length(e.notes) > 1024 THEN 1 ELSE 0 END,
-                    substr(e.display_timezone, 1, 128),
-                    substr((SELECT j.status FROM evidence_jobs j
-                     WHERE j.case_id = e.case_id AND j.evidence_id = e.id
-                       AND j.job_type = CASE WHEN e.source_kind = 'browser_history'
-                           THEN 'browser_history_import' ELSE 'filesystem_index' END
-                     ORDER BY j.id DESC LIMIT 1), 1, 256),
-                    substr(e.sha256_hex, 1, 128),
-                    substr(e.hashed_at, 1, 128),
-                    substr(e.sha256_scope, 1, 256),
-                    (SELECT CASE
-                        WHEN j.job_type = 'content_head_backfill' THEN
-                            CASE WHEN j.status = 'completed' THEN 1 ELSE 0 END
-                        ELSE json_extract(
-                            CASE WHEN json_valid(j.parameters_json)
-                                THEN j.parameters_json ELSE '{}' END,
-                            '$.capture_content'
-                        )
-                     END
-                     FROM evidence_jobs j
-                     WHERE j.case_id = e.case_id AND j.evidence_id = e.id
-                       AND j.job_type IN ('filesystem_index', 'content_head_backfill')
-                       AND j.status IN (
-                           'completed', 'completed_with_diagnostics', 'truncated',
-                           'cancelled', 'failed'
-                       )
-                     ORDER BY j.id DESC LIMIT 1),
-                    EXISTS(
-                        SELECT 1 FROM filesystem_entries fe
-                        WHERE fe.case_id = e.case_id AND fe.evidence_id = e.id
-                          AND json_extract(
-                              CASE WHEN json_valid(fe.metadata_json)
-                                  THEN fe.metadata_json ELSE '{}' END,
-                              '$.virtual_filesystem'
-                          ) = 'standalone_mft_reconstruction'
-                    ),
-                    substr(e.integrity_status, 1, 64),
-                    substr(e.expected_sha256, 1, 128),
-                    substr(e.integrity_details_json, 1, 4096)
-             FROM evidence_sources e
-             WHERE e.attach_status <> 'superseded'
-               AND ((?3 IS NULL AND e.id > ?1) OR e.id = ?3)
-             ORDER BY e.id
-             LIMIT ?2",
-        )?;
+        let mut statement = tx.prepare_cached(EVIDENCE_LIST_SQL)?;
         let rows = statement.query_map(params![after_id, fetch_limit, exact_id], |row| {
+            let source_kind: String = row.get(1)?;
             let source_path: String = row.get(2)?;
             let source_path_truncated = row.get::<_, i64>(3)? != 0;
             let display_name: String = row.get(4)?;
             let display_name_truncated = row.get::<_, i64>(5)? != 0;
             let notes_preview: Option<String> = row.get(12)?;
             let notes_truncated = row.get::<_, i64>(13)? != 0;
-            let has_mft_entries = row.get::<_, i64>(20)? != 0;
+            let is_standalone_mft = !source_path_truncated
+                && !display_name_truncated
+                && kdft_case::is_standalone_mft_evidence_candidate(
+                    Path::new(&source_path),
+                    &display_name,
+                );
             Ok(EvidenceSummary {
                 id: row.get(0)?,
-                source_kind: row.get(1)?,
+                source_kind,
                 display_name,
                 display_name_truncated,
                 source_path_preview: source_path.clone(),
@@ -756,16 +761,10 @@ fn read_evidence_snapshot(
                 sha256_scope: row.get(18)?,
                 notes_preview,
                 notes_truncated,
-                is_standalone_mft: has_mft_entries
-                    || (!source_path_truncated
-                        && !display_name_truncated
-                        && kdft_case::is_standalone_mft_evidence_candidate(
-                            Path::new(&source_path),
-                            &row.get::<_, String>(4)?,
-                        )),
-                integrity_status: row.get(21)?,
-                expected_sha256: row.get(22)?,
-                integrity_details_json: row.get(23)?,
+                is_standalone_mft,
+                integrity_status: row.get(20)?,
+                expected_sha256: row.get(21)?,
+                integrity_details_json: row.get(22)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -1005,6 +1004,74 @@ mod tests {
         assert!(bounded.display_name_truncated);
         assert_eq!(bounded.notes_preview.as_deref().map(str::len), Some(1_024));
         assert!(bounded.notes_truncated);
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_list_plan_never_reads_filesystem_entries() -> Result<()> {
+        let workspace = TestWorkspace::new("evidence-plan")?;
+        let case_path = workspace.case_path();
+        NativeWorkflowService::create_case(create_request(case_path.clone()))?;
+        let conn = Connection::open(case_path)?;
+        let explain_sql = format!("EXPLAIN QUERY PLAN {EVIDENCE_LIST_SQL}");
+        let mut statement = conn.prepare(&explain_sql)?;
+        let details = statement
+            .query_map(params![0_i64, 51_i64, Option::<i64>::None], |row| {
+                row.get::<_, String>(3)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        assert!(
+            details
+                .iter()
+                .all(|detail| !detail.to_ascii_lowercase().contains("filesystem_entries")),
+            "bounded evidence list unexpectedly scans filesystem entries: {details:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn derived_mft_marker_does_not_reclassify_an_image_source() -> Result<()> {
+        let workspace = TestWorkspace::new("image-mft-marker")?;
+        let case_path = workspace.case_path();
+        NativeWorkflowService::create_case(create_request(case_path.clone()))?;
+        let image_path = workspace.root.join("ordinary-disk.img");
+        fs::write(&image_path, b"synthetic image placeholder")?;
+        let attached = NativeWorkflowService::attach_evidence(AttachEvidenceRequest {
+            case_path: case_path.clone(),
+            evidence_path: image_path,
+            kind: NativeEvidenceKind::Image,
+            read_file_system_requested: true,
+            notes: None,
+            display_timezone: None,
+            display_name: None,
+            integrity_status: None,
+            expected_sha256: None,
+            integrity_details_json: None,
+        })?;
+        let conn = Connection::open(&case_path)?;
+        conn.execute(
+            "INSERT INTO filesystem_entries(
+                 case_id, evidence_id, logical_path, name, entry_kind, metadata_json
+             ) VALUES(1, ?1, '/derived-marker', 'derived-marker', 'record', ?2)",
+            params![
+                attached.evidence_id,
+                serde_json::json!({
+                    "virtual_filesystem": "standalone_mft_reconstruction"
+                })
+                .to_string()
+            ],
+        )?;
+        drop(conn);
+
+        let page = NativeWorkflowService::list_evidence_prepared(EvidenceListRequest {
+            case_path,
+            after_id: None,
+            limit: Some(1),
+            expected_generation: None,
+        })?;
+        assert_eq!(page.items.len(), 1);
+        assert!(!page.items[0].is_standalone_mft);
         Ok(())
     }
 

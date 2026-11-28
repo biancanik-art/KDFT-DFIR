@@ -738,7 +738,27 @@ fn parse_windows_artifacts_impl(
     bitlocker_context: Option<BitLockerProcessingContext<'_>>,
     filter: Option<WindowsArtifactFilter>,
 ) -> Result<WindowsArtifactParseResult> {
-    let snapshot = candidate_snapshot(case_path, evidence_id, filter)?;
+    // Opening an existing case performs compatibility/index checks that are
+    // intentionally comprehensive and can be expensive on a multi-million-row
+    // database. Keep one coordinator connection for the whole pass instead of
+    // paying that cost once per source replacement. Source writes remain
+    // isolated in their existing short, source-scoped transactions.
+    let mut coordinator_conn = open_existing_case(case_path)?;
+    let coordinator_case_id = active_case_id(&coordinator_conn)?;
+    ensure_evidence_source(&coordinator_conn, coordinator_case_id, evidence_id)?;
+    let coordinator_actor = audit_actor(&coordinator_conn, coordinator_case_id)?;
+    let source_kind: String = coordinator_conn.query_row(
+        "SELECT source_kind FROM evidence_sources WHERE case_id = ?1 AND id = ?2",
+        params![coordinator_case_id, evidence_id],
+        |row| row.get(0),
+    )?;
+    let snapshot = candidate_snapshot_conn(
+        &coordinator_conn,
+        coordinator_case_id,
+        evidence_id,
+        source_kind == "image",
+        filter,
+    )?;
     let worker_threads = available_processing_worker_count();
     let worker_queue_capacity = worker_threads.saturating_mul(2).max(1);
     super::progress::progress_set_unit("Windows artifact sources");
@@ -788,8 +808,9 @@ fn parse_windows_artifacts_impl(
                     break;
                 }
             }
-            let page_candidates = candidate_page(
-                case_path,
+            let page_candidates = candidate_page_conn(
+                &coordinator_conn,
+                coordinator_case_id,
                 evidence_id,
                 after_entry_id,
                 max_entry_id,
@@ -1104,7 +1125,9 @@ fn parse_windows_artifacts_impl(
                                     }
 
                                     match replace_source_transaction(
-                                        case_path,
+                                        &mut coordinator_conn,
+                                        coordinator_case_id,
+                                        &coordinator_actor,
                                         &candidate,
                                         &staging_database_path,
                                         &recovery,
@@ -1186,7 +1209,9 @@ fn parse_windows_artifacts_impl(
                                                     &candidate, &error, &message,
                                                 );
                                             let _ = persist_failed_attempt(
-                                                case_path,
+                                                &mut coordinator_conn,
+                                                coordinator_case_id,
+                                                &coordinator_actor,
                                                 &candidate,
                                                 &error,
                                                 &failure_diagnostics,
@@ -1245,7 +1270,9 @@ fn parse_windows_artifacts_impl(
                                         &candidate, &error, &message,
                                     );
                                     let _ = persist_failed_attempt(
-                                        case_path,
+                                        &mut coordinator_conn,
+                                        coordinator_case_id,
+                                        &coordinator_actor,
                                         &candidate,
                                         &error,
                                         &failure_diagnostics,
@@ -1359,7 +1386,12 @@ fn parse_windows_artifacts_impl(
         result.parsed_sources,
         result.failed_sources,
     );
-    persist_pass_audit(case_path, &result)?;
+    persist_pass_audit(
+        &coordinator_conn,
+        coordinator_case_id,
+        &coordinator_actor,
+        &result,
+    )?;
     Ok(result)
 }
 
@@ -1378,22 +1410,6 @@ fn run_with_optional_progress<T>(
         Some(tracker) => super::progress::with_job_progress(tracker, operation),
         None => operation(),
     }
-}
-
-fn candidate_snapshot(
-    case_path: &Path,
-    evidence_id: i64,
-    filter: Option<WindowsArtifactFilter>,
-) -> Result<CandidateSnapshot> {
-    let conn = open_existing_case(case_path)?;
-    let case_id = active_case_id(&conn)?;
-    ensure_evidence_source(&conn, case_id, evidence_id)?;
-    let source_kind: String = conn.query_row(
-        "SELECT source_kind FROM evidence_sources WHERE case_id = ?1 AND id = ?2",
-        params![case_id, evidence_id],
-        |row| row.get(0),
-    )?;
-    candidate_snapshot_conn(&conn, case_id, evidence_id, source_kind == "image", filter)
 }
 
 fn candidate_snapshot_conn(
@@ -1474,29 +1490,6 @@ fn candidate_snapshot_conn(
         count,
         max_entry_id,
     })
-}
-
-fn candidate_page(
-    case_path: &Path,
-    evidence_id: i64,
-    after_entry_id: i64,
-    max_entry_id: i64,
-    page_size: i64,
-    reuse_committed: bool,
-    filter: Option<WindowsArtifactFilter>,
-) -> Result<Vec<WindowsArtifactCandidate>> {
-    let conn = open_existing_case(case_path)?;
-    let case_id = active_case_id(&conn)?;
-    candidate_page_conn(
-        &conn,
-        case_id,
-        evidence_id,
-        after_entry_id,
-        max_entry_id,
-        page_size,
-        reuse_committed,
-        filter,
-    )
 }
 
 fn candidate_page_conn(
@@ -1823,16 +1816,14 @@ fn parse_source_to_staging_database(
 }
 
 fn replace_source_transaction(
-    case_path: &Path,
+    conn: &mut Connection,
+    case_id: i64,
+    actor: &str,
     candidate: &WindowsArtifactCandidate,
     staging_database_path: &Path,
     recovery: &RecoverEntryResult,
     mut summary: SourceParseSummary,
 ) -> Result<SourceParseSummary> {
-    let mut conn = open_existing_case(case_path)?;
-    let case_id = active_case_id(&conn)?;
-    ensure_evidence_source(&conn, case_id, candidate.evidence_id)?;
-    let actor = audit_actor(&conn, case_id)?;
     conn.execute(
         "ATTACH DATABASE ?1 AS windows_source_stage",
         [staging_database_path.to_string_lossy().as_ref()],
@@ -1843,103 +1834,122 @@ fn replace_source_transaction(
             staging_database_path.display()
         )
     })?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (previous_entries, previous_segments) = source_derived_counts(&tx, candidate.entry_id)?;
-    delete_source_derived(&tx, case_id, candidate.evidence_id, candidate.entry_id)?;
+    let replacement_result = (|| -> Result<SourceParseSummary> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (previous_entries, previous_segments) = source_derived_counts(&tx, candidate.entry_id)?;
+        delete_source_derived(&tx, case_id, candidate.evidence_id, candidate.entry_id)?;
 
-    let (imported_entries, imported_segments) =
-        import_staged_source_rows(&tx, case_id, candidate.evidence_id, candidate.entry_id)?;
-    let expected_entries = usize::try_from(summary.derived_entries)
-        .context("Windows artifact derived entry count exceeds usize")?;
-    let expected_segments = usize::try_from(summary.text_segments)
-        .context("Windows artifact text segment count exceeds usize")?;
-    if imported_entries != expected_entries || imported_segments != expected_segments {
-        bail!(
-            "source spool import count mismatch: imported {imported_entries}/{expected_entries} derived entries and {imported_segments}/{expected_segments} text segments"
+        let (imported_entries, imported_segments) =
+            import_staged_source_rows(&tx, case_id, candidate.evidence_id, candidate.entry_id)?;
+        let expected_entries = usize::try_from(summary.derived_entries)
+            .context("Windows artifact derived entry count exceeds usize")?;
+        let expected_segments = usize::try_from(summary.text_segments)
+            .context("Windows artifact text segment count exceeds usize")?;
+        if imported_entries != expected_entries || imported_segments != expected_segments {
+            bail!(
+                "source spool import count mismatch: imported {imported_entries}/{expected_entries} derived entries and {imported_segments}/{expected_segments} text segments"
+            );
+        }
+
+        let recovery_complete =
+            recovery.status == "completed" && recovery.bytes_written == recovery.total_size;
+        if !recovery_complete {
+            summary.partial = true;
+            summary.diagnostics.push(source_diagnostic(
+                candidate.entry_id,
+                candidate.kind,
+                &candidate.source_path_exact,
+                format!(
+                    "source recovery returned status {:?} after writing {} of {} byte(s)",
+                    recovery.status, recovery.bytes_written, recovery.total_size
+                ),
+            ));
+        }
+        let details = summary
+            .details
+            .as_object_mut()
+            .context("Windows artifact source details must be a JSON object")?;
+        details.insert(
+            "source_recovery".to_string(),
+            serde_json::json!({
+                "status": recovery.status,
+                "bytes_written": recovery.bytes_written,
+                "total_size": recovery.total_size,
+                "complete": recovery_complete,
+                "source_is_deleted": candidate.is_deleted,
+            }),
         );
-    }
 
-    let recovery_complete =
-        recovery.status == "completed" && recovery.bytes_written == recovery.total_size;
-    if !recovery_complete {
-        summary.partial = true;
-        summary.diagnostics.push(source_diagnostic(
-            candidate.entry_id,
-            candidate.kind,
-            &candidate.source_path_exact,
-            format!(
-                "source recovery returned status {:?} after writing {} of {} byte(s)",
-                recovery.status, recovery.bytes_written, recovery.total_size
-            ),
-        ));
-    }
-    let details = summary
-        .details
-        .as_object_mut()
-        .context("Windows artifact source details must be a JSON object")?;
-    details.insert(
-        "source_recovery".to_string(),
-        serde_json::json!({
-            "status": recovery.status,
-            "bytes_written": recovery.bytes_written,
-            "total_size": recovery.total_size,
-            "complete": recovery_complete,
+        let committed = committed_source_metadata(candidate, &summary);
+        let updated = tx.execute(
+            "UPDATE filesystem_entries
+             SET metadata_json = json_set(
+                 metadata_json,
+                 '$.windows_artifact_parser_committed', json(?2),
+                 '$.windows_artifact_parser_last_attempt', json(?2)
+             )
+             WHERE case_id = ?3 AND evidence_id = ?4 AND id = ?1",
+            params![
+                candidate.entry_id,
+                committed.to_string(),
+                case_id,
+                candidate.evidence_id
+            ],
+        )?;
+        if updated != 1 {
+            bail!(
+                "Windows artifact source entry {} disappeared before replacement commit",
+                candidate.entry_id
+            );
+        }
+        let audit_details = serde_json::json!({
+            "parser_name": WINDOWS_ARTIFACT_PARSER_NAME,
+            "source_entry_id": candidate.entry_id,
+            "source_kind": candidate.kind,
+            "source_name_exact": candidate.name,
+            "source_logical_path_exact": candidate.logical_path,
+            "source_path_exact": candidate.source_path_exact,
             "source_is_deleted": candidate.is_deleted,
-        }),
-    );
+            "previous_derived_entries_replaced": previous_entries,
+            "previous_text_segments_replaced": previous_segments,
+            "derived_entries": summary.derived_entries,
+            "text_segments": summary.text_segments,
+            "partial": summary.partial,
+            "diagnostic_count": summary.diagnostics.total,
+            "diagnostics_omitted": summary.diagnostics.omitted,
+            "replacement_committed": true,
+        });
+        tx.execute(
+            "INSERT INTO audit_events(case_id, event_type, actor, object_type, object_id, details_json)
+             VALUES (?1, 'evidence.windows_artifact_source_replaced', ?2,
+                     'filesystem_entry', ?3, ?4)",
+            params![
+                case_id,
+                actor,
+                candidate.entry_id,
+                audit_details.to_string()
+            ],
+        )?;
+        tx.commit()?;
+        Ok(summary)
+    })();
 
-    let committed = committed_source_metadata(candidate, &summary);
-    let updated = tx.execute(
-        "UPDATE filesystem_entries
-         SET metadata_json = json_set(
-             metadata_json,
-             '$.windows_artifact_parser_committed', json(?2),
-             '$.windows_artifact_parser_last_attempt', json(?2)
-         )
-         WHERE case_id = ?3 AND evidence_id = ?4 AND id = ?1",
-        params![
-            candidate.entry_id,
-            committed.to_string(),
-            case_id,
-            candidate.evidence_id
-        ],
-    )?;
-    if updated != 1 {
-        bail!(
-            "Windows artifact source entry {} disappeared before replacement commit",
-            candidate.entry_id
-        );
+    let detach_result = conn
+        .execute_batch("DETACH DATABASE windows_source_stage")
+        .with_context(|| {
+            format!(
+                "detaching Windows artifact source spool {}",
+                staging_database_path.display()
+            )
+        });
+    match (replacement_result, detach_result) {
+        (Ok(summary), Ok(())) => Ok(summary),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(detach_error)) => Err(detach_error),
+        (Err(error), Err(detach_error)) => Err(error.context(format!(
+            "source replacement also failed to detach its private spool: {detach_error:#}"
+        ))),
     }
-    let audit_details = serde_json::json!({
-        "parser_name": WINDOWS_ARTIFACT_PARSER_NAME,
-        "source_entry_id": candidate.entry_id,
-        "source_kind": candidate.kind,
-        "source_name_exact": candidate.name,
-        "source_logical_path_exact": candidate.logical_path,
-        "source_path_exact": candidate.source_path_exact,
-        "source_is_deleted": candidate.is_deleted,
-        "previous_derived_entries_replaced": previous_entries,
-        "previous_text_segments_replaced": previous_segments,
-        "derived_entries": summary.derived_entries,
-        "text_segments": summary.text_segments,
-        "partial": summary.partial,
-        "diagnostic_count": summary.diagnostics.total,
-        "diagnostics_omitted": summary.diagnostics.omitted,
-        "replacement_committed": true,
-    });
-    tx.execute(
-        "INSERT INTO audit_events(case_id, event_type, actor, object_type, object_id, details_json)
-         VALUES (?1, 'evidence.windows_artifact_source_replaced', ?2,
-                 'filesystem_entry', ?3, ?4)",
-        params![
-            case_id,
-            actor,
-            candidate.entry_id,
-            audit_details.to_string()
-        ],
-    )?;
-    tx.commit()?;
-    Ok(summary)
 }
 
 fn import_staged_source_rows(
@@ -2711,7 +2721,7 @@ fn persist_evtxecmd_record(
             "SELECT id, metadata_json
              FROM filesystem_entries
              WHERE json_extract(metadata_json, '$.windows_artifact_derived') = 1
-               AND json_extract(metadata_json, '$.windows_artifact_source_entry_id') = ?1
+               AND CAST(json_extract(metadata_json, '$.windows_artifact_source_entry_id') AS INTEGER) = ?1
                AND CAST(json_extract(metadata_json, '$.evtx_record_id') AS INTEGER) = ?2
              ORDER BY id
              LIMIT 2",
@@ -3588,7 +3598,7 @@ fn source_derived_counts(tx: &Transaction<'_>, source_entry_id: i64) -> Result<(
     let entries: i64 = tx.query_row(
         "SELECT COUNT(*) FROM filesystem_entries
          WHERE json_extract(metadata_json, '$.windows_artifact_derived') = 1
-           AND json_extract(metadata_json, '$.windows_artifact_source_entry_id') = ?1",
+           AND CAST(json_extract(metadata_json, '$.windows_artifact_source_entry_id') AS INTEGER) = ?1",
         [source_entry_id],
         |row| row.get(0),
     )?;
@@ -3597,7 +3607,7 @@ fn source_derived_counts(tx: &Transaction<'_>, source_entry_id: i64) -> Result<(
          FROM filesystem_entry_text_segments segment
          JOIN filesystem_entries entry ON entry.id = segment.entry_id
          WHERE json_extract(entry.metadata_json, '$.windows_artifact_derived') = 1
-           AND json_extract(entry.metadata_json, '$.windows_artifact_source_entry_id') = ?1",
+           AND CAST(json_extract(entry.metadata_json, '$.windows_artifact_source_entry_id') AS INTEGER) = ?1",
         [source_entry_id],
         |row| row.get(0),
     )?;
@@ -3615,9 +3625,10 @@ fn delete_source_derived(
 ) -> Result<()> {
     tx.execute(
         "DELETE FROM filesystem_entries
+         INDEXED BY ix_filesystem_entries_windows_artifact_source
          WHERE case_id = ?1 AND evidence_id = ?2
            AND json_extract(metadata_json, '$.windows_artifact_derived') = 1
-           AND json_extract(metadata_json, '$.windows_artifact_source_entry_id') = ?3",
+           AND CAST(json_extract(metadata_json, '$.windows_artifact_source_entry_id') AS INTEGER) = ?3",
         params![case_id, evidence_id, source_entry_id],
     )?;
     Ok(())
@@ -3660,14 +3671,13 @@ fn committed_source_metadata(
 }
 
 fn persist_failed_attempt(
-    case_path: &Path,
+    conn: &mut Connection,
+    case_id: i64,
+    actor: &str,
     candidate: &WindowsArtifactCandidate,
     error: &anyhow::Error,
     diagnostics: &DiagnosticAccumulator,
 ) -> Result<()> {
-    let mut conn = open_existing_case(case_path)?;
-    let case_id = active_case_id(&conn)?;
-    let actor = audit_actor(&conn, case_id)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (previous_entries, previous_segments) = source_derived_counts(&tx, candidate.entry_id)?;
     let parser_failure_details = error
@@ -3758,10 +3768,12 @@ fn update_source_last_attempt(
     Ok(())
 }
 
-fn persist_pass_audit(case_path: &Path, result: &WindowsArtifactParseResult) -> Result<()> {
-    let conn = open_existing_case(case_path)?;
-    let case_id = active_case_id(&conn)?;
-    let actor = audit_actor(&conn, case_id)?;
+fn persist_pass_audit(
+    conn: &Connection,
+    case_id: i64,
+    actor: &str,
+    result: &WindowsArtifactParseResult,
+) -> Result<()> {
     let details = serde_json::to_string(result)
         .context("serializing Windows artifact parse result for audit")?;
     conn.execute(
@@ -4082,7 +4094,25 @@ mod tests {
                  content BLOB NOT NULL,
                  content_encoding TEXT NOT NULL,
                  PRIMARY KEY(entry_id, parser_name, segment_index)
-             );",
+             );
+              CREATE TABLE audit_events (
+                  id INTEGER PRIMARY KEY,
+                  case_id INTEGER NOT NULL,
+                  event_type TEXT NOT NULL,
+                  actor TEXT NOT NULL,
+                  object_type TEXT NOT NULL,
+                  object_id INTEGER,
+                  details_json TEXT NOT NULL,
+                  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+              );
+             CREATE INDEX ix_filesystem_entries_windows_artifact_source
+             ON filesystem_entries(
+                 CAST(json_extract(metadata_json, '$.windows_artifact_source_entry_id') AS INTEGER),
+                 id
+             )
+              WHERE json_extract(metadata_json, '$.windows_artifact_derived') = 1;
+              CREATE INDEX ix_filesystem_entries_case_evidence
+              ON filesystem_entries(case_id, evidence_id);",
         )?;
         Ok(conn)
     }
@@ -4827,15 +4857,44 @@ mod tests {
         assert_eq!(summary.derived_entries, 1);
         assert_eq!(summary.text_segments, 1);
 
-        let database_path_text = database_path.to_string_lossy().into_owned();
-        conn.execute(
-            "ATTACH DATABASE ?1 AS windows_source_stage",
-            [database_path_text],
+        let recovery = RecoverEntryResult {
+            entry_id: candidate.entry_id,
+            evidence_id: candidate.evidence_id,
+            output_path: source_path.to_string_lossy().into_owned(),
+            bytes_written: bytes.len() as u64,
+            total_size: bytes.len() as u64,
+            status: "completed".to_string(),
+        };
+        let committed = replace_source_transaction(
+            &mut conn,
+            1,
+            "test-examiner",
+            &candidate,
+            &database_path,
+            &recovery,
+            summary,
         )?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let imported = import_staged_source_rows(&tx, 1, 7, candidate.entry_id)?;
-        assert_eq!(imported, (1, 1));
-        tx.commit()?;
+        assert_eq!(committed.derived_entries, 1);
+        assert_eq!(committed.text_segments, 1);
+
+        // Reuse the same coordinator connection and schema alias for a second
+        // source-scoped replacement. This is the production performance path:
+        // the private spool must be detached after every commit so the case
+        // connection can remain open for the whole artifact pass.
+        fs::remove_file(&database_path)?;
+        let second_summary =
+            parse_source_to_staging_database(&candidate, &source_path, &database_path)?;
+        let second_committed = replace_source_transaction(
+            &mut conn,
+            1,
+            "test-examiner",
+            &candidate,
+            &database_path,
+            &recovery,
+            second_summary,
+        )?;
+        assert_eq!(second_committed.derived_entries, 1);
+        assert_eq!(second_committed.text_segments, 1);
 
         let count_tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let (derived_entries, text_segments) =
@@ -4853,8 +4912,14 @@ mod tests {
         )?;
         assert_eq!(source_path_exact, canonical);
         assert!(String::from_utf8(searchable)?.contains("link_clsid"));
+        let audit_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM audit_events
+             WHERE event_type = 'evidence.windows_artifact_source_replaced'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(audit_count, 2);
 
-        conn.execute_batch("DETACH DATABASE windows_source_stage")?;
         fs::remove_file(source_path)?;
         fs::remove_file(database_path)?;
         fs::remove_dir(directory)?;
@@ -5046,6 +5111,104 @@ mod tests {
                 ["previous_committed_results_preserved"],
             true
         );
+        Ok(())
+    }
+
+    #[test]
+    fn source_replacement_queries_use_bounded_provenance_index() -> Result<()> {
+        let mut conn = test_connection()?;
+        insert_source(
+            &conn,
+            20,
+            "/image/sample.lnk",
+            "sample.lnk",
+            serde_json::json!({"ntfs_path": "Users\\Alice\\sample.lnk"}),
+        )?;
+        let candidate = candidate(
+            20,
+            "/image/sample.lnk",
+            "sample.lnk",
+            "Users\\Alice\\sample.lnk",
+            WindowsArtifactKind::ShellLink,
+        );
+        {
+            let tx = conn.transaction()?;
+            insert_derived_entry(
+                &tx,
+                &candidate,
+                "/Windows Artifacts/20/lnk/00000000000000000001-sample.record",
+                "sample",
+                "record",
+                serde_json::json!({"artifact_kind": "windows_shell_link"}),
+                "sample target",
+            )?;
+            tx.commit()?;
+        }
+
+        let count_plan = {
+            let mut statement = conn.prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT COUNT(*) FROM filesystem_entries
+                 WHERE json_extract(metadata_json, '$.windows_artifact_derived') = 1
+                   AND CAST(json_extract(metadata_json, '$.windows_artifact_source_entry_id') AS INTEGER) = ?1",
+            )?;
+            let rows = statement
+                .query_map([20_i64], |row| row.get::<_, String>(3))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        assert!(
+            count_plan
+                .iter()
+                .any(|detail| detail.contains("ix_filesystem_entries_windows_artifact_source")),
+            "source count must use the bounded provenance index: {count_plan:?}"
+        );
+
+        let evtx_lookup_plan = {
+            let mut statement = conn.prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT id FROM filesystem_entries
+                 WHERE json_extract(metadata_json, '$.windows_artifact_derived') = 1
+                   AND CAST(json_extract(metadata_json, '$.windows_artifact_source_entry_id') AS INTEGER) = ?1
+                   AND CAST(json_extract(metadata_json, '$.evtx_record_id') AS INTEGER) = ?2
+                 ORDER BY id
+                 LIMIT 2",
+            )?;
+            let rows = statement
+                .query_map(params![20_i64, 1_i64], |row| row.get::<_, String>(3))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        assert!(
+            evtx_lookup_plan
+                .iter()
+                .any(|detail| detail.contains("ix_filesystem_entries_windows_artifact_source")),
+            "EVTX enrichment lookup must use the bounded provenance index: {evtx_lookup_plan:?}"
+        );
+
+        let delete_plan = {
+            let mut statement = conn.prepare(
+                "EXPLAIN QUERY PLAN
+                 DELETE FROM filesystem_entries
+                 INDEXED BY ix_filesystem_entries_windows_artifact_source
+                 WHERE case_id = ?1 AND evidence_id = ?2
+                   AND json_extract(metadata_json, '$.windows_artifact_derived') = 1
+                   AND CAST(json_extract(metadata_json, '$.windows_artifact_source_entry_id') AS INTEGER) = ?3",
+            )?;
+            let rows = statement
+                .query_map(params![1_i64, 7_i64, 20_i64], |row| row.get::<_, String>(3))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        assert!(
+            delete_plan
+                .iter()
+                .any(|detail| detail.contains("ix_filesystem_entries_windows_artifact_source")),
+            "source replacement delete must use the bounded provenance index: {delete_plan:?}"
+        );
+        let tx = conn.transaction()?;
+        assert_eq!(source_derived_counts(&tx, 20)?, (1, 1));
+        tx.rollback()?;
         Ok(())
     }
 

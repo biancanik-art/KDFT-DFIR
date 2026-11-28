@@ -12,6 +12,9 @@ pub enum ReportsViewAction {
     None,
     GeneratePreview,
     ExportReport(String),
+    ExportEvtxCsv { include_raw_json: bool },
+    CancelEvtxExport,
+    ExportRegistryCsv { include_raw_metadata_json: bool },
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut ReportViewState, has_case: bool) -> ReportsViewAction {
@@ -51,7 +54,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut ReportViewState, has_case: bool) -> R
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui
-                    .button(RichText::new("Generate Preview").strong())
+                    .add_enabled(
+                        !state.loading,
+                        egui::Button::new(RichText::new("Generate Preview").strong()),
+                    )
                     .on_hover_text("Load report preview and integrity check")
                     .clicked()
                 {
@@ -59,10 +65,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut ReportViewState, has_case: bool) -> R
                 }
 
                 if ui
-                    .button(
+                    .add_enabled(
+                        !state.loading,
+                        egui::Button::new(
                         RichText::new("Export Report...")
                             .strong()
                             .color(Color32::from_rgb(0, 180, 255)),
+                        ),
                     )
                     .on_hover_text("Export forensic report to disk")
                     .clicked()
@@ -72,9 +81,101 @@ pub fn show(ui: &mut egui::Ui, state: &mut ReportViewState, has_case: bool) -> R
 
                 if state.loading {
                     ui.spinner();
-                    ui.weak("Generating report data...");
+                    ui.weak(
+                        state
+                            .loading_message
+                            .as_deref()
+                            .unwrap_or("Working on report data..."),
+                    );
                 }
             });
+        });
+
+        ui.add_space(10.0);
+        ui.group(|ui| {
+            ui.strong("Parsed Artifact Datasets");
+            ui.weak(
+                "Export examiner-friendly normalized records with stable columns and a provenance manifest.",
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !state.loading,
+                        egui::Button::new(
+                        RichText::new("Export Windows Event Logs CSV...")
+                            .strong()
+                            .color(Color32::from_rgb(0, 180, 255)),
+                        ),
+                    )
+                    .on_hover_text(
+                        "AXIOM/KAPE-style normalized EVTX columns; writes CSV plus .manifest.json",
+                    )
+                    .clicked()
+                {
+                    action = ReportsViewAction::ExportEvtxCsv {
+                        include_raw_json: state.evtx_include_raw_json,
+                    };
+                }
+                ui.checkbox(
+                    &mut state.evtx_include_raw_json,
+                    "Include raw rendered JSON (larger)",
+                );
+                if state.loading {
+                    ui.spinner();
+                }
+            });
+            if let Some(rows) = state.evtx_export_rows {
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "{rows} event row(s) written to the unpublished temporary output."
+                    ));
+                    if ui
+                        .add_enabled(
+                            !state.evtx_export_cancelling,
+                            egui::Button::new(if state.evtx_export_cancelling {
+                                "Cancelling..."
+                            } else {
+                                "Cancel EVTX export"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        action = ReportsViewAction::CancelEvtxExport;
+                    }
+                });
+            }
+            ui.weak(
+                "Columns include time, Event ID/title, provider, channel, level, computer, user/SID, record/process/activity IDs, decoded named payload, source provenance, and parser status.",
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !state.loading,
+                        egui::Button::new(
+                        RichText::new("Export Windows Registry CSV...")
+                            .strong()
+                            .color(Color32::from_rgb(0, 180, 255)),
+                        ),
+                    )
+                    .on_hover_text(
+                        "Normalized Registry keys, values, and interpreted artifacts; writes CSV plus .manifest.json",
+                    )
+                    .clicked()
+                {
+                    action = ReportsViewAction::ExportRegistryCsv {
+                        include_raw_metadata_json: state.registry_include_raw_metadata_json,
+                    };
+                }
+                ui.checkbox(
+                    &mut state.registry_include_raw_metadata_json,
+                    "Include raw metadata JSON (larger)",
+                );
+            });
+            ui.weak(
+                "Columns include artifact time/type, hive and source, key/value/type/data, decoded artifact fields, LastWrite, hive-relative offsets, parser provenance, and coverage disclosures.",
+            );
         });
 
         if let Some(err) = &state.error {

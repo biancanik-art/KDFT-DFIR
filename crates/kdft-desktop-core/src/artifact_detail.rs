@@ -515,6 +515,39 @@ fn project_fields(
         ("user", "User"),
         ("username", "Username"),
         ("sid", "SID"),
+        ("evtx_event_id", "EVTX event ID"),
+        ("evtx_event_title", "EVTX forensic label"),
+        ("evtx_level", "EVTX level"),
+        ("evtx_level_code", "EVTX level code"),
+        ("evtx_provider", "EVTX provider"),
+        ("evtx_provider_guid", "EVTX provider GUID"),
+        ("evtx_channel", "EVTX channel"),
+        ("evtx_computer", "EVTX computer"),
+        ("evtx_user", "EVTX user"),
+        ("evtx_user_sid", "EVTX user SID"),
+        ("evtx_system_user_id", "EVTX system user ID"),
+        ("evtx_record_id", "EVTX record ID"),
+        ("evtx_version", "EVTX version"),
+        ("evtx_task", "EVTX task"),
+        ("evtx_opcode", "EVTX opcode"),
+        ("evtx_keywords", "EVTX keywords"),
+        ("evtx_process_id", "EVTX process ID"),
+        ("evtx_thread_id", "EVTX thread ID"),
+        ("evtx_activity_id", "EVTX activity ID"),
+        ("evtx_related_activity_id", "EVTX related activity ID"),
+        ("evtx_summary", "EVTX rendered summary"),
+        ("evtx_field_count", "EVTX named payload field count"),
+        ("evtx_source_log", "EVTX source log"),
+        ("evtx_parser", "EVTX parser"),
+        ("evtx_parser_status", "EVTX parser status"),
+        ("evtx_parser_scope", "EVTX parser scope"),
+        (
+            "evtx_message_template_resolution",
+            "EVTX message-template resolution",
+        ),
+        ("evtx_event_id_curation", "EVTX event-label policy"),
+        ("evtx_event_correlation", "EVTX correlation policy"),
+        ("evtx_rendered_json_storage", "EVTX rendered JSON storage"),
         ("registry_key_path", "Registry key path"),
         ("registry_value_name", "Registry value name"),
         ("registry_value_type", "Registry value type"),
@@ -597,6 +630,41 @@ fn project_fields(
             },
         );
     }
+
+    // Decoded EVTX payload objects are allowlisted explicitly. They are
+    // rendered into the same bounded field projection as scalar values; the
+    // Inspector never exposes the complete metadata blob or raw file bytes.
+    for (name, label) in [
+        ("evtx_fields", "EVTX named payload fields (JSON)"),
+        ("evtx_event_data", "EVTX EventData (JSON)"),
+        ("evtx_user_data", "EVTX UserData (JSON)"),
+        (
+            "evtxecmd_fields",
+            "EVTX external-adapter payload fields (JSON)",
+        ),
+    ] {
+        let Some(value) = object.get(name).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let serialized = match value {
+            Value::String(value) => value.clone(),
+            _ => serde_json::to_string(value)
+                .unwrap_or_else(|_| "<structured value could not be rendered>".to_string()),
+        };
+        let (value, value_truncated) = bound_text(&serialized);
+        push_limited(
+            output,
+            omitted,
+            MAX_ARTIFACT_DETAIL_FIELDS,
+            ArtifactDetailField {
+                name: name.to_string(),
+                label: label.to_string(),
+                value,
+                value_truncated,
+                source: format!("filesystem_entries.metadata_json.{name}"),
+            },
+        );
+    }
 }
 
 fn project_metadata_timestamps(
@@ -649,6 +717,7 @@ fn project_metadata_timestamps(
             Some("visit_time_basis"),
             Some("UTC"),
         ),
+        ("evtx_logged_utc", "EVTX event logged", None, Some("UTC")),
         (
             "download_start_utc",
             "Download start",

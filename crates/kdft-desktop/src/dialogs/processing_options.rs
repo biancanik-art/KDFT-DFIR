@@ -154,6 +154,9 @@ pub fn show(
                         state.preset = ProcessingPreset::Custom;
                     }
                 });
+                ui.add_space(4.0);
+                ui.label(state.preset.scope_summary());
+                ui.weak(state.preset.timing_disclosure());
             });
 
             ui.add_space(8.0);
@@ -179,6 +182,25 @@ pub fn show(
                         let mut g = state.groups.windows_registry;
                         if ui.checkbox(&mut g, "Windows Registry").changed() {
                             state.groups.windows_registry = g;
+                            if !g {
+                                state.groups.registry_full_tree = false;
+                            }
+                            state.preset = ProcessingPreset::Custom;
+                        }
+
+                        let mut full_tree = state.groups.registry_full_tree;
+                        let full_tree_control = ui.add_enabled(
+                            state.groups.windows_registry,
+                            egui::Checkbox::new(
+                                &mut full_tree,
+                                "  Index complete Registry tree (slow)",
+                            ),
+                        );
+                        full_tree_control.on_hover_text(
+                            "Optional deep-inspection mode. Fast triage still parses complete allocated hives for UserAssist, ShellBags, RecentDocs, RunMRU, Amcache, ShimCache, startup, and related artifacts without inserting every generic key/value row.",
+                        );
+                        if full_tree != state.groups.registry_full_tree {
+                            state.groups.registry_full_tree = full_tree;
                             state.preset = ProcessingPreset::Custom;
                         }
 

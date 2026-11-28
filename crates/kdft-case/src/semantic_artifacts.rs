@@ -288,7 +288,7 @@ pub struct SemanticCategoryCount {
 
 /// Idempotent additive migration for both new and pre-existing KDFT cases.
 pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
-    if schema_version_applied(conn, SEMANTIC_ARTIFACT_SCHEMA_VERSION)? {
+    if schema_is_current(conn)? {
         return Ok(());
     }
 
@@ -398,6 +398,10 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
         return Err(error).context("creating normalized semantic artifact storage");
     }
     Ok(())
+}
+
+pub(crate) fn schema_is_current(conn: &Connection) -> Result<bool> {
+    schema_version_applied(conn, SEMANTIC_ARTIFACT_SCHEMA_VERSION)
 }
 
 pub fn begin_parser_execution(case_path: &Path, input: NewParserExecution) -> Result<i64> {

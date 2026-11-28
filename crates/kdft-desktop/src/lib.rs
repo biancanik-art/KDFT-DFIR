@@ -105,6 +105,74 @@ mod tests {
     }
 
     #[test]
+    fn desktop_open_reconciles_an_orphaned_job_before_reading() {
+        let serial = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "kdft-open-recovery-{}-{serial}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).expect("create recovery fixture directory");
+        let path = root.join("case.kdft");
+        NativeWorkflowService::create_case(CreateCaseRequest {
+            case_path: path.clone(),
+            name: "Open Recovery Test".to_string(),
+            examiner_name: Some("Examiner".to_string()),
+            case_number: Some("OPEN-RECOVERY-1".to_string()),
+            case_type: None,
+            description: None,
+            default_export_folder: None,
+            temporary_folder: None,
+            index_folder: None,
+        })
+        .expect("create complete case");
+        let evidence_path = root.join("source.bin");
+        fs::write(&evidence_path, b"synthetic recovery evidence").expect("write evidence");
+        let attached = NativeWorkflowService::attach_evidence(AttachEvidenceRequest {
+            case_path: path.clone(),
+            evidence_path,
+            kind: NativeEvidenceKind::File,
+            read_file_system_requested: true,
+            notes: None,
+            display_timezone: None,
+            display_name: None,
+            integrity_status: None,
+            expected_sha256: None,
+            integrity_details_json: None,
+        })
+        .expect("attach evidence");
+        let connection = Connection::open(&path).expect("open recovery fixture");
+        connection
+            .execute(
+                "INSERT INTO evidence_jobs(
+                     case_id, evidence_id, job_type, status, started_at,
+                     parser_schema_version
+                 ) VALUES(1, ?1, 'filesystem_index', 'running',
+                          '2026-11-22T00:00:00Z', 'v1')",
+                [attached.evidence_id],
+            )
+            .expect("insert orphaned job");
+        let job_id = connection.last_insert_rowid();
+        drop(connection);
+
+        let opened = open_case_after_recovery(&path).expect("open fixture after recovery");
+        assert_eq!(
+            opened.path,
+            fs::canonicalize(&path).expect("canonical fixture")
+        );
+        let connection = Connection::open(&path).expect("reopen fixture");
+        let status: String = connection
+            .query_row(
+                "SELECT status FROM evidence_jobs WHERE id = ?1",
+                [job_id],
+                |row| row.get(0),
+            )
+            .expect("read recovered job status");
+        assert_eq!(status, "interrupted");
+        drop(connection);
+        fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[test]
     fn native_shell_advances_by_keyset_cursor_without_overlap() {
         let path = fixture();
         let opened = open_case(&path).expect("open fixture");
@@ -348,6 +416,38 @@ mod tests {
         assert_eq!(app.job_history.len(), 1);
         assert_eq!(app.job_history[0].id, 1);
         assert_eq!(app.job_history[0].status, ProcessingJobState::Running);
+        assert!(app.processing_history_error.is_none());
+        fs::remove_file(path).expect("remove fixture");
+    }
+
+    #[test]
+    fn opening_a_case_schedules_indexed_history_and_coverage_refresh() {
+        let path = fixture();
+        let opened = open_case(&path).expect("open fixture");
+        let mut app = KDFTDesktopApp::empty();
+        app.case_path = path.display().to_string();
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(WorkerResult::Open(Ok(opened)))
+            .expect("queue open result");
+        app.pending = Some(receiver);
+
+        app.poll_worker(&egui::Context::default());
+
+        assert!(app.opened_path.is_some());
+        assert!(
+            app.processing_history_pending.is_some(),
+            "persisted job history must be loaded on the background channel"
+        );
+        assert!(app.job_history.is_empty());
+        assert!(app.coverage_records.is_empty());
+
+        while app.processing_history_pending.is_some() {
+            std::thread::sleep(Duration::from_millis(10));
+            app.poll_processing_history_worker();
+        }
+        assert_eq!(app.job_history.len(), 1);
+        assert!(!app.coverage_records.is_empty());
         assert!(app.processing_history_error.is_none());
         fs::remove_file(path).expect("remove fixture");
     }
@@ -3066,6 +3166,9 @@ mod tests {
                     value_type: None,
                     value_preview: None,
                     key_last_written: None,
+                    registry_timestamp_utc: None,
+                    registry_source_hive: None,
+                    registry_decoded_summary: None,
                     browser_url: None,
                     visit_time_utc: None,
                     visit_origin: None,
@@ -3075,9 +3178,21 @@ mod tests {
                     originator_sync_guid_short: None,
                     originator_sync_guid_full: None,
                     originator_sync_guid_note: None,
+                    evtx_timestamp_utc: None,
+                    evtx_event_id: None,
+                    evtx_event_title: None,
+                    evtx_level: None,
+                    evtx_provider: None,
+                    evtx_channel: None,
+                    evtx_computer: None,
+                    evtx_user: None,
+                    evtx_payload_preview: None,
+                    source_entry_id: None,
+                    source_logical_path: None,
+                    source_volume_index: None,
                 }],
                 total_in_category: 1,
-                total_matching: 1,
+                total_matching: Some(1),
                 limit: 100,
                 next_cursor: None,
                 has_more: false,
@@ -3273,6 +3388,36 @@ mod tests {
         assert!(app.artifact_detail.is_none());
         assert!(!app.hex_viewer_state.active);
         assert!(app.hex_viewer_state.loaded_bytes.is_empty());
+
+        fs::remove_file(path).expect("remove fixture");
+    }
+
+    #[test]
+    fn cached_inspector_selection_clears_stale_hex_surface_before_early_return() {
+        let path = fixture();
+        let opened = open_case(&path).expect("open fixture");
+        let mut app = test_app(&path, opened);
+        let selection = ArtifactSelection {
+            entry_id: 1,
+            generation: 9,
+        };
+        app.selected_artifact = Some(selection);
+        app.artifact_detail = Some(fixture_artifact_detail(&app, 1, 9));
+        app.hex_viewer_state.active = true;
+        app.hex_viewer_state.logical_path = "/stale/source.evtx.record".to_string();
+        app.hex_viewer_state.loaded_bytes = vec![0x45, 0x6C, 0x66, 0x46];
+        app.hex_viewer_state.error = Some("stale byte-read error".to_string());
+        app.hex_viewer_origin_tab = Some(TopLevelTab::Artifacts);
+
+        app.begin_artifact_detail(egui::Context::default(), selection);
+
+        assert_eq!(app.selected_artifact, Some(selection));
+        assert!(app.artifact_detail.is_some());
+        assert!(app.artifact_pending.is_none());
+        assert!(!app.hex_viewer_state.active);
+        assert!(app.hex_viewer_state.loaded_bytes.is_empty());
+        assert!(app.hex_viewer_state.error.is_none());
+        assert!(app.hex_viewer_origin_tab.is_none());
 
         fs::remove_file(path).expect("remove fixture");
     }

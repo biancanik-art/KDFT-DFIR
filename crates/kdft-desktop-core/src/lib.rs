@@ -13,9 +13,11 @@ pub mod artifacts;
 mod bookmarks;
 pub mod browse;
 pub mod bytes;
+pub mod evtx;
 pub mod processing;
 mod protocol;
 mod read_model;
+pub mod registry;
 pub mod reports;
 pub mod search;
 pub mod timeline;
@@ -50,10 +52,14 @@ pub use bytes::{
     FolderExportReport, HashCalculationReport, IntegrityTerminalState, NativeByteService,
     RecursiveHashReport, DEFAULT_BYTE_READ_LENGTH, MAX_BOUNDED_BYTE_READ,
 };
+pub use evtx::{
+    EvtxCsvExport, EvtxCsvExportOptions, EvtxCsvExportProgress, NativeEvtxExportService,
+};
 pub use kdft_case::{
     detect_acquisition_segments, normalized_timezone, AcquisitionSegmentSet, BookmarkType,
     LiveTraversalCheckpoint,
 };
+pub use registry::{NativeRegistryExportService, RegistryCsvExport, RegistryCsvExportOptions};
 
 pub use artifact_detail::{
     MAX_ARTIFACT_DETAIL_COORDINATES, MAX_ARTIFACT_DETAIL_DIAGNOSTICS, MAX_ARTIFACT_DETAIL_FIELDS,

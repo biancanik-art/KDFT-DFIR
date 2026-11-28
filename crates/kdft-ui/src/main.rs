@@ -6785,6 +6785,18 @@ mod tests {
     }
 
     #[test]
+    fn timeline_csv_exports_every_built_date_filtered_event() {
+        assert!(INDEX_HTML.contains("id=\"exportTimelineCsv\""));
+        assert!(INDEX_HTML.contains("function exportBuiltTimelineCsv()"));
+        assert!(INDEX_HTML
+            .contains("const events = timelineDateFilteredEvents(state.timeline.events || [])"));
+        assert!(INDEX_HTML.contains(
+            "$(\"exportTimelineCsv\").addEventListener(\"click\", exportBuiltTimelineCsv)"
+        ));
+        assert!(INDEX_HTML.contains("not the current 2,000-row"));
+    }
+
+    #[test]
     fn evidence_badges_expose_terminal_processing_states() {
         let status = INDEX_HTML
             .split_once("function evidenceProcessingStatusText(item,")
@@ -12750,6 +12762,7 @@ const INDEX_HTML: &str = r###"<!doctype html>
             <div class="toolbar">
               <span id="timelineCount" class="pill">not built</span>
               <button id="buildTimeline" class="secondary">Build timeline</button>
+               <button id="exportTimelineCsv" class="ghost" disabled>Export built CSV</button>
             </div>
           </div>
           <div class="panel-body">
@@ -13018,7 +13031,7 @@ const INDEX_HTML: &str = r###"<!doctype html>
       analyzeHistory: { back: [], forward: [], applying: false },
       live: { active: false, evidenceId: null, volumes: [], dirCache: {}, expanded: new Set(), selKey: null, selected: new Map(), lastKey: null },
       idx: { evidenceId: null, dirCache: {}, dirPaging: {}, expanded: new Set(), selPath: "/" },
-      cat: { evidenceId: null, key: null, entries: [], total: null, categoryTotal: null, nextCursor: null, completeness: null, loading: false, error: "", pageSize: 1000 },
+      cat: { evidenceId: null, key: null, entries: [], total: null, totalExact: true, categoryTotal: null, nextCursor: null, completeness: null, loading: false, error: "", pageSize: 1000 },
       expandedTreePaths: new Map(),
       collapsedCategoryMains: new Set(),
       navigationCollapsed: false,
@@ -13150,7 +13163,7 @@ const INDEX_HTML: &str = r###"<!doctype html>
     }
 
     function newCategoryCache(evidenceId = null, key = "") {
-      return { evidenceId, key, entries: [], total: null, categoryTotal: null, nextCursor: null, completeness: null, loading: false, error: "", pageSize: 1000 };
+      return { evidenceId, key, entries: [], total: null, totalExact: true, categoryTotal: null, nextCursor: null, completeness: null, loading: false, error: "", pageSize: 1000 };
     }
 
     function newTimelineState() {
@@ -16578,7 +16591,7 @@ const INDEX_HTML: &str = r###"<!doctype html>
           const page = await apiGet("/api/entries/category", params);
           const pageEntries = (page.entries || []).map(normalizeCategoryEntry);
           entries.push(...pageEntries);
-          total = Number(page.total_matching ?? entries.length);
+          total = page.total_matching == null ? null : Number(page.total_matching);
           categoryTotal = Number(page.total_in_category ?? total);
           const pageGeneration = page.completeness && page.completeness.scope
             ? page.completeness.scope.case_generation
@@ -16592,14 +16605,17 @@ const INDEX_HTML: &str = r###"<!doctype html>
             break;
           }
           if (cursor) {
-            setNotice("Preparing " + categoryLabel(key) + " artifact " + format.toUpperCase() + ": " + entries.length.toLocaleString() + " / " + total.toLocaleString() + " rows...");
+            const progress = total == null
+              ? entries.length.toLocaleString() + " rows processed"
+              : entries.length.toLocaleString() + " / " + total.toLocaleString() + " rows";
+            setNotice("Preparing " + categoryLabel(key) + " artifact " + format.toUpperCase() + ": " + progress + "...");
           }
         } while (cursor);
         downloadArtifactTable(entries, format, categoryLabel(key), {
           completeness: "unknown",
           coverageNote: "All matching stored category rows were exported from one case generation; upstream source-artifact and parser coverage is not assessed by this export.",
           snapshotGeneration,
-          totalMatching: total,
+          totalMatching: total ?? entries.length,
           categoryTotal
         });
       } catch (err) {
@@ -22248,6 +22264,7 @@ const INDEX_HTML: &str = r###"<!doctype html>
       if (reset) {
         cache.entries = [];
         cache.total = null;
+        cache.totalExact = true;
         cache.categoryTotal = null;
         cache.nextCursor = null;
         cache.completeness = null;
@@ -22292,7 +22309,10 @@ const INDEX_HTML: &str = r###"<!doctype html>
             seen.add(entry.id);
           }
         });
-        cache.total = Number(data.total_matching ?? data.total_in_category ?? 0);
+        cache.totalExact = data.total_matching != null;
+        cache.total = cache.totalExact
+          ? Number(data.total_matching)
+          : cache.entries.length + (data.next_cursor ? 1 : 0);
         cache.categoryTotal = Number(data.total_in_category ?? cache.total);
         cache.nextCursor = data.next_cursor || null;
         cache.completeness = data.completeness || null;
@@ -22350,6 +22370,7 @@ const INDEX_HTML: &str = r###"<!doctype html>
         return `<div class="analysis-status">Loading category entries...</div>`;
       }
       const total = Number(cache.total || 0);
+      const totalLabel = cache.totalExact === false ? `at least ${total.toLocaleString()}` : total.toLocaleString();
       const categoryTotal = Number(cache.categoryTotal ?? total);
       const filtersActive = gridColumnFiltersActive("category", categoryGridColumns()) || dateFilterActive();
       const coverageReasons = cache.completeness && Array.isArray(cache.completeness.reasons)
@@ -22371,7 +22392,7 @@ const INDEX_HTML: &str = r###"<!doctype html>
           : "");
       const loading = cache.loading ? ` <span class="muted tiny">Loading...</span>` : "";
       const continuation = cache.nextCursor ? " Scroll for more." : "";
-      return `<div class="analysis-status">Showing ${rows.length.toLocaleString()} of ${total.toLocaleString()}${matchNote}.${coverageNote}${continuation}${loading}</div>`;
+      return `<div class="analysis-status">Showing ${rows.length.toLocaleString()} of ${totalLabel}${matchNote}.${coverageNote}${continuation}${loading}</div>`;
     }
 
     function emptyIndexedCategoryMessage(fallback = "No entries in this category.") {
@@ -22398,7 +22419,9 @@ const INDEX_HTML: &str = r###"<!doctype html>
       // it sorts in the full result set.
       const rows = cache.entries || [];
       const total = cache.total == null ? 0 : Number(cache.total);
-      $("folderTitle").textContent = selectedLabel + " | " + total.toLocaleString() + " total";
+      $("folderTitle").textContent = selectedLabel + " | "
+        + (cache.totalExact === false ? "at least " : "")
+        + total.toLocaleString() + " total";
       if (cache.error) {
         $("entryTable").innerHTML = categoryServerStatusHtml(rows, cache) + empty(cache.error);
         setCurrentEntryGrid("category", []);
@@ -24465,6 +24488,51 @@ const INDEX_HTML: &str = r###"<!doctype html>
       });
     }
 
+    function exportBuiltTimelineCsv() {
+      if (!state.data || !state.timeline.built) {
+        setNotice("Build the timeline before exporting it.", true);
+        return;
+      }
+      // Export the complete built/date-filtered set, not the current 2,000-row
+      // DOM page or a selected graph bucket.
+      const events = timelineDateFilteredEvents(state.timeline.events || []);
+      const header = [
+        "Timestamp (UTC)", "Timestamp attribute", "Entry ID", "Evidence ID",
+        "Name", "Logical path", "Category", "Artifact kind", "Entry kind",
+        "Size (bytes)", "Deleted"
+      ];
+      const lines = [header.map(csvField).join(",")];
+      events.forEach((event) => {
+        const entry = event.entry || {};
+        const metadata = entry.metadata_json || {};
+        lines.push([
+          event.timestamp || "",
+          event.attribute || "",
+          entry.id == null ? "" : entry.id,
+          entry.evidence_id == null ? "" : entry.evidence_id,
+          entry.name || logicalName(entry.logical_path || ""),
+          entry.logical_path || "",
+          entryCategoryLabel(entry),
+          metadata.artifact_kind || "",
+          entry.entry_kind || "",
+          entry.size_bytes == null ? "" : entry.size_bytes,
+          entry.is_deleted ? "true" : "false"
+        ].map(csvField).join(","));
+      });
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      const blob = new Blob(["\uFEFF" + lines.join("\r\n") + "\r\n"], {
+        type: "text/csv;charset=utf-8"
+      });
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = "kdft-timeline-" + stamp + ".csv";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(link.href);
+      setNotice("Exported " + events.length.toLocaleString() + " built timeline event(s) to CSV.");
+    }
+
     function rebuildTimelineEvents() {
       if (!state.data || !state.timeline.built) {
         return;
@@ -25380,12 +25448,16 @@ const INDEX_HTML: &str = r###"<!doctype html>
       const count = $("timelineCount");
       const summary = $("timelineSummary");
       const buildButton = $("buildTimeline");
+      const exportButton = $("exportTimelineCsv");
       if (!table || !graph || !timestampNav || !count || !summary) {
         return;
       }
       if (buildButton) {
         buildButton.disabled = Boolean(state.timeline.building);
         buildButton.textContent = state.timeline.building ? "Building..." : "Build timeline";
+      }
+      if (exportButton) {
+        exportButton.disabled = Boolean(state.timeline.building) || !state.timeline.built;
       }
       const subtitle = $("timelineSubtitle");
       if (subtitle) {
@@ -29616,6 +29688,7 @@ const INDEX_HTML: &str = r###"<!doctype html>
     $("dateFilterClear").addEventListener("click", clearDateFilter);
     $("timelineDateFilterClear").addEventListener("click", clearTimelineRange);
     $("buildTimeline").addEventListener("click", requestTimelineBuild);
+    $("exportTimelineCsv").addEventListener("click", exportBuiltTimelineCsv);
     $("toggleInspector").addEventListener("click", toggleInspectorPane);
     $("toggleLeftPane").addEventListener("click", toggleNavigationPane);
 

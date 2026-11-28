@@ -105,6 +105,78 @@ ON filesystem_entries(parent_id);
 CREATE INDEX IF NOT EXISTS ix_filesystem_entries_job
 ON filesystem_entries(discovered_by_job_id);
 
+-- Stage-3 source replacement is keyed by the canonical source entry stored in
+-- derived-row provenance. Without this partial expression index, replacing
+-- each parsed LNK/EVTX/Prefetch result scans every filesystem row in the case;
+-- on million-row images that turns one tiny artifact commit into tens of
+-- seconds. Only parser-derived rows participate, keeping the index bounded.
+CREATE INDEX IF NOT EXISTS ix_filesystem_entries_windows_artifact_source
+ON filesystem_entries(
+    CAST(json_extract(metadata_json, '$.windows_artifact_source_entry_id') AS INTEGER),
+    id
+)
+WHERE json_extract(metadata_json, '$.windows_artifact_derived') = 1;
+
+-- Artifact browsing groups and pages by classifications stored in metadata.
+-- This partial expression index keeps those reads bounded on million-row cases
+-- and is maintained incrementally while a new case is processed.
+CREATE INDEX IF NOT EXISTS ix_filesystem_entries_artifact_catalog
+ON filesystem_entries(
+    case_id,
+    evidence_id,
+    COALESCE(json_extract(metadata_json, '$.category_main'), 'Uncategorized'),
+    COALESCE(json_extract(metadata_json, '$.category_sub'), ''),
+    logical_path,
+    id
+)
+WHERE (entry_kind != 'directory'
+       OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+          IN ('registry_hive', 'registry_key'))
+  AND COALESCE(json_extract(metadata_json, '$.category_hidden'), 0) <> 1
+  AND COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+      NOT IN ('filesystem_parser_error', 'filesystem_parser_summary');
+
+-- Companion ordering for the common "all evidence" artifact scope. Keeping
+-- evidence_id out of the category/path prefix lets SQLite seek one category
+-- directly instead of scanning the whole case and building a temporary sort.
+CREATE INDEX IF NOT EXISTS ix_filesystem_entries_artifact_catalog_all
+ON filesystem_entries(
+    case_id,
+    COALESCE(json_extract(metadata_json, '$.category_main'), 'Uncategorized'),
+    COALESCE(json_extract(metadata_json, '$.category_sub'), ''),
+    logical_path,
+    id
+)
+WHERE (entry_kind != 'directory'
+       OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+          IN ('registry_hive', 'registry_key'))
+  AND COALESCE(json_extract(metadata_json, '$.category_hidden'), 0) <> 1
+  AND COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+      NOT IN ('filesystem_parser_error', 'filesystem_parser_summary');
+
+-- Unfiltered "All Indexed Items" pages sort directly by logical path. The
+-- category catalog indexes above place category expressions before the path,
+-- so SQLite otherwise scans and sorts the entire artifact projection before
+-- returning the first bounded page. These companions preserve keyset order
+-- for both evidence-scoped and all-evidence browsing.
+CREATE INDEX IF NOT EXISTS ix_filesystem_entries_artifact_path
+ON filesystem_entries(case_id, evidence_id, logical_path, id)
+WHERE (entry_kind != 'directory'
+       OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+          IN ('registry_hive', 'registry_key'))
+  AND COALESCE(json_extract(metadata_json, '$.category_hidden'), 0) <> 1
+  AND COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+      NOT IN ('filesystem_parser_error', 'filesystem_parser_summary');
+
+CREATE INDEX IF NOT EXISTS ix_filesystem_entries_artifact_path_all
+ON filesystem_entries(case_id, logical_path, id)
+WHERE (entry_kind != 'directory'
+       OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+          IN ('registry_hive', 'registry_key'))
+  AND COALESCE(json_extract(metadata_json, '$.category_hidden'), 0) <> 1
+  AND COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+      NOT IN ('filesystem_parser_error', 'filesystem_parser_summary');
+
 -- Parser-derived text is stored separately from the bounded raw-byte preview.
 -- Segment rows preserve source-entry provenance and allow complete parsed text
 -- to be searched without changing the canonical filesystem name or path.

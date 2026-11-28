@@ -29,6 +29,7 @@ const TIMELINE_CATEGORIES: &[&str] = &[
 pub enum TimelineViewAction {
     None,
     RefreshQuery,
+    ExportCsv,
     PrevPage,
     NextPage,
     InspectEntry {
@@ -183,10 +184,36 @@ pub fn show(
 
                 if state.loading {
                     ui.spinner();
-                    ui.weak("Loading timeline events...");
+                    ui.weak(
+                        state
+                            .loading_message
+                            .as_deref()
+                            .unwrap_or("Loading timeline events..."),
+                    );
+                }
+
+                if ui
+                    .add_enabled(
+                        state.total_matching > 0 && !state.loading && !state.exporting,
+                        egui::Button::new("Export all matching CSV…"),
+                    )
+                    .on_hover_text(
+                        "Streams every event matching these filters; this is not limited to the visible page.",
+                    )
+                    .clicked()
+                {
+                    action = TimelineViewAction::ExportCsv;
+                }
+                if state.exporting {
+                    ui.spinner();
+                    ui.weak("Exporting CSV...");
                 }
             });
         });
+
+        if let Some(status) = &state.export_status {
+            ui.colored_label(Color32::from_rgb(100, 210, 150), status);
+        }
 
         if let Some(err) = &state.error {
             ui.add_space(4.0);
@@ -207,9 +234,15 @@ pub fn show(
             ));
         }
 
+        // Fill the remaining central panel instead of reserving a fixed
+        // 480-pixel results strip. Keep enough room for the pagination row so
+        // large windows do not show an artificial empty lower half.
+        let results_height = (ui.available_height() - 42.0).max(160.0);
+
         // Timeline events table
         egui::ScrollArea::vertical()
-            .max_height(480.0)
+            .auto_shrink([false, false])
+            .max_height(results_height)
             .show(ui, |ui| {
                 if state.events.is_empty() {
                     if !state.loading && state.error.is_none() {

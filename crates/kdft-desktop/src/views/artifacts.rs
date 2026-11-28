@@ -4,12 +4,12 @@
 //!
 //! Provides a 3-pane examiner view:
 //! - Left: Resizable category tree structured into Filesystem Inventory vs Derived Forensic Artifacts
-//! - Center: Paginated artifact records without permanent action buttons (single click selects & loads preview; double click opens hex; right click context menu)
+//! - Center: Paginated artifact records without permanent action buttons (single click loads Inspector; double click opens a verified byte-backed source; right click exposes explicit actions)
 //! - Verifiable coverage badges reflecting real SQLite database records
 
 use crate::state::ArtifactsViewState;
 use eframe::egui::{self, Color32, RichText};
-use kdft_desktop_core::artifacts::ArtifactCategoryNode;
+use kdft_desktop_core::artifacts::{ArtifactCategoryNode, ArtifactRow};
 
 pub enum ArtifactsViewAction {
     None,
@@ -19,6 +19,7 @@ pub enum ArtifactsViewAction {
     },
     RefreshQuery,
     RefreshAll,
+    ExportEvtxCsv,
     InspectEntry {
         entry_id: i64,
         path: String,
@@ -77,7 +78,12 @@ pub fn show(
         }
         if state.loading {
             ui.spinner();
-            ui.weak("Querying database...");
+            ui.weak(
+                state
+                    .loading_message
+                    .as_deref()
+                    .unwrap_or("Querying database..."),
+            );
         }
     });
     ui.separator();
@@ -89,6 +95,9 @@ pub fn show(
         );
         ui.add_space(4.0);
     }
+
+    let selected_is_evtx = state.selected_category.as_deref() == Some("Operating System")
+        && state.selected_sub_category.as_deref() == Some("Windows EVTX records");
 
     // Left Panel: Resizable Category Tree with structural separation
     egui::Panel::left("artifacts_category_panel")
@@ -161,22 +170,41 @@ pub fn show(
         // Filter Bar
         ui.group(|ui| {
             ui.horizontal(|ui| {
-                ui.label("Filter:");
+                ui.label("Name/path contains:");
                 let text_resp = ui
                     .add(egui::TextEdit::singleline(&mut state.search_filter).desired_width(180.0));
-                ui.label("Ext:");
-                let ext_resp = ui.add(
-                    egui::TextEdit::singleline(&mut state.extension_filter).desired_width(50.0),
-                );
+                let ext_resp = if selected_is_evtx {
+                    None
+                } else {
+                    ui.label("Ext:");
+                    Some(ui.add(
+                        egui::TextEdit::singleline(&mut state.extension_filter)
+                            .desired_width(50.0),
+                    ))
+                };
 
                 let del_resp = ui.checkbox(&mut state.deleted_only, "Deleted only");
 
                 if ui.button("Search").clicked()
                     || text_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    || ext_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    || ext_resp.as_ref().is_some_and(|response| {
+                        response.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    })
                     || del_resp.changed()
                 {
                     action = ArtifactsViewAction::RefreshQuery;
+                }
+
+                if selected_is_evtx
+                    && ui
+                        .button("Export EVTX CSV...")
+                        .on_hover_text(
+                            "Export normalized event-log columns plus a provenance manifest",
+                        )
+                        .clicked()
+                {
+                    action = ArtifactsViewAction::ExportEvtxCsv;
                 }
             });
         });
@@ -194,6 +222,11 @@ pub fn show(
 
             if let Some(total) = state.total_count {
                 ui.label(format!("({total} total entries)"));
+            } else if !state.search_filter.trim().is_empty()
+                || !state.extension_filter.trim().is_empty()
+                || state.deleted_only
+            {
+                ui.weak("(exact filtered count deferred for speed)");
             }
         });
 
@@ -202,6 +235,7 @@ pub fn show(
         let is_registry = state.selected_category.as_deref() == Some("Windows Registry");
         let is_browser_visits = state.selected_category.as_deref() == Some("Web Activity")
             && state.selected_sub_category.as_deref() == Some("Visits");
+        let is_evtx = selected_is_evtx;
 
         // Paginated Records Table (No permanent Action buttons on rows)
         egui::ScrollArea::both()
@@ -218,11 +252,11 @@ pub fn show(
                         .show(ui, |ui| {
                             if is_registry {
                                 ui.strong("ID");
-                                ui.strong("Value / Item Name");
-                                ui.strong("Key Path / Location");
+                                ui.strong("Time (UTC)");
+                                ui.strong("Artifact / Value");
+                                ui.strong("Registry Key / Source Hive");
                                 ui.strong("Type");
-                                ui.strong("Data Preview");
-                                ui.strong("Last Written (UTC)");
+                                ui.strong("Decoded Value");
                             } else if is_browser_visits {
                                 ui.strong("ID");
                                 ui.strong("Visited (UTC)");
@@ -230,6 +264,13 @@ pub fn show(
                                 ui.strong("URL");
                                 ui.strong("Origin signal");
                                 ui.strong("Browser profile / Sync client");
+                            } else if is_evtx {
+                                ui.strong("ID");
+                                ui.strong("Time (UTC)");
+                                ui.strong("Event");
+                                ui.strong("Provider / Channel");
+                                ui.strong("Computer / User");
+                                ui.strong("Decoded Payload");
                             } else {
                                 ui.strong("ID");
                                 ui.strong("Name");
@@ -242,6 +283,12 @@ pub fn show(
 
                             for row in &state.current_rows {
                                 let selected = selected_entry_id == Some(row.id);
+                                let is_evtx_record = matches!(
+                                    row.artifact_kind.as_deref(),
+                                    Some("evtx_event_record" | "evtx_external_record")
+                                );
+                                let has_hex_target = artifact_has_hex_target(row);
+                                let hex_is_source = row.source_entry_id.is_some();
 
                                 let id_label = format!("#{}", row.id);
                                 let resp_id = ui.selectable_label(
@@ -251,16 +298,49 @@ pub fn show(
 
                                 let (resp_c1, resp_c2, resp_c3, resp_c4, resp_c5) = if is_registry {
                                     let item_name = row.value_name.as_deref().unwrap_or(&row.display_name);
-                                    let key_p = row.key_path.as_deref().unwrap_or(&row.logical_path);
-                                    let v_type = row.value_type.as_deref().unwrap_or(&row.entry_kind);
-                                    let preview = row.value_preview.as_deref().unwrap_or("-");
-                                    let lw = row.key_last_written.as_deref().or(row.modified_at.as_deref()).unwrap_or("-");
+                                    let source = match (
+                                        row.key_path.as_deref(),
+                                        row.registry_source_hive.as_deref(),
+                                    ) {
+                                        (Some(key), Some(hive)) => format!("{key} [{hive}]"),
+                                        (Some(key), None) => key.to_string(),
+                                        (None, Some(hive)) => hive.to_string(),
+                                        _ => row.logical_path.clone(),
+                                    };
+                                    let artifact_type = match (
+                                        row.artifact_kind.as_deref(),
+                                        row.value_type.as_deref(),
+                                    ) {
+                                        (Some(kind), Some(value_type)) => {
+                                            format!("{kind} / {value_type}")
+                                        }
+                                        (Some(kind), None) => kind.to_string(),
+                                        (None, Some(value_type)) => value_type.to_string(),
+                                        _ => row.entry_kind.clone(),
+                                    };
+                                    let preview = row
+                                        .registry_decoded_summary
+                                        .as_deref()
+                                        .or(row.value_preview.as_deref())
+                                        .unwrap_or("No decoded value");
+                                    let timestamp = row
+                                        .registry_timestamp_utc
+                                        .as_deref()
+                                        .or(row.key_last_written.as_deref())
+                                        .or(row.modified_at.as_deref())
+                                        .unwrap_or("Not recorded");
 
-                                    let r1 = ui.selectable_label(selected, item_name);
-                                    let r2 = ui.selectable_label(selected, RichText::new(key_p).monospace());
-                                    let r3 = ui.selectable_label(selected, v_type);
-                                    let r4 = ui.selectable_label(selected, RichText::new(preview).monospace());
-                                    let r5 = ui.selectable_label(selected, lw);
+                                    let r1 = ui.selectable_label(selected, timestamp);
+                                    let r2 = ui.selectable_label(selected, item_name);
+                                    let r3 = ui.selectable_label(
+                                        selected,
+                                        RichText::new(source).monospace(),
+                                    );
+                                    let r4 = ui.selectable_label(selected, artifact_type);
+                                    let r5 = ui.selectable_label(
+                                        selected,
+                                        RichText::new(preview).monospace(),
+                                    );
                                     (r1, r2, r3, r4, r5)
                                 } else if is_browser_visits {
                                     let origin = browser_origin_label(
@@ -302,6 +382,64 @@ pub fn show(
                                         .selectable_label(selected, profile_sync)
                                         .on_hover_text(sync_tooltip);
                                     (r1, r2, r3, r4, r5)
+                                } else if is_evtx {
+                                    let event = match (
+                                        row.evtx_event_id.as_deref(),
+                                        row.evtx_event_title.as_deref(),
+                                    ) {
+                                        (Some(id), Some(title)) => format!("{id} — {title}"),
+                                        (Some(id), None) => format!("Event {id}"),
+                                        _ => row.display_name.clone(),
+                                    };
+                                    let provider_channel = match (
+                                        row.evtx_provider.as_deref(),
+                                        row.evtx_channel.as_deref(),
+                                        row.evtx_level.as_deref(),
+                                    ) {
+                                        (Some(provider), Some(channel), Some(level)) => {
+                                            format!("{provider} / {channel} [{level}]")
+                                        }
+                                        (Some(provider), Some(channel), None) => {
+                                            format!("{provider} / {channel}")
+                                        }
+                                        (Some(provider), None, Some(level)) => {
+                                            format!("{provider} [{level}]")
+                                        }
+                                        (Some(provider), None, None) => provider.to_string(),
+                                        (None, Some(channel), Some(level)) => {
+                                            format!("{channel} [{level}]")
+                                        }
+                                        (None, Some(channel), None) => channel.to_string(),
+                                        _ => "Not recorded".to_string(),
+                                    };
+                                    let computer_user = match (
+                                        row.evtx_computer.as_deref(),
+                                        row.evtx_user.as_deref(),
+                                    ) {
+                                        (Some(computer), Some(user)) => {
+                                            format!("{computer} / {user}")
+                                        }
+                                        (Some(computer), None) => computer.to_string(),
+                                        (None, Some(user)) => user.to_string(),
+                                        _ => "Not recorded".to_string(),
+                                    };
+                                    let r1 = ui.selectable_label(
+                                        selected,
+                                        row.evtx_timestamp_utc.as_deref().unwrap_or("Not recorded"),
+                                    );
+                                    let r2 = ui.selectable_label(selected, event);
+                                    let r3 = ui.selectable_label(selected, provider_channel);
+                                    let r4 = ui.selectable_label(selected, computer_user);
+                                    let r5 = ui.selectable_label(
+                                        selected,
+                                        RichText::new(
+                                            row.evtx_payload_preview
+                                                .as_deref()
+                                                .unwrap_or("No named payload fields"),
+                                        )
+                                        .monospace(),
+                                    );
+                                    (r1, r2, r3, r4, r5)
                                 } else {
                                     let r1 = ui.selectable_label(selected, &row.display_name);
                                     let r2 = ui.selectable_label(selected, RichText::new(&row.logical_path).monospace());
@@ -333,22 +471,45 @@ pub fn show(
                                 }
 
                                 if any_double_clicked {
-                                    action = ArtifactsViewAction::ViewHex {
-                                        entry_id: row.id,
-                                        path: row.logical_path.clone(),
+                                    action = if is_evtx_record || !has_hex_target {
+                                        ArtifactsViewAction::InspectEntry {
+                                            entry_id: row.id,
+                                            path: row.logical_path.clone(),
+                                        }
+                                    } else {
+                                        ArtifactsViewAction::ViewHex {
+                                            entry_id: row.id,
+                                            path: row.logical_path.clone(),
+                                        }
                                     };
                                 }
 
                                 // Context menu on any cell of the row
                                 resp_c1.context_menu(|ui| {
-                                    if ui.button("Open / View").clicked() {
+                                    if ui
+                                        .button(if is_evtx_record {
+                                            "Inspect decoded event"
+                                        } else {
+                                            "Open / View"
+                                        })
+                                        .clicked()
+                                    {
                                         action = ArtifactsViewAction::InspectEntry {
                                             entry_id: row.id,
                                             path: row.logical_path.clone(),
                                         };
                                         ui.close();
                                     }
-                                    if ui.button("View Hex").clicked() {
+                                    if !is_evtx_record
+                                        && has_hex_target
+                                        && ui
+                                            .button(if hex_is_source {
+                                                "View Source Hex & ASCII"
+                                            } else {
+                                                "View Hex & ASCII"
+                                            })
+                                            .clicked()
+                                    {
                                         action = ArtifactsViewAction::ViewHex {
                                             entry_id: row.id,
                                             path: row.logical_path.clone(),
@@ -364,14 +525,32 @@ pub fn show(
                                         };
                                         ui.close();
                                     }
-                                    if ui.button("Export File...").clicked() {
+                                    if !is_evtx_record
+                                        && has_hex_target
+                                        && ui
+                                            .button(if hex_is_source {
+                                                "Export Source File..."
+                                            } else {
+                                                "Export File..."
+                                            })
+                                            .clicked()
+                                    {
                                         action = ArtifactsViewAction::ExportEntry {
                                             entry_id: row.id,
                                             path: row.logical_path.clone(),
                                         };
                                         ui.close();
                                     }
-                                    if ui.button("Calculate Hashes").clicked() {
+                                    if !is_evtx_record
+                                        && has_hex_target
+                                        && ui
+                                            .button(if hex_is_source {
+                                                "Calculate Source Hashes"
+                                            } else {
+                                                "Calculate Hashes"
+                                            })
+                                            .clicked()
+                                    {
                                         action = ArtifactsViewAction::CalculateHashes {
                                             entry_id: row.id,
                                             path: row.logical_path.clone(),
@@ -459,11 +638,22 @@ fn render_category_node(
     };
 
     if node.children.is_empty() {
-        if ui.selectable_label(is_selected, label).clicked() {
+        let response = ui.selectable_label(is_selected, label);
+        if response.clicked() {
             *action = ArtifactsViewAction::SelectCategory {
                 main: node.main_category.clone(),
                 sub: node.sub_category.clone(),
             };
+        }
+        if node.main_category == "Operating System"
+            && node.sub_category.as_deref() == Some("Windows EVTX records")
+        {
+            response.context_menu(|ui| {
+                if ui.button("Export normalized EVTX CSV...").clicked() {
+                    *action = ArtifactsViewAction::ExportEvtxCsv;
+                    ui.close();
+                }
+            });
         }
     } else {
         egui::CollapsingHeader::new(label)
@@ -503,6 +693,23 @@ fn format_bytes(bytes: Option<u64>) -> String {
         }
         None => "-".to_string(),
     }
+}
+
+/// Synthetic decoded records do not own evidence bytes.  They are eligible for
+/// hex viewing only when the parser persisted a source-entry relationship.
+/// This prevents `/Parsed Artifacts/.../*.record` JSON projections from being
+/// presented as if they were bytes from the acquired device.
+pub(crate) fn artifact_has_hex_target(row: &ArtifactRow) -> bool {
+    row.source_entry_id.is_some()
+        || (row.entry_kind != "record"
+            && !row
+                .logical_path
+                .to_ascii_lowercase()
+                .starts_with("/parsed artifacts/")
+            && !row
+                .logical_path
+                .to_ascii_lowercase()
+                .starts_with("/windows artifacts/"))
 }
 
 fn browser_origin_label(origin: Option<&str>, source: Option<&str>) -> String {

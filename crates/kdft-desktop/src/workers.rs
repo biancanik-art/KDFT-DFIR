@@ -8,9 +8,11 @@ use kdft_desktop_core::{
         ArtifactCategoryNode, ArtifactCategoryTreeSnapshot, ArtifactPageSnapshot, ArtifactRow,
     },
     bytes::BoundedByteResponse,
+    evtx::{EvtxCsvExport, EvtxCsvExportProgress},
+    registry::RegistryCsvExport,
     reports::ReportPreview,
     search::DeepSearchResultSummary,
-    timeline::TimelinePage,
+    timeline::{TimelineCsvExport, TimelinePage},
     unlock::TransientBitLockerCredential,
     ArtifactDetail, AttachEvidenceResult, BookmarkFoldersPage, BookmarkItemDetail,
     BookmarkItemsPage, BookmarksPage, BrowseDirectoryPage, CreateBookmarkFolderResult,
@@ -171,12 +173,16 @@ pub struct SearchWorkerResult {
 #[derive(Debug)]
 pub enum TimelineWorkerResult {
     Page(Result<TimelinePage, String>),
+    Export(Result<TimelineCsvExport, String>),
 }
 
 #[derive(Debug)]
 pub enum ReportWorkerResult {
     Preview(Result<ReportPreview, String>),
     Exported(Result<PathBuf, String>),
+    EvtxProgress(EvtxCsvExportProgress),
+    EvtxExported(Result<EvtxCsvExport, String>),
+    RegistryExported(Result<RegistryCsvExport, String>),
 }
 
 #[derive(Debug)]

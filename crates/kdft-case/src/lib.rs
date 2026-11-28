@@ -34,7 +34,7 @@ use notatin::parser_builder::ParserBuilder as RegistryParserBuilder;
 use ntfs::NtfsReadSeek as _;
 use rayon::prelude::*;
 use rusqlite::{
-    named_params, params, types::ValueRef, Connection, OpenFlags, OptionalExtension,
+    named_params, params, types::ValueRef, Connection, OpenFlags, OptionalExtension, ToSql,
     TransactionBehavior,
 };
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -657,6 +657,15 @@ thread_local! {
                 parse_browsers: true,
             })
         };
+
+    /// Evidence id whose base image inventory is currently being rebuilt on
+    /// this thread. Image processing is synchronous and owns one SQLite
+    /// connection, so this scoped flag lets the shared entry writer avoid
+    /// rewriting an unchanged canonical row while the replacement savepoint
+    /// is active. A TEMP seen-set records attempted logical paths for stale
+    /// row retirement without changing their stable provenance owner.
+    static IMAGE_INVENTORY_EVIDENCE_ID: std::cell::Cell<Option<i64>> =
+        const { std::cell::Cell::new(None) };
 }
 
 fn processing_profile() -> ProcessingProfile {
@@ -680,6 +689,68 @@ fn set_processing_profile(profile: ProcessingProfile) -> ProcessingProfileGuard 
         previous
     });
     ProcessingProfileGuard { previous }
+}
+
+const IMAGE_INVENTORY_SEEN_TABLE: &str = "kdft_image_inventory_seen";
+
+struct ImageInventoryScopeGuard {
+    previous_evidence_id: Option<i64>,
+}
+
+impl Drop for ImageInventoryScopeGuard {
+    fn drop(&mut self) {
+        IMAGE_INVENTORY_EVIDENCE_ID.with(|cell| cell.set(self.previous_evidence_id));
+    }
+}
+
+fn begin_image_inventory_scope(
+    conn: &Connection,
+    evidence_id: i64,
+) -> Result<ImageInventoryScopeGuard> {
+    // This table lives only on the processing connection. It is deliberately
+    // TEMP: recording millions of paths must not inflate the case WAL merely
+    // to prove which canonical source rows were seen again. FILE-backed TEMP
+    // storage keeps that set bounded by the SQLite page cache instead of
+    // retaining every path in examiner RAM. SQLite owns and removes the local
+    // temporary file when this connection closes.
+    conn.execute_batch(&format!(
+        "PRAGMA temp_store = FILE;
+         DROP TABLE IF EXISTS temp.{IMAGE_INVENTORY_SEEN_TABLE};
+         CREATE TEMP TABLE {IMAGE_INVENTORY_SEEN_TABLE} (
+             logical_path TEXT PRIMARY KEY
+         ) WITHOUT ROWID;"
+    ))
+    .context("starting bounded image-inventory seen set")?;
+    let previous_evidence_id = IMAGE_INVENTORY_EVIDENCE_ID.with(|cell| {
+        let previous = cell.get();
+        cell.set(Some(evidence_id));
+        previous
+    });
+    Ok(ImageInventoryScopeGuard {
+        previous_evidence_id,
+    })
+}
+
+fn image_inventory_scope_matches(evidence_id: i64) -> bool {
+    IMAGE_INVENTORY_EVIDENCE_ID.with(|cell| cell.get() == Some(evidence_id))
+}
+
+fn record_image_inventory_path(
+    conn: &Connection,
+    evidence_id: i64,
+    logical_path: &str,
+) -> Result<bool> {
+    if !image_inventory_scope_matches(evidence_id) {
+        return Ok(false);
+    }
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO temp.{IMAGE_INVENTORY_SEEN_TABLE}(logical_path) VALUES (?1)"
+        ),
+        params![logical_path],
+    )
+    .with_context(|| format!("recording image-inventory path {logical_path}"))?;
+    Ok(true)
 }
 
 #[derive(Debug, Serialize)]
@@ -10451,9 +10522,12 @@ fn unlimited_if_zero(max_entries: usize) -> usize {
 }
 
 /// Returns the number of currently published rows only when at least one row
-/// belongs to a filesystem-index job that is provably complete. The row/job
-/// join prevents an older completed job from blessing a newer partial
-/// replacement that has already removed every row from that generation.
+/// belongs to a filesystem inventory generation that is provably complete.
+/// The desktop coordinator owns that inventory through a `forensic_analysis`
+/// master job, while direct indexing uses `filesystem_index`; both are valid
+/// publication owners. The row/job join prevents an older completed job from
+/// blessing a newer partial replacement that removed every row from that
+/// generation.
 fn complete_image_snapshot_entry_count(
     conn: &Connection,
     case_id: i64,
@@ -10475,7 +10549,7 @@ fn complete_image_snapshot_entry_count(
                     AND es.indexed_at IS NOT NULL
                     AND j.case_id = ?1
                     AND j.evidence_id = ?2
-                    AND j.job_type = 'filesystem_index'
+                    AND j.job_type IN ('filesystem_index', 'forensic_analysis')
                     AND (
                         json_extract(j.parameters_json, '$.canonical_generation_complete') = 1
                         OR (
@@ -18558,6 +18632,85 @@ pub(crate) fn recover_filesystem_entry_in_session_bounded(
     }
     let indexed_entry = read_entry_for_bytes(&session.conn, session.case_id, options.entry_id)?;
 
+    // Files whose complete logical content fits inside the canonical Stage-1
+    // capture need no second random read from a compressed evidence image.
+    // Equality with the filesystem-declared size is required: a mere prefix is
+    // never promoted to a complete source. This is especially important for
+    // small LNK files, where reopening two NTFS attributes through EWF can cost
+    // seconds even though all bytes are already persisted in the local case.
+    let immutable_image_file_capture = indexed_entry.source_kind == "image"
+        && indexed_entry.entry_kind == "file"
+        && indexed_entry.metadata_json["filesystem_parser"].is_string()
+        && indexed_entry.metadata_json["windows_artifact_derived"].as_i64() != Some(1);
+    if immutable_image_file_capture {
+        if let (Some(content_head), Some(total_size)) = (
+            indexed_entry.content_head.as_deref(),
+            indexed_entry
+                .size_bytes
+                .and_then(|value| u64::try_from(value).ok()),
+        ) {
+            if u64::try_from(content_head.len()).ok() == Some(total_size)
+                && bounds
+                    .max_bytes
+                    .is_none_or(|max_bytes| total_size <= max_bytes)
+            {
+                if let Some(tracker) = progress::active_job_progress() {
+                    if tracker.is_cancellation_requested() {
+                        bail!("recovery cancelled by request");
+                    }
+                }
+                if bounds
+                    .deadline
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                {
+                    bail!(
+                        "recovery deadline elapsed before the complete captured source could be published"
+                    );
+                }
+                if let Some(parent) = options
+                    .output_path
+                    .parent()
+                    .filter(|path| !path.as_os_str().is_empty())
+                {
+                    fs::create_dir_all(parent).with_context(|| {
+                        format!("creating recovery directory {}", parent.display())
+                    })?;
+                }
+                let mut output = AtomicOutput::create(&options.output_path).with_context(|| {
+                    format!(
+                        "creating recovered output {}",
+                        options.output_path.display()
+                    )
+                })?;
+                output.write_all(content_head).with_context(|| {
+                    format!(
+                        "writing complete captured source {}",
+                        indexed_entry.logical_path
+                    )
+                })?;
+                output.commit().with_context(|| {
+                    format!(
+                        "publishing recovered output {}",
+                        options.output_path.display()
+                    )
+                })?;
+                progress::progress_recovery_io(total_size, 0);
+                return Ok(RecoverEntryResult {
+                    entry_id: indexed_entry.entry_id,
+                    evidence_id: indexed_entry.evidence_id,
+                    output_path: options.output_path.to_string_lossy().into_owned(),
+                    bytes_written: total_size,
+                    total_size,
+                    status: if indexed_entry.is_deleted {
+                        deleted_recovery_output_status(&indexed_entry).to_string()
+                    } else {
+                        "completed".to_string()
+                    },
+                });
+            }
+        }
+    }
+
     if indexed_entry.source_kind == "image"
         && indexed_entry.metadata_json["filesystem_parser"].as_str() == Some("ntfs")
         && !is_ntfs_unallocated_entry(&indexed_entry)
@@ -20310,7 +20463,10 @@ pub struct CategoryEntryCursor {
 pub struct CategoryEntryPage {
     pub entries: Vec<FilesystemEntry>,
     pub total_in_category: i64,
-    pub total_matching: i64,
+    /// Exact matching-row count when it is cheap to obtain. Interactive
+    /// substring/date filters deliberately defer this full-set scan so the
+    /// first bounded page can be shown promptly on million-row cases.
+    pub total_matching: Option<i64>,
     pub limit: usize,
     pub offset: usize,
     pub next_cursor: Option<CategoryEntryCursor>,
@@ -20337,7 +20493,7 @@ fn category_entry_page_completeness(
     requested_offset: usize,
     effective_offset: usize,
     total_in_category: i64,
-    total_matching: i64,
+    total_matching: Option<i64>,
     emitted: usize,
     has_more: bool,
     next_cursor: Option<&CategoryEntryCursor>,
@@ -20350,16 +20506,20 @@ fn category_entry_page_completeness(
 
     let total_in_category = u64::try_from(total_in_category)
         .context("category row count cannot be represented as an unsigned count")?;
-    let total_matching = u64::try_from(total_matching)
+    let total_matching = total_matching
+        .map(u64::try_from)
+        .transpose()
         .context("matching category row count cannot be represented as an unsigned count")?;
     let emitted = u64::try_from(emitted)
         .context("emitted category row count cannot be represented as an unsigned count")?;
-    let output_omitted = total_matching.saturating_sub(emitted);
+    let output_omitted = total_matching
+        .map(|matching| matching.saturating_sub(emitted))
+        .unwrap_or(0);
     let known_later_omitted = if after.is_none() {
         let page_end = u64::try_from(effective_offset)
             .unwrap_or(u64::MAX)
             .saturating_add(emitted);
-        Some(total_matching.saturating_sub(page_end))
+        total_matching.map(|matching| matching.saturating_sub(page_end))
     } else {
         None
     };
@@ -20380,6 +20540,21 @@ fn category_entry_page_completeness(
             "unassessed_layer": "source_artifact_and_parser_coverage"
         }),
     }];
+
+    if total_matching.is_none() {
+        reasons.push(CompletenessReason {
+            kind: CompletenessReasonKind::LegacyUnknown,
+            code: "interactive_matching_count_deferred".to_string(),
+            message: "The exact filtered-row count was deferred so the first bounded page could be returned without a full category scan.".to_string(),
+            retryable: false,
+            affected_input_count: None,
+            affected_output_count: None,
+            details: serde_json::json!({
+                "count_state": "deferred",
+                "reason": "interactive_filter_performance"
+            }),
+        });
+    }
 
     if has_more {
         reasons.push(CompletenessReason {
@@ -20452,7 +20627,7 @@ fn category_entry_page_completeness(
             snapshot_generation: case_generation.clone(),
             remaining_estimate: known_later_omitted,
         }
-    } else if output_omitted > 0 {
+    } else if output_omitted > 0 || effective_offset > 0 || after.is_some() {
         // The only omitted rows are from an earlier offset/keyset window. A
         // restart is the truthful way to retrieve the complete stored set.
         ResultContinuation::Restart
@@ -20460,7 +20635,7 @@ fn category_entry_page_completeness(
         ResultContinuation::None
     };
 
-    let status = if output_omitted > 0 {
+    let status = if output_omitted > 0 || has_more || effective_offset > 0 || after.is_some() {
         ResultCompletenessStatus::Truncated
     } else {
         ResultCompletenessStatus::Unknown
@@ -20474,7 +20649,7 @@ fn category_entry_page_completeness(
             input_skipped: 0,
             input_failed: 0,
             output_unit: "entry".to_string(),
-            output_matched: Some(total_matching),
+            output_matched: total_matching,
             output_emitted: emitted,
             output_omitted,
         },
@@ -20668,22 +20843,45 @@ pub fn list_entries_by_category_filtered(
     let after_path = after.map(|cursor| cursor.logical_path.as_str());
     let after_id = after.map(|cursor| cursor.id);
 
+    // Keep category/evidence predicates structurally exact instead of hiding
+    // them behind `(? IS NULL OR ...)`. SQLite can then seek the persisted
+    // artifact-catalog expression index rather than scanning every row.
+    let mut category_predicate = String::from(
+        "case_id = :case_id
+         AND (entry_kind != 'directory' OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '') IN ('registry_hive', 'registry_key'))
+         AND COALESCE(json_extract(metadata_json, '$.category_hidden'), 0) <> 1
+         AND COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+             NOT IN ('filesystem_parser_error', 'filesystem_parser_summary')",
+    );
+    if evidence_id.is_some() {
+        category_predicate.push_str(" AND evidence_id = :evidence_id");
+    }
+    if !category_main.is_empty() {
+        category_predicate.push_str(
+            " AND COALESCE(json_extract(metadata_json, '$.category_main'), 'Uncategorized') = :category_main",
+        );
+    }
+    if category_sub.is_some() {
+        category_predicate.push_str(
+            " AND COALESCE(json_extract(metadata_json, '$.category_sub'), '') = :category_sub",
+        );
+    }
+    let mut category_params: Vec<(&str, &dyn ToSql)> = vec![(":case_id", &case_id)];
+    if evidence_id.is_some() {
+        category_params.push((":evidence_id", &evidence_id));
+    }
+    if !category_main.is_empty() {
+        category_params.push((":category_main", &category_main));
+    }
+    if category_sub.is_some() {
+        category_params.push((":category_sub", &category_sub));
+    }
+    let total_in_category_sql =
+        format!("SELECT COUNT(*) FROM filesystem_entries WHERE {category_predicate}");
     let total_in_category: i64 = tx
-        .query_row(
-            "SELECT COUNT(*)
-             FROM filesystem_entries
-             WHERE case_id = ?1
-               AND (?2 IS NULL OR evidence_id = ?2)
-                AND (entry_kind != 'directory' OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '') IN ('registry_hive', 'registry_key'))
-                AND COALESCE(json_extract(metadata_json, '$.category_hidden'), 0) <> 1
-                AND COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
-                    NOT IN ('filesystem_parser_error', 'filesystem_parser_summary')
-
-               AND (?3 = '' OR COALESCE(json_extract(metadata_json, '$.category_main'), 'Uncategorized') = ?3)
-               AND (?4 IS NULL OR COALESCE(json_extract(metadata_json, '$.category_sub'), '') = ?4)",
-            params![case_id, evidence_id, category_main, category_sub],
-            |row| row.get(0),
-        )
+        .query_row(&total_in_category_sql, &category_params[..], |row| {
+            row.get(0)
+        })
         .context("counting entries in category")?;
 
     let filtered_predicate = format!(
@@ -20705,55 +20903,23 @@ pub fn list_entries_by_category_filtered(
         date_range = timeline_time_range_sql_clause()
     );
 
-    let filtered_count_sql = format!(
-        "SELECT COUNT(*)
-         FROM filesystem_entries
-         WHERE case_id = :case_id
-           AND (:evidence_id IS NULL OR evidence_id = :evidence_id)
-           AND (entry_kind != 'directory' OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '') IN ('registry_hive', 'registry_key'))
-           AND COALESCE(json_extract(metadata_json, '$.category_hidden'), 0) <> 1
-           AND COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
-               NOT IN ('filesystem_parser_error', 'filesystem_parser_summary')
-
-           AND (:category_main = '' OR COALESCE(json_extract(metadata_json, '$.category_main'), 'Uncategorized') = :category_main)
-           AND (:category_sub IS NULL OR COALESCE(json_extract(metadata_json, '$.category_sub'), '') = :category_sub)
-           {filtered_predicate}"
-    );
-    let total_matching: i64 = tx
-        .query_row(
-            &filtered_count_sql,
-            named_params! {
-                ":case_id": case_id,
-                ":evidence_id": evidence_id,
-                ":category_main": category_main,
-                ":category_sub": category_sub,
-                ":name_filter": name_filter,
-                ":name_filter_norm": name_filter_norm,
-                ":extension_filter": extension_filter,
-                ":type_filter": type_filter,
-                ":flags_filter": flags_filter,
-                ":sha256_filter": sha256_filter,
-                ":date_active": date_active,
-                ":from": from_utc,
-                ":to": to_utc,
-            },
-            |row| row.get(0),
-        )
-        .context("counting filtered entries in category")?;
+    let filters_active = !name_filter.is_empty()
+        || !extension_filter.is_empty()
+        || !type_filter.is_empty()
+        || !flags_filter.is_empty()
+        || !sha256_filter.is_empty()
+        || date_active != 0;
+    // Exact COUNT(*) with contains/date filters repeats the most expensive
+    // scan before a single result can be displayed. The page and continuation
+    // cursor prove whether more rows exist; exact filtered totals belong to an
+    // explicit export/report operation, not the interactive critical path.
+    let total_matching = (!filters_active).then_some(total_in_category);
 
     let page_sql = format!(
         "SELECT id, case_id, evidence_id, parent_id, logical_path, name, entry_kind,
                 size_bytes, is_deleted, metadata_json, discovered_by_job_id
          FROM filesystem_entries
-         WHERE case_id = :case_id
-           AND (:evidence_id IS NULL OR evidence_id = :evidence_id)
-           AND (entry_kind != 'directory' OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '') IN ('registry_hive', 'registry_key'))
-           AND COALESCE(json_extract(metadata_json, '$.category_hidden'), 0) <> 1
-           AND COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
-               NOT IN ('filesystem_parser_error', 'filesystem_parser_summary')
-
-           AND (:category_main = '' OR COALESCE(json_extract(metadata_json, '$.category_main'), 'Uncategorized') = :category_main)
-           AND (:category_sub IS NULL OR COALESCE(json_extract(metadata_json, '$.category_sub'), '') = :category_sub)
+         WHERE {category_predicate}
            {filtered_predicate}
            AND (:after_path IS NULL
                 OR logical_path > :after_path
@@ -20761,43 +20927,38 @@ pub fn list_entries_by_category_filtered(
          ORDER BY logical_path, id
          LIMIT :fetch_limit OFFSET :offset"
     );
+    let mut page_params = category_params;
+    page_params.extend_from_slice(&[
+        (":name_filter", &name_filter as &dyn ToSql),
+        (":name_filter_norm", &name_filter_norm as &dyn ToSql),
+        (":extension_filter", &extension_filter as &dyn ToSql),
+        (":type_filter", &type_filter as &dyn ToSql),
+        (":flags_filter", &flags_filter as &dyn ToSql),
+        (":sha256_filter", &sha256_filter as &dyn ToSql),
+        (":date_active", &date_active as &dyn ToSql),
+        (":from", &from_utc as &dyn ToSql),
+        (":to", &to_utc as &dyn ToSql),
+        (":after_path", &after_path as &dyn ToSql),
+        (":after_id", &after_id as &dyn ToSql),
+        (":fetch_limit", &fetch_limit as &dyn ToSql),
+        (":offset", &offset_i64 as &dyn ToSql),
+    ]);
     let mut stmt = tx.prepare(&page_sql)?;
-    let rows = stmt.query_map(
-        named_params! {
-            ":case_id": case_id,
-            ":evidence_id": evidence_id,
-            ":category_main": category_main,
-            ":category_sub": category_sub,
-            ":name_filter": name_filter,
-            ":name_filter_norm": name_filter_norm,
-            ":extension_filter": extension_filter,
-            ":type_filter": type_filter,
-            ":flags_filter": flags_filter,
-            ":sha256_filter": sha256_filter,
-            ":date_active": date_active,
-            ":from": from_utc,
-            ":to": to_utc,
-            ":after_path": after_path,
-            ":after_id": after_id,
-            ":fetch_limit": fetch_limit,
-            ":offset": offset_i64,
-        },
-        |row| {
-            Ok(RawFilesystemEntry {
-                id: row.get(0)?,
-                case_id: row.get(1)?,
-                evidence_id: row.get(2)?,
-                parent_id: row.get(3)?,
-                logical_path: row.get(4)?,
-                name: row.get(5)?,
-                entry_kind: row.get(6)?,
-                size_bytes: row.get(7)?,
-                is_deleted: row.get::<_, i64>(8)? != 0,
-                metadata_json: row.get(9)?,
-                discovered_by_job_id: row.get(10)?,
-            })
-        },
-    )?;
+    let rows = stmt.query_map(&page_params[..], |row| {
+        Ok(RawFilesystemEntry {
+            id: row.get(0)?,
+            case_id: row.get(1)?,
+            evidence_id: row.get(2)?,
+            parent_id: row.get(3)?,
+            logical_path: row.get(4)?,
+            name: row.get(5)?,
+            entry_kind: row.get(6)?,
+            size_bytes: row.get(7)?,
+            is_deleted: row.get::<_, i64>(8)? != 0,
+            metadata_json: row.get(9)?,
+            discovered_by_job_id: row.get(10)?,
+        })
+    })?;
     let mut entries = rows
         .collect::<std::result::Result<Vec<_>, _>>()
         .context("listing entries by category")?
@@ -21795,6 +21956,7 @@ struct EntryForBytes {
     entry_kind: String,
     size_bytes: Option<i64>,
     is_deleted: bool,
+    content_head: Option<Vec<u8>>,
     metadata_json: serde_json::Value,
     source_kind: String,
     source_path: String,
@@ -22026,6 +22188,7 @@ struct RawEntryForBytes {
     entry_kind: String,
     size_bytes: Option<i64>,
     is_deleted: bool,
+    content_head: Option<Vec<u8>>,
     metadata_json: String,
     source_kind: String,
     source_path: String,
@@ -22126,7 +22289,7 @@ fn read_entry_for_bytes(conn: &Connection, case_id: i64, entry_id: i64) -> Resul
     let raw = conn
         .query_row(
             "SELECT fe.id, fe.evidence_id, fe.logical_path, fe.entry_kind,
-                fe.size_bytes, fe.is_deleted, fe.metadata_json,
+                fe.size_bytes, fe.is_deleted, fe.content_head, fe.metadata_json,
                 es.source_kind, es.source_path
          FROM filesystem_entries fe
          JOIN evidence_sources es ON es.id = fe.evidence_id
@@ -22140,9 +22303,10 @@ fn read_entry_for_bytes(conn: &Connection, case_id: i64, entry_id: i64) -> Resul
                     entry_kind: row.get(3)?,
                     size_bytes: row.get(4)?,
                     is_deleted: row.get::<_, i64>(5)? != 0,
-                    metadata_json: row.get(6)?,
-                    source_kind: row.get(7)?,
-                    source_path: row.get(8)?,
+                    content_head: row.get(6)?,
+                    metadata_json: row.get(7)?,
+                    source_kind: row.get(8)?,
+                    source_path: row.get(9)?,
                 })
             },
         )
@@ -22161,6 +22325,7 @@ fn read_entry_for_bytes(conn: &Connection, case_id: i64, entry_id: i64) -> Resul
         entry_kind: raw.entry_kind,
         size_bytes: raw.size_bytes,
         is_deleted: raw.is_deleted,
+        content_head: raw.content_head,
         metadata_json,
         source_kind: raw.source_kind,
         source_path: raw.source_path,
@@ -33925,6 +34090,45 @@ fn bitlocker_ntfs_inventory_started(indexed_before: usize, indexed_after: usize)
     indexed_after > indexed_before
 }
 
+/// Rows produced by processors after (or alongside) the base filesystem walk
+/// are independently replaceable datasets.  A new inventory generation must
+/// not erase them before their owning processor has successfully published a
+/// replacement.  Keeping the source rows in place while the new walk upserts
+/// them also preserves stable `source_entry_id` coordinates for those derived
+/// records.
+const IMAGE_DERIVED_GENERATION_PREDICATE: &str = r#"
+    json_valid(metadata_json) = 1 AND (
+        COALESCE(json_extract(metadata_json, '$.derived_artifact'), 0) = 1
+        OR COALESCE(json_extract(metadata_json, '$.windows_artifact_derived'), 0) = 1
+        OR COALESCE(json_extract(metadata_json, '$.windows_registry_derived'), 0) = 1
+        OR COALESCE(json_extract(metadata_json, '$.srum_derived'), 0) = 1
+        OR json_type(metadata_json, '$.browser_derivation_key') IS NOT NULL
+        OR json_type(metadata_json, '$.identity_generation_id') IS NOT NULL
+        OR json_type(metadata_json, '$.archive_derived_from_entry_id') IS NOT NULL
+        OR json_type(metadata_json, '$.derived_from_entry_id') IS NOT NULL
+        OR json_type(metadata_json, '$.email_source_entry_id') IS NOT NULL
+        OR json_type(metadata_json, '$.carve_generation_id') IS NOT NULL
+    )
+"#;
+
+fn delete_stale_image_inventory_rows(
+    conn: &Connection,
+    case_id: i64,
+    evidence_id: i64,
+) -> Result<usize> {
+    let sql = format!(
+        "DELETE FROM filesystem_entries
+         WHERE case_id = ?1 AND evidence_id = ?2
+           AND NOT EXISTS (
+               SELECT 1 FROM temp.{IMAGE_INVENTORY_SEEN_TABLE} AS seen
+               WHERE seen.logical_path = filesystem_entries.logical_path
+           )
+           AND NOT ({IMAGE_DERIVED_GENERATION_PREDICATE})"
+    );
+    conn.execute(&sql, params![case_id, evidence_id])
+        .context("retiring stale base filesystem inventory rows")
+}
+
 fn process_image_evidence(
     conn: &Connection,
     case_id: i64,
@@ -33934,6 +34138,7 @@ fn process_image_evidence(
     mut bitlocker_ctx: Option<BitLockerProcessingContext<'_>>,
     targets: Option<&[VolumeTarget]>,
 ) -> Result<(usize, bool)> {
+    let _inventory_scope = begin_image_inventory_scope(conn, evidence.id)?;
     let path = PathBuf::from(&evidence.source_path);
     progress::progress_current(evidence.source_path.clone());
     if !path.is_file() {
@@ -33950,13 +34155,13 @@ fn process_image_evidence(
     let mut indexed = 0_usize;
     let mut truncated = false;
 
-    // Check cancellation before the destructive snapshot replacement so a
-    // prior completed generation is never touched by a cancelled run.
+    // Check cancellation before beginning the replacement attempt.  Existing
+    // source rows are deliberately upserted in place instead of being deleted
+    // up front: their stable ids are forensic coordinates used by browser,
+    // Registry, event-log, identity, archive, and email derivations.  Stale
+    // base rows are retired only after a complete walk; every derived dataset
+    // remains visible until its own processor commits a replacement.
     progress::check_cancellation()?;
-    conn.execute(
-        "DELETE FROM filesystem_entries WHERE case_id = ?1 AND evidence_id = ?2",
-        params![case_id, evidence.id],
-    )?;
 
     let mut container_metadata = serde_json::json!({
         "artifact_kind": "disk_image_container",
@@ -34847,6 +35052,11 @@ fn process_image_evidence(
             "BitLocker processing volume index {} did not identify a detected locked BitLocker partition",
             context.volume_index
         );
+    }
+
+    if !truncated {
+        progress::check_cancellation()?;
+        delete_stale_image_inventory_rows(conn, case_id, evidence.id)?;
     }
 
     Ok((indexed, truncated))
@@ -50554,6 +50764,8 @@ fn upsert_filesystem_entry_with_deleted(
     job_id: i64,
     content_head: Option<&[u8]>,
 ) -> Result<()> {
+    let preserve_unchanged_image_inventory_owner =
+        record_image_inventory_path(conn, evidence_id, logical_path)?;
     let mut metadata_value = serde_json::from_str::<serde_json::Value>(metadata_json)
         .with_context(|| format!("parsing metadata while indexing {logical_path}"))?;
     let pending_email_segments = metadata_value
@@ -50629,7 +50841,14 @@ fn upsert_filesystem_entry_with_deleted(
              is_deleted = excluded.is_deleted,
              metadata_json = excluded.metadata_json,
              discovered_by_job_id = excluded.discovered_by_job_id,
-             content_head = excluded.content_head",
+             content_head = excluded.content_head
+         WHERE filesystem_entries.name IS NOT excluded.name
+            OR filesystem_entries.entry_kind IS NOT excluded.entry_kind
+            OR filesystem_entries.size_bytes IS NOT excluded.size_bytes
+            OR filesystem_entries.is_deleted IS NOT excluded.is_deleted
+            OR filesystem_entries.metadata_json IS NOT excluded.metadata_json
+            OR filesystem_entries.content_head IS NOT excluded.content_head
+            OR (?11 = 0 AND filesystem_entries.discovered_by_job_id IS NOT excluded.discovered_by_job_id)",
             params![
                 case_id,
                 evidence_id,
@@ -50641,6 +50860,11 @@ fn upsert_filesystem_entry_with_deleted(
                 metadata_json,
                 job_id,
                 content_head,
+                if preserve_unchanged_image_inventory_owner {
+                    1
+                } else {
+                    0
+                },
             ],
         )
         .with_context(|| format!("indexing filesystem entry {logical_path}"))?;
@@ -52889,6 +53113,118 @@ fn apply_schema_migrations(conn: &Connection) -> Result<()> {
     semantic_artifacts::ensure_schema(conn)
 }
 
+/// Returns whether every additive runtime migration is already represented by
+/// the current case schema. This deliberately uses only bounded schema/catalog
+/// queries. Running every idempotent `CREATE ... IF NOT EXISTS` statement on a
+/// multi-gigabyte case can make SQLite reread large b-trees even when there is
+/// nothing to migrate, which turns an ordinary case open into a minutes-long
+/// operation.
+fn runtime_schema_is_current(conn: &Connection) -> Result<bool> {
+    for (table, columns) in [
+        ("cases", &["case_number", "case_type", "description"][..]),
+        (
+            "evidence_sources",
+            &[
+                "display_timezone",
+                "sha256_hex",
+                "hashed_at",
+                "sha256_scope",
+                "acquisition_manifest_json",
+                "integrity_status",
+                "expected_sha256",
+                "integrity_details_json",
+            ][..],
+        ),
+        (
+            "evidence_jobs",
+            &[
+                "cancellation_requested",
+                "checkpoint_json",
+                "parser_schema_version",
+                "generation_fingerprint",
+            ][..],
+        ),
+        ("filesystem_entries", &["content_head"][..]),
+        (
+            "filesystem_entry_text_segments",
+            &["segment_kind", "provenance_json"][..],
+        ),
+        (
+            "filesystem_entry_binary_blobs",
+            &["entry_id", "content", "sha256_hex"][..],
+        ),
+        ("installed_resources", &["config_file_name"][..]),
+        ("processing_plans", &["plan_id", "status"][..]),
+        (
+            "processing_job_targets",
+            &["id", "job_id", "unlocked_for_session"][..],
+        ),
+        (
+            "processor_executions",
+            &["id", "job_id", "status", "diagnostics_json"][..],
+        ),
+    ] {
+        if !sqlite_table_exists(conn, table)? {
+            return Ok(false);
+        }
+        for column in columns {
+            if !sqlite_column_exists(conn, table, column)? {
+                return Ok(false);
+            }
+        }
+    }
+
+    for index in [
+        "ix_filesystem_entry_text_segments_entry",
+        "ix_filesystem_entries_case_evidence",
+        "ix_filesystem_entries_parent",
+        "ix_filesystem_entries_job",
+        "ix_filesystem_entries_windows_artifact_source",
+        "ix_bookmark_items_entry",
+        "ix_processing_plans_case_evidence",
+        "ix_processing_job_targets_job",
+        "ix_processor_executions_job",
+    ] {
+        if !sqlite_index_exists(conn, index)? {
+            return Ok(false);
+        }
+    }
+
+    let needs_hash_scope_backfill = conn
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM evidence_sources
+                 WHERE sha256_hex IS NOT NULL AND sha256_scope IS NULL
+                 LIMIT 1
+             )",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .context("checking current evidence hash scope migration")?
+        != 0;
+    if needs_hash_scope_backfill {
+        return Ok(false);
+    }
+
+    let has_legacy_resource_wording = conn
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM installed_resources
+                 WHERE version IN ('encase-6.11-baseline', 'ecase-6.11-baseline')
+                 LIMIT 1
+             )",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .context("checking current installed-resource migration")?
+        != 0;
+    if has_legacy_resource_wording {
+        return Ok(false);
+    }
+
+    semantic_artifacts::schema_is_current(conn)
+}
+
 fn ensure_processing_pipeline_tables(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS processing_plans (
@@ -53191,6 +53527,15 @@ fn ensure_filesystem_entries_indexes(conn: &Connection) -> Result<()> {
              ON filesystem_entries(discovered_by_job_id)",
         ),
         (
+            "ix_filesystem_entries_windows_artifact_source",
+            "CREATE INDEX ix_filesystem_entries_windows_artifact_source
+             ON filesystem_entries(
+                 CAST(json_extract(metadata_json, '$.windows_artifact_source_entry_id') AS INTEGER),
+                 id
+             )
+             WHERE json_extract(metadata_json, '$.windows_artifact_derived') = 1",
+        ),
+        (
             "ix_bookmark_items_entry",
             "CREATE INDEX ix_bookmark_items_entry
              ON bookmark_items(entry_id)",
@@ -53377,7 +53722,9 @@ pub fn open_existing_case(case_path: &Path) -> Result<Connection> {
     conn.execute_batch("PRAGMA busy_timeout = 15000;")
         .context("configuring SQLite busy timeout")?;
     let _ = conn.execute_batch("PRAGMA journal_mode = WAL;");
-    apply_schema_migrations(&conn)?;
+    if !runtime_schema_is_current(&conn)? {
+        apply_schema_migrations(&conn)?;
+    }
     Ok(conn)
 }
 
@@ -56607,7 +56954,40 @@ fn option_path_to_string(path: Option<&Path>) -> Option<String> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn image_inventory_seen_set_is_file_backed_and_connection_local() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        let _scope = begin_image_inventory_scope(&conn, 71)?;
+
+        let temp_store: i64 = conn.query_row("PRAGMA temp_store", [], |row| row.get(0))?;
+        assert_eq!(
+            temp_store, 1,
+            "large inventory seen sets must not live in RAM"
+        );
+        record_image_inventory_path(&conn, 71, "/Windows/System32/example.dll")?;
+        let seen: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM temp.{IMAGE_INVENTORY_SEEN_TABLE}"),
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(seen, 1);
+
+        let independent = Connection::open_in_memory()?;
+        let visible_elsewhere: i64 = independent.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM sqlite_temp_master WHERE name = '{IMAGE_INVENTORY_SEEN_TABLE}'"
+            ),
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            visible_elsewhere, 0,
+            "TEMP inventory must remain connection-local"
+        );
+        Ok(())
+    }
 
     #[test]
     fn mft_staging_rejects_empty_oversized_and_out_of_partition_streams() {
@@ -58143,6 +58523,54 @@ mod tests {
             .flatten();
         assert_eq!(default_value.as_deref(), Some("'UTC'"));
         drop(conn);
+
+        cleanup_case_path(&case_path);
+        Ok(())
+    }
+
+    #[test]
+    fn current_runtime_schema_open_is_bounded_and_requires_no_write_lock() -> Result<()> {
+        let case_path = unique_case_path("current-runtime-schema-open");
+        create_test_case(&case_path)?;
+
+        let lock = Connection::open(&case_path)?;
+        assert!(runtime_schema_is_current(&lock)?);
+        lock.execute_batch("BEGIN IMMEDIATE;")?;
+
+        let started = Instant::now();
+        let opened = open_existing_case(&case_path)?;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "opening a current case waited for a write lock: {:?}",
+            started.elapsed()
+        );
+        assert!(runtime_schema_is_current(&opened)?);
+        drop(opened);
+
+        lock.execute_batch("ROLLBACK;")?;
+        drop(lock);
+        cleanup_case_path(&case_path);
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_schema_check_detects_and_repairs_a_missing_index() -> Result<()> {
+        let case_path = unique_case_path("runtime-schema-missing-index");
+        create_test_case(&case_path)?;
+        {
+            let conn = Connection::open(&case_path)?;
+            assert!(runtime_schema_is_current(&conn)?);
+            conn.execute("DROP INDEX ix_filesystem_entries_parent", [])?;
+            assert!(!runtime_schema_is_current(&conn)?);
+        }
+
+        let repaired = open_existing_case(&case_path)?;
+        assert!(runtime_schema_is_current(&repaired)?);
+        assert!(sqlite_index_exists(
+            &repaired,
+            "ix_filesystem_entries_parent"
+        )?);
+        drop(repaired);
 
         cleanup_case_path(&case_path);
         Ok(())
@@ -61773,7 +62201,7 @@ mod tests {
             0,
         )?;
         assert_eq!(all_page.total_in_category, 3);
-        assert_eq!(all_page.total_matching, 3);
+        assert_eq!(all_page.total_matching, Some(3));
         assert_eq!(all_page.entries.len(), 3);
 
         // 2. Scoped to Evidence 1
@@ -61788,7 +62216,7 @@ mod tests {
             0,
         )?;
         assert_eq!(ev1_page.total_in_category, 2);
-        assert_eq!(ev1_page.total_matching, 2);
+        assert_eq!(ev1_page.total_matching, Some(2));
         assert_eq!(ev1_page.entries.len(), 2);
 
         // 3. Scoped to Evidence 2
@@ -61803,7 +62231,7 @@ mod tests {
             0,
         )?;
         assert_eq!(ev2_page.total_in_category, 1);
-        assert_eq!(ev2_page.total_matching, 1);
+        assert_eq!(ev2_page.total_matching, Some(1));
         assert_eq!(ev2_page.entries.len(), 1);
 
         // 4. Date filtering: 2026 range on Evidence 1
@@ -61825,7 +62253,7 @@ mod tests {
         // Explicit total-vs-filtered semantics:
         // total_in_category remains 2, while total_matching is 1
         assert_eq!(date_page.total_in_category, 2);
-        assert_eq!(date_page.total_matching, 1);
+        assert_eq!(date_page.total_matching, None);
         assert_eq!(date_page.entries.len(), 1);
         assert_eq!(date_page.entries[0].name, "doc_beta.pdf");
 
@@ -61845,7 +62273,7 @@ mod tests {
             0,
         )?;
         assert_eq!(path_page.total_in_category, 2);
-        assert_eq!(path_page.total_matching, 1);
+        assert_eq!(path_page.total_matching, None);
         assert_eq!(path_page.entries.len(), 1);
         assert_eq!(path_page.entries[0].name, "doc_alpha.pdf");
 
@@ -65038,6 +65466,223 @@ mod tests {
             Some(true)
         );
         assert_eq!(parameters["replacement_committed"].as_bool(), Some(false));
+        drop(conn);
+
+        cleanup_case_path(&case_path);
+        let _ = fs::remove_dir_all(evidence_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn complete_image_reprocess_preserves_independent_derived_generations_and_source_ids(
+    ) -> Result<()> {
+        let case_path = unique_case_path("image-derived-generation-preservation");
+        create_test_case(&case_path)?;
+        let evidence_dir = unique_temp_dir("image-derived-generation-preservation-source");
+        let image_path = evidence_dir.join("fat-disk.img");
+        create_test_fat_mbr_image(&image_path)?;
+        let evidence_id = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: image_path,
+                kind: EvidenceKind::Image,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )?;
+
+        let first = process_evidence(
+            &case_path,
+            ProcessEvidenceOptions {
+                evidence_id,
+                max_entries: 0,
+            },
+        )?;
+        assert_eq!(first.status, "completed");
+
+        let (source_entry_id, stable_owner_job_id, derived_rows) = {
+            let conn = open_existing_case(&case_path)?;
+            let case_id = active_case_id(&conn)?;
+            let source_entry_id: i64 = conn.query_row(
+                "SELECT id FROM filesystem_entries
+                 WHERE case_id = ?1 AND evidence_id = ?2
+                   AND logical_path = '/Image Analysis/Container.record'",
+                params![case_id, evidence_id],
+                |row| row.get(0),
+            )?;
+            let stable_owner_job_id: i64 = conn.query_row(
+                "SELECT discovered_by_job_id FROM filesystem_entries
+                 WHERE case_id = ?1 AND evidence_id = ?2
+                   AND logical_path = '/Image Analysis/Partitioning.report'",
+                params![case_id, evidence_id],
+                |row| row.get(0),
+            )?;
+            let fixtures = [
+                (
+                    "/Parsed Artifacts/test/browser.record",
+                    serde_json::json!({
+                        "artifact_kind": "browser_history_visit",
+                        "derived_artifact": true,
+                        "browser_derivation_key": "test-profile",
+                        "source_entry_id": source_entry_id,
+                    }),
+                ),
+                (
+                    "/Windows Artifacts/test/event.record",
+                    serde_json::json!({
+                        "artifact_kind": "evtx_event_record",
+                        "windows_artifact_derived": true,
+                        "source_entry_id": source_entry_id,
+                    }),
+                ),
+                (
+                    "/Windows Artifacts/test/registry.record",
+                    serde_json::json!({
+                        "artifact_kind": "registry_value",
+                        "windows_registry_derived": true,
+                        "source_entry_id": source_entry_id,
+                    }),
+                ),
+                (
+                    "/Parsed identities/test/account.record",
+                    serde_json::json!({
+                        "artifact_kind": "windows_local_account",
+                        "identity_generation_id": "test-generation",
+                        "derived_from_entry_id": source_entry_id,
+                    }),
+                ),
+                (
+                    "/Parsed archives/test/member.record",
+                    serde_json::json!({
+                        "artifact_kind": "archive_member",
+                        "archive_derived_from_entry_id": source_entry_id,
+                    }),
+                ),
+            ];
+            let mut rows = Vec::new();
+            for (logical_path, metadata) in fixtures {
+                conn.execute(
+                    "INSERT INTO filesystem_entries(
+                         case_id, evidence_id, logical_path, name, entry_kind, size_bytes,
+                         is_deleted, metadata_json, discovered_by_job_id, content_head
+                     ) VALUES (?1, ?2, ?3, ?4, 'record', NULL, 0, ?5, ?6, NULL)",
+                    params![
+                        case_id,
+                        evidence_id,
+                        logical_path,
+                        logical_path.rsplit('/').next().unwrap_or("derived.record"),
+                        metadata.to_string(),
+                        first.job_id,
+                    ],
+                )?;
+                rows.push((conn.last_insert_rowid(), logical_path.to_string()));
+            }
+            conn.execute(
+                "INSERT INTO filesystem_entries(
+                     case_id, evidence_id, logical_path, name, entry_kind, size_bytes,
+                     is_deleted, metadata_json, discovered_by_job_id, content_head
+                 ) VALUES (?1, ?2, '/Image Analysis/stale-base.record', 'stale-base',
+                           'record', NULL, 0, '{\"artifact_kind\":\"filesystem_item\"}', ?3, NULL)",
+                params![case_id, evidence_id, first.job_id],
+            )?;
+            (source_entry_id, stable_owner_job_id, rows)
+        };
+
+        let second = process_evidence(
+            &case_path,
+            ProcessEvidenceOptions {
+                evidence_id,
+                max_entries: 0,
+            },
+        )?;
+        assert_eq!(second.status, "completed");
+        assert!(second.replacement_committed);
+
+        let conn = open_existing_case(&case_path)?;
+        let case_id = active_case_id(&conn)?;
+        let source_entry_id_after: i64 = conn.query_row(
+            "SELECT id FROM filesystem_entries
+             WHERE case_id = ?1 AND evidence_id = ?2
+               AND logical_path = '/Image Analysis/Container.record'",
+            params![case_id, evidence_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            source_entry_id_after, source_entry_id,
+            "base inventory upserts must preserve source forensic coordinates"
+        );
+        let stable_owner_job_id_after: i64 = conn.query_row(
+            "SELECT discovered_by_job_id FROM filesystem_entries
+             WHERE case_id = ?1 AND evidence_id = ?2
+               AND logical_path = '/Image Analysis/Partitioning.report'",
+            params![case_id, evidence_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            stable_owner_job_id_after, stable_owner_job_id,
+            "an unchanged base inventory row must not be rewritten merely to assign the latest job id"
+        );
+        for (expected_id, logical_path) in derived_rows {
+            let retained_id: i64 = conn.query_row(
+                "SELECT id FROM filesystem_entries
+                 WHERE case_id = ?1 AND evidence_id = ?2 AND logical_path = ?3",
+                params![case_id, evidence_id, logical_path],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                retained_id, expected_id,
+                "independent derived generation must remain visible until its owner replaces it"
+            );
+        }
+        let stale_base_rows: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM filesystem_entries
+             WHERE case_id = ?1 AND evidence_id = ?2
+               AND logical_path = '/Image Analysis/stale-base.record'",
+            params![case_id, evidence_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(stale_base_rows, 0, "stale base inventory must still retire");
+        drop(conn);
+
+        cleanup_case_path(&case_path);
+        let _ = fs::remove_dir_all(evidence_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn forensic_analysis_job_can_own_a_complete_image_inventory_generation() -> Result<()> {
+        let case_path = unique_case_path("forensic-analysis-image-generation-owner");
+        create_test_case(&case_path)?;
+        let evidence_dir = unique_temp_dir("forensic-analysis-image-generation-owner-source");
+        let image_path = evidence_dir.join("fat-disk.img");
+        create_test_fat_mbr_image(&image_path)?;
+        let evidence_id = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: image_path,
+                kind: EvidenceKind::Image,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )?;
+        let processed = process_evidence(
+            &case_path,
+            ProcessEvidenceOptions {
+                evidence_id,
+                max_entries: 0,
+            },
+        )?;
+        assert_eq!(processed.status, "completed");
+
+        let conn = open_existing_case(&case_path)?;
+        let case_id = active_case_id(&conn)?;
+        conn.execute(
+            "UPDATE evidence_jobs SET job_type = 'forensic_analysis' WHERE id = ?1",
+            params![processed.job_id],
+        )?;
+        let retained = complete_image_snapshot_entry_count(&conn, case_id, evidence_id)?;
+        assert_eq!(retained, processed.retained_entry_count);
+        assert!(retained > 0);
         drop(conn);
 
         cleanup_case_path(&case_path);
@@ -68309,6 +68954,7 @@ mod tests {
             entry_kind: "file".to_string(),
             size_bytes: Some(FILESYSTEM_DECLARED as i64),
             is_deleted: true,
+            content_head: None,
             metadata_json: metadata.clone(),
             source_kind: "image".to_string(),
             source_path: "synthetic.img".to_string(),
@@ -68479,6 +69125,7 @@ mod tests {
             entry_kind: "file".to_string(),
             size_bytes: Some(COMPLETE_STREAM_SIZE as i64),
             is_deleted: true,
+            content_head: None,
             metadata_json: metadata.clone(),
             source_kind: "image".to_string(),
             source_path: "synthetic.img".to_string(),
@@ -70997,7 +71644,7 @@ mod tests {
             0,
         )?;
         assert_eq!(first_page.total_in_category, 4);
-        assert_eq!(first_page.total_matching, 4);
+        assert_eq!(first_page.total_matching, Some(4));
         assert_eq!(first_page.entries.len(), 2);
         assert_eq!(
             first_page
@@ -71093,7 +71740,7 @@ mod tests {
             0,
         )?;
         assert_eq!(filtered_zip.total_in_category, 4);
-        assert_eq!(filtered_zip.total_matching, 1);
+        assert_eq!(filtered_zip.total_matching, None);
         assert_eq!(filtered_zip.entries[0].logical_path, "/docs/z-General.zip");
         assert!(filtered_zip.next_cursor.is_none());
         assert_eq!(
@@ -71850,6 +72497,64 @@ mod tests {
 
         cleanup_case_path(&case_path);
         let _ = fs::remove_dir_all(evidence_dir);
+        let _ = fs::remove_dir_all(output_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn recover_complete_image_capture_without_reopening_missing_media() -> Result<()> {
+        let case_path = unique_case_path("recover-complete-image-capture");
+        create_test_case(&case_path)?;
+        let output_dir = unique_temp_dir("recover-complete-image-capture-output");
+        let missing_image = output_dir.join("examiner-moved-source.E01");
+        let captured = b"complete captured LNK bytes";
+
+        let conn = open_existing_case(&case_path)?;
+        let case_id = active_case_id(&conn)?;
+        conn.execute(
+            "INSERT INTO evidence_sources(
+                 case_id, source_kind, source_path, display_name, read_file_system_requested
+             ) VALUES (?1, 'image', ?2, 'captured-image', 1)",
+            params![case_id, path_str(&missing_image)],
+        )?;
+        let evidence_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO filesystem_entries(
+                 case_id, evidence_id, logical_path, name, entry_kind,
+                 size_bytes, content_head, metadata_json
+             ) VALUES (?1, ?2, '/Windows/Test.lnk', 'Test.lnk', 'file', ?3, ?4, ?5)",
+            params![
+                case_id,
+                evidence_id,
+                captured.len() as i64,
+                captured.as_slice(),
+                serde_json::json!({
+                    "filesystem_parser": "ntfs",
+                    "ntfs_file_record_number": 42,
+                    "partition_start_offset": 1_048_576,
+                    "partition_size_bytes": 1_073_741_824_u64
+                })
+                .to_string()
+            ],
+        )?;
+        let entry_id = conn.last_insert_rowid();
+        drop(conn);
+
+        let output_path = output_dir.join("recovered.lnk");
+        let recovered = recover_filesystem_entry(
+            &case_path,
+            RecoverEntryOptions {
+                entry_id,
+                output_path: output_path.clone(),
+            },
+        )?;
+
+        assert_eq!(recovered.status, "completed");
+        assert_eq!(recovered.bytes_written, captured.len() as u64);
+        assert_eq!(fs::read(output_path)?, captured);
+        assert!(!missing_image.exists());
+
+        cleanup_case_path(&case_path);
         let _ = fs::remove_dir_all(output_dir);
         Ok(())
     }

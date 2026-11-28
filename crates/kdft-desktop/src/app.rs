@@ -21,7 +21,9 @@ use kdft_desktop_core::{
     *,
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const APP_TITLE: &str = "KDFT Desktop";
@@ -126,6 +128,7 @@ pub struct KDFTDesktopApp {
     pub artifacts_probe_request_id: u64,
     pub last_probe_time: Option<std::time::Instant>,
     pub inspector_pinned: bool,
+    pub inspector_collapsed: bool,
     pub inspector_origin: Option<TopLevelTab>,
     pub search_state: SearchViewState,
     pub search_pending: Option<Receiver<SearchWorkerResult>>,
@@ -133,6 +136,7 @@ pub struct KDFTDesktopApp {
     pub timeline_pending: Option<Receiver<TimelineWorkerResult>>,
     pub report_state: ReportViewState,
     pub report_pending: Option<Receiver<ReportWorkerResult>>,
+    pub report_cancel: Option<Arc<AtomicBool>>,
     pub export_pending: Option<Receiver<ExportWorkerResult>>,
     pub export_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub hash_pending: Option<Receiver<HashWorkerResult>>,
@@ -261,6 +265,7 @@ impl KDFTDesktopApp {
             artifacts_probe_request_id: 0,
             last_probe_time: None,
             inspector_pinned: false,
+            inspector_collapsed: false,
             inspector_origin: None,
             search_state: SearchViewState::default(),
             search_pending: None,
@@ -268,6 +273,7 @@ impl KDFTDesktopApp {
             timeline_pending: None,
             report_state: ReportViewState::default(),
             report_pending: None,
+            report_cancel: None,
             export_pending: None,
             export_cancel: None,
             hash_pending: None,
@@ -326,6 +332,7 @@ impl KDFTDesktopApp {
         self.artifact_detail_error = None;
         self.artifact_pending = None;
         self.inspector_origin = None;
+        self.inspector_collapsed = false;
         self.clear_hex_viewer();
     }
 
@@ -407,6 +414,13 @@ impl KDFTDesktopApp {
         self.processing_history_request_id = self.processing_history_request_id.wrapping_add(1);
         self.last_processing_history_refresh = None;
         self.processing_history_error = None;
+        // Processor coverage can require aggregating a very large persisted
+        // result set. Never perform that work synchronously while installing a
+        // freshly opened case: doing so made a millisecond SQLite open appear
+        // to hang the whole desktop for minutes. Callers schedule the existing
+        // background refresh after the lightweight snapshot is visible.
+        self.job_history.clear();
+        self.coverage_records.clear();
         let new_gen = opened.summary.generation;
         let old_gen = self.summary.as_ref().map(|s| s.generation);
         if old_gen != Some(new_gen) {
@@ -443,7 +457,6 @@ impl KDFTDesktopApp {
         }
         self.browse_page = None;
         self.browse_error = None;
-        self.refresh_processing_history();
     }
 
     pub fn refresh_processing_history(&mut self) {
@@ -667,8 +680,7 @@ impl KDFTDesktopApp {
         self.status = format!("Opening {}…", path.display());
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = NativeProcessingService::reconcile_orphaned_jobs_in_case(&path);
-            let _ = sender.send(WorkerResult::Open(open_case(&path)));
+            let _ = sender.send(WorkerResult::Open(open_case_after_recovery(&path)));
             context.request_repaint();
         });
         self.pending = Some(receiver);
@@ -982,6 +994,12 @@ impl KDFTDesktopApp {
             );
             return;
         }
+        // Inspector and Hex are mutually exclusive work surfaces. A decoded
+        // record inspection must never retain bytes (or a read error) from a
+        // previously selected physical file, even when the requested detail
+        // is already cached and this method returns early below.
+        self.inspector_collapsed = false;
+        self.clear_hex_viewer();
         if self.selected_artifact == Some(selection)
             && self
                 .artifact_detail
@@ -1633,7 +1651,7 @@ impl KDFTDesktopApp {
                 let case_id = kdft_case::active_case_id(&conn).ok();
                 kdft_case::read_case_generation(&conn, case_id)
             })()
-            .map_err(|e| e.to_string());
+            .map_err(|e| format!("{e:#}"));
             let _ = sender.send(ArtifactsProbeWorkerResult {
                 request_id: req_id,
                 generation: gen_res,
@@ -1653,11 +1671,22 @@ impl KDFTDesktopApp {
         self.artifacts_state.active_tree_request_id = req_id;
         self.artifacts_state.selected_evidence_id = evidence_id;
         self.artifacts_state.loading = true;
+        let prepare_catalog = self.processing.is_none();
+        self.artifacts_state.loading_message = Some(if prepare_catalog {
+            "Preparing artifact catalog (one-time for older large cases), then loading categories..."
+                .to_string()
+        } else {
+            "Loading artifact categories from the active processing snapshot...".to_string()
+        });
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let snap =
+            let snap = (|| {
+                if prepare_catalog {
+                    NativeArtifactService::ensure_artifact_catalog_index(&case_path)?;
+                }
                 NativeArtifactService::get_category_tree_snapshot(&case_path, evidence_id, req_id)
-                    .map_err(|e| e.to_string());
+            })()
+            .map_err(|e| format!("{e:#}"));
             let _ = sender.send(ArtifactsTreeWorkerResult { snapshot: snap });
             context.request_repaint();
         });
@@ -1670,10 +1699,11 @@ impl KDFTDesktopApp {
         query.request_id = req_id;
         self.artifacts_state.active_page_request_id = req_id;
         self.artifacts_state.loading = true;
+        self.artifacts_state.loading_message = Some("Loading bounded artifact page...".to_string());
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let snap = NativeArtifactService::query_artifacts_page_snapshot(&query)
-                .map_err(|e| e.to_string());
+                .map_err(|e| format!("{e:#}"));
             let _ = sender.send(ArtifactsPageWorkerResult { snapshot: snap });
             context.request_repaint();
         });
@@ -1712,6 +1742,16 @@ impl KDFTDesktopApp {
 
     pub fn begin_timeline(&mut self, context: egui::Context, query: TimelineQuery) {
         self.timeline_state.loading = true;
+        let first_text_search = query
+            .text_filter
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+            && !NativeTimelineService::search_projection_ready(&query.case_path);
+        self.timeline_state.loading_message = Some(if first_text_search {
+            "Preparing the one-time searchable Timeline index for this legacy case...".to_string()
+        } else {
+            "Loading timeline events...".to_string()
+        });
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let res = NativeTimelineService::query_timeline(&query).map_err(|e| e.to_string());
@@ -1721,11 +1761,36 @@ impl KDFTDesktopApp {
         self.timeline_pending = Some(receiver);
     }
 
+    pub fn begin_timeline_export(
+        &mut self,
+        context: egui::Context,
+        query: TimelineQuery,
+        destination: PathBuf,
+    ) {
+        self.timeline_state.exporting = true;
+        self.timeline_state.export_status = None;
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = NativeTimelineService::export_timeline_csv(&query, &destination)
+                .map_err(|error| error.to_string());
+            let _ = sender.send(TimelineWorkerResult::Export(result));
+            context.request_repaint();
+        });
+        self.timeline_pending = Some(receiver);
+    }
+
     pub fn begin_report_preview(&mut self, context: egui::Context) {
+        if self.report_pending.is_some() {
+            self.report_state.error =
+                Some("Another report or parsed-dataset operation is already running.".to_string());
+            return;
+        }
         let Some(case_path) = self.opened_path.clone() else {
             return;
         };
         self.report_state.loading = true;
+        self.report_state.loading_message =
+            Some("Generating bounded report preview...".to_string());
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let res = NativeReportService::generate_preview(&case_path).map_err(|e| e.to_string());
@@ -1736,17 +1801,131 @@ impl KDFTDesktopApp {
     }
 
     pub fn begin_report_export(&mut self, context: egui::Context, destination: PathBuf) {
+        if self.report_pending.is_some() {
+            self.report_state.error =
+                Some("Another report or parsed-dataset operation is already running.".to_string());
+            return;
+        }
         let Some(case_path) = self.opened_path.clone() else {
             return;
         };
         let examiner = self.summary.as_ref().and_then(|s| s.examiner_name.clone());
         self.report_state.loading = true;
+        self.report_state.loading_message = Some("Exporting forensic report...".to_string());
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let res =
                 NativeReportService::export_report(&case_path, &destination, examiner.as_deref())
                     .map_err(|e| e.to_string());
             let _ = sender.send(ReportWorkerResult::Exported(res));
+            context.request_repaint();
+        });
+        self.report_pending = Some(receiver);
+    }
+
+    pub fn begin_evtx_csv_export(
+        &mut self,
+        context: egui::Context,
+        destination: PathBuf,
+        include_raw_json: bool,
+        evidence_id: Option<i64>,
+    ) {
+        if self.report_pending.is_some() {
+            self.report_state.error =
+                Some("Another report or parsed-dataset operation is already running.".to_string());
+            return;
+        }
+        let Some(case_path) = self.opened_path.clone() else {
+            return;
+        };
+        self.report_state.loading = true;
+        self.report_state.loading_message = Some(format!(
+            "Exporting normalized Windows Event Logs CSV{}...",
+            if include_raw_json {
+                " with raw rendered JSON"
+            } else {
+                ""
+            }
+        ));
+        self.report_state.export_status = None;
+        self.report_state.error = None;
+        self.report_state.evtx_export_rows = Some(0);
+        self.report_state.evtx_export_cancelling = false;
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            let options = EvtxCsvExportOptions {
+                evidence_id,
+                include_raw_rendered_json: include_raw_json,
+            };
+            let progress_sender = sender.clone();
+            let progress_context = context.clone();
+            let result = NativeEvtxExportService::export_normalized_csv_prepared_with_progress(
+                &case_path,
+                &destination,
+                &options,
+                &worker_cancel,
+                move |progress| {
+                    let _ = progress_sender.send(ReportWorkerResult::EvtxProgress(progress));
+                    progress_context.request_repaint();
+                },
+            )
+            .map_err(|error| error.to_string());
+            let _ = sender.send(ReportWorkerResult::EvtxExported(result));
+            context.request_repaint();
+        });
+        self.report_pending = Some(receiver);
+        self.report_cancel = Some(cancel);
+    }
+
+    pub fn cancel_evtx_csv_export(&mut self) {
+        if let Some(cancel) = &self.report_cancel {
+            cancel.store(true, Ordering::Relaxed);
+            self.report_state.evtx_export_cancelling = true;
+            self.report_state.loading_message =
+                Some("Cancelling Windows Event Logs CSV export...".to_string());
+        }
+    }
+
+    pub fn begin_registry_csv_export(
+        &mut self,
+        context: egui::Context,
+        destination: PathBuf,
+        include_raw_metadata_json: bool,
+    ) {
+        if self.report_pending.is_some() {
+            self.report_state.error =
+                Some("Another report or parsed-dataset operation is already running.".to_string());
+            return;
+        }
+        let Some(case_path) = self.opened_path.clone() else {
+            return;
+        };
+        self.report_state.loading = true;
+        self.report_state.loading_message = Some(format!(
+            "Exporting normalized Windows Registry CSV{}...",
+            if include_raw_metadata_json {
+                " with raw metadata JSON"
+            } else {
+                ""
+            }
+        ));
+        self.report_state.export_status = None;
+        self.report_state.error = None;
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let options = RegistryCsvExportOptions {
+                evidence_id: None,
+                include_raw_metadata_json,
+            };
+            let result = NativeRegistryExportService::export_normalized_csv(
+                &case_path,
+                &destination,
+                &options,
+            )
+            .map_err(|error| error.to_string());
+            let _ = sender.send(ReportWorkerResult::RegistryExported(result));
             context.request_repaint();
         });
         self.report_pending = Some(receiver);
@@ -2076,6 +2255,10 @@ impl KDFTDesktopApp {
             WorkerResult::Open(Ok(opened)) => {
                 let rows = opened.page.items.len();
                 self.install_opened(opened);
+                // Coverage now uses the persisted artifact-catalog indexes and
+                // one grouped projection, so it is safe to populate it in the
+                // background immediately after a case opens.
+                self.begin_processing_history_refresh(context.clone());
                 self.status = page_status(1, rows);
                 self.error = None;
             }
@@ -2095,6 +2278,7 @@ impl KDFTDesktopApp {
                 }
                 self.install_operation_warnings(warnings, created.post_commit_warnings_omitted);
                 self.install_opened(opened);
+                self.begin_processing_history_refresh(context.clone());
                 self.new_case.visible = false;
                 self.status = format!(
                     "COMMITTED: Created case {}. Do not retry Create. Add evidence when ready.",
@@ -2141,6 +2325,7 @@ impl KDFTDesktopApp {
                 }
                 self.install_operation_warnings(warnings, attached.post_commit_warnings_omitted);
                 self.install_opened(opened);
+                self.begin_processing_history_refresh(context.clone());
                 self.status = format!(
                     "COMMITTED: Attached {source_name} as evidence #{evidence_id}. Do not attach it again. Select it and choose Process selected evidence."
                 );
@@ -2702,6 +2887,7 @@ impl KDFTDesktopApp {
         let refresh_error = match message.refreshed {
             Ok(opened) => {
                 self.install_opened(opened);
+                self.begin_processing_history_refresh(context.clone());
                 if self.active_tab == TopLevelTab::Artifacts {
                     self.begin_artifacts_probe(context.clone());
                 }
@@ -2733,7 +2919,9 @@ impl KDFTDesktopApp {
                 });
             }
         }
-        self.refresh_processing_history();
+        if self.processing_history_pending.is_none() {
+            self.begin_processing_history_refresh(context.clone());
+        }
     }
 
     pub fn poll_processing_history_worker(&mut self) {
@@ -2855,6 +3043,9 @@ impl KDFTDesktopApp {
                                 self.artifacts_state.selected_evidence_id = snap.evidence_id;
                                 self.artifacts_state.loading =
                                     self.artifacts_page_pending.is_some();
+                                if !self.artifacts_state.loading {
+                                    self.artifacts_state.loading_message = None;
+                                }
                                 self.artifacts_state.error = None;
 
                                 if self.artifacts_state.current_rows.is_empty()
@@ -2914,6 +3105,9 @@ impl KDFTDesktopApp {
                         }
                         Err(e) => {
                             self.artifacts_state.loading = self.artifacts_page_pending.is_some();
+                            if !self.artifacts_state.loading {
+                                self.artifacts_state.loading_message = None;
+                            }
                             self.artifacts_state.error = Some(e);
                         }
                     }
@@ -2922,6 +3116,9 @@ impl KDFTDesktopApp {
                 Err(TryRecvError::Disconnected) => {
                     self.artifacts_tree_pending = None;
                     self.artifacts_state.loading = self.artifacts_page_pending.is_some();
+                    if !self.artifacts_state.loading {
+                        self.artifacts_state.loading_message = None;
+                    }
                 }
             }
         }
@@ -2949,14 +3146,20 @@ impl KDFTDesktopApp {
                                 self.artifacts_state.current_rows = snap.rows;
                                 self.artifacts_state.has_more = snap.has_more;
                                 self.artifacts_state.cursor = snap.next_cursor;
-                                self.artifacts_state.total_count = Some(snap.total_matching);
+                                self.artifacts_state.total_count = snap.total_matching;
                                 self.artifacts_state.loading =
                                     self.artifacts_tree_pending.is_some();
+                                if !self.artifacts_state.loading {
+                                    self.artifacts_state.loading_message = None;
+                                }
                                 self.artifacts_state.error = None;
                             }
                         }
                         Err(e) => {
                             self.artifacts_state.loading = self.artifacts_tree_pending.is_some();
+                            if !self.artifacts_state.loading {
+                                self.artifacts_state.loading_message = None;
+                            }
                             self.artifacts_state.error = Some(e);
                         }
                     }
@@ -2965,6 +3168,9 @@ impl KDFTDesktopApp {
                 Err(TryRecvError::Disconnected) => {
                     self.artifacts_page_pending = None;
                     self.artifacts_state.loading = self.artifacts_tree_pending.is_some();
+                    if !self.artifacts_state.loading {
+                        self.artifacts_state.loading_message = None;
+                    }
                 }
             }
         }
@@ -3014,6 +3220,7 @@ impl KDFTDesktopApp {
             Ok(TimelineWorkerResult::Page(res)) => {
                 self.timeline_pending = None;
                 self.timeline_state.loading = false;
+                self.timeline_state.loading_message = None;
                 match res {
                     Ok(p) => {
                         self.timeline_state.events = p.events;
@@ -3026,10 +3233,32 @@ impl KDFTDesktopApp {
                     }
                 }
             }
+            Ok(TimelineWorkerResult::Export(res)) => {
+                self.timeline_pending = None;
+                self.timeline_state.exporting = false;
+                match res {
+                    Ok(report) => {
+                        self.timeline_state.export_status = Some(format!(
+                            "Exported {} matching timeline events to {}",
+                            report.rows_exported,
+                            report.destination.display()
+                        ));
+                        self.timeline_state.error = None;
+                    }
+                    Err(error) => {
+                        self.timeline_state.error =
+                            Some(format!("Timeline CSV export failed: {error}"));
+                    }
+                }
+            }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.timeline_pending = None;
                 self.timeline_state.loading = false;
+                self.timeline_state.loading_message = None;
+                self.timeline_state.exporting = false;
+                self.timeline_state.error =
+                    Some("The timeline worker stopped without returning a result.".to_string());
             }
         }
     }
@@ -3042,6 +3271,7 @@ impl KDFTDesktopApp {
             Ok(ReportWorkerResult::Preview(res)) => {
                 self.report_pending = None;
                 self.report_state.loading = false;
+                self.report_state.loading_message = None;
                 match res {
                     Ok(prev) => {
                         self.report_state.preview = Some(prev);
@@ -3055,6 +3285,7 @@ impl KDFTDesktopApp {
             Ok(ReportWorkerResult::Exported(res)) => {
                 self.report_pending = None;
                 self.report_state.loading = false;
+                self.report_state.loading_message = None;
                 match res {
                     Ok(path) => {
                         self.report_state.export_status =
@@ -3066,10 +3297,70 @@ impl KDFTDesktopApp {
                     }
                 }
             }
+            Ok(ReportWorkerResult::EvtxProgress(progress)) => {
+                self.report_state.evtx_export_rows = Some(progress.rows_exported);
+            }
+            Ok(ReportWorkerResult::EvtxExported(res)) => {
+                self.report_pending = None;
+                self.report_cancel = None;
+                self.report_state.loading = false;
+                self.report_state.loading_message = None;
+                self.report_state.evtx_export_rows = None;
+                self.report_state.evtx_export_cancelling = false;
+                match res {
+                    Ok(export) => {
+                        self.report_state.export_status = Some(format!(
+                            "Exported {} Windows event records from {} source log(s) to {} (manifest: {})",
+                            export.rows_exported,
+                            export.source_logs,
+                            export.destination.display(),
+                            export.manifest_path.display()
+                        ));
+                        self.report_state.error = None;
+                    }
+                    Err(error) => {
+                        if error.contains("cancelled") {
+                            self.report_state.export_status = Some(
+                                "Windows Event Logs CSV export cancelled; no CSV or manifest was published."
+                                    .to_string(),
+                            );
+                            self.report_state.error = None;
+                        } else {
+                            self.report_state.error =
+                                Some(format!("Windows Event Logs CSV export failed: {error}"));
+                        }
+                    }
+                }
+            }
+            Ok(ReportWorkerResult::RegistryExported(res)) => {
+                self.report_pending = None;
+                self.report_state.loading = false;
+                self.report_state.loading_message = None;
+                match res {
+                    Ok(export) => {
+                        self.report_state.export_status = Some(format!(
+                            "Exported {} Windows Registry records from {} source hive(s) to {} (manifest: {})",
+                            export.rows_exported,
+                            export.source_hives,
+                            export.destination.display(),
+                            export.manifest_path.display()
+                        ));
+                        self.report_state.error = None;
+                    }
+                    Err(error) => {
+                        self.report_state.error =
+                            Some(format!("Windows Registry CSV export failed: {error}"));
+                    }
+                }
+            }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.report_pending = None;
+                self.report_cancel = None;
                 self.report_state.loading = false;
+                self.report_state.loading_message = None;
+                self.report_state.evtx_export_rows = None;
+                self.report_state.evtx_export_cancelling = false;
             }
         }
     }
@@ -3665,6 +3956,8 @@ impl KDFTDesktopApp {
         );
         if response.close_clicked {
             self.clear_inspector();
+        } else if response.collapse_clicked {
+            self.inspector_collapsed = true;
         } else if response.bookmark_clicked {
             if let Some(detail) = &self.artifact_detail {
                 self.bookmark_dialog.visible = true;
@@ -3837,10 +4130,29 @@ impl eframe::App for KDFTDesktopApp {
         // Artifact details live in a dedicated resizable panel so long records
         // remain readable on Search and Timeline instead of extending below the
         // application viewport.
-        if self.selected_artifact.is_some() {
+        if self.selected_artifact.is_some() && self.inspector_collapsed {
+            egui::Panel::bottom("artifact_inspector_collapsed_panel")
+                .resizable(false)
+                .min_size(34.0)
+                .max_size(34.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong("Inspector");
+                        if let Some(selection) = self.selected_artifact {
+                            ui.monospace(format!("Entry #{}", selection.entry_id));
+                        }
+                        if ui.button("▴ Expand").clicked() {
+                            self.inspector_collapsed = false;
+                        }
+                        if ui.button("❌ Close").clicked() {
+                            self.clear_inspector();
+                        }
+                    });
+                });
+        } else if self.selected_artifact.is_some() {
             egui::Panel::bottom("artifact_inspector_panel")
                 .resizable(true)
-                .default_size(330.0)
+                .default_size(250.0)
                 .min_size(140.0)
                 .show(ui, |ui| self.show_artifact_inspector_panel(ui));
         }
@@ -4520,6 +4832,20 @@ impl eframe::App for KDFTDesktopApp {
                             self.artifacts_state.invalidate();
                             self.begin_artifacts_tree(ctx.clone());
                         }
+                        artifacts::ArtifactsViewAction::ExportEvtxCsv => {
+                            if let Some(destination) = rfd::FileDialog::new()
+                                .set_file_name("Windows_Event_Logs.csv")
+                                .add_filter("CSV Dataset", &["csv"])
+                                .save_file()
+                            {
+                                self.begin_evtx_csv_export(
+                                    ctx.clone(),
+                                    destination,
+                                    false,
+                                    self.selected_evidence_id,
+                                );
+                            }
+                        }
                         artifacts::ArtifactsViewAction::RefreshQuery => {
                             if let Some(case_path) = self.opened_path.clone() {
                                 self.begin_artifacts_page(
@@ -4591,26 +4917,93 @@ impl eframe::App for KDFTDesktopApp {
                             self.clear_hex_viewer();
                         }
                         artifacts::ArtifactsViewAction::ViewHex { entry_id, path } => {
-                            if let Some(case_path) = self.opened_path.clone() {
+                            let selected_row = self
+                                .artifacts_state
+                                .current_rows
+                                .iter()
+                                .find(|row| row.id == entry_id)
+                                .cloned();
+                            let is_decoded_evtx_record = selected_row
+                                .as_ref()
+                                .and_then(|row| row.artifact_kind.as_deref())
+                                .is_some_and(|kind| {
+                                    matches!(kind, "evtx_event_record" | "evtx_external_record")
+                                });
+                            if is_decoded_evtx_record {
+                                let generation =
+                                    self.summary.as_ref().map(|s| s.generation).unwrap_or(0);
+                                self.clear_hex_viewer();
+                                self.begin_artifact_detail(
+                                    ctx.clone(),
+                                    ArtifactSelection {
+                                        entry_id,
+                                        generation,
+                                    },
+                                );
+                                self.status = "Decoded EVTX records open in Inspector; raw bytes belong to the source .evtx file.".to_string();
+                            } else if selected_row.as_ref().is_some_and(|row| {
+                                !artifacts::artifact_has_hex_target(row)
+                            }) {
+                                let generation =
+                                    self.summary.as_ref().map(|s| s.generation).unwrap_or(0);
+                                self.clear_hex_viewer();
+                                self.begin_artifact_detail(
+                                    ctx.clone(),
+                                    ArtifactSelection {
+                                        entry_id,
+                                        generation,
+                                    },
+                                );
+                                self.status = "This decoded record has no persisted byte-backed source link. Inspector remains open; KDFT will not present synthetic parser JSON as evidence bytes.".to_string();
+                            } else if let Some(case_path) = self.opened_path.clone() {
+                                let target_entry_id = selected_row
+                                    .as_ref()
+                                    .and_then(|row| row.source_entry_id)
+                                    .unwrap_or(entry_id);
+                                let target_path = selected_row
+                                    .as_ref()
+                                    .and_then(|row| row.source_logical_path.clone())
+                                    .unwrap_or(path);
+                                let target_evidence_id = selected_row
+                                    .as_ref()
+                                    .map(|row| row.evidence_id)
+                                    .unwrap_or_else(|| self.selected_evidence_id.unwrap_or(0));
+                                let target_volume_index = selected_row
+                                    .as_ref()
+                                    .and_then(|row| row.source_volume_index)
+                                    .unwrap_or(0);
+                                let uses_source = target_entry_id != entry_id;
+                                // Explicit byte viewing replaces the structured
+                                // Inspector so the two lower work surfaces do
+                                // not compete for the same vertical space.
+                                self.clear_inspector();
                                 self.hex_viewer_state.active = true;
                                 self.hex_viewer_state.source_namespace =
                                     ByteSourceNamespace::LogicalFile;
-                                self.hex_viewer_state.entry_id = Some(entry_id);
-                                self.hex_viewer_state.logical_path = path.clone();
+                                self.hex_viewer_state.evidence_id = Some(target_evidence_id);
+                                self.hex_viewer_state.volume_index = target_volume_index;
+                                self.hex_viewer_state.entry_id = Some(target_entry_id);
+                                self.hex_viewer_state.mapping_entry_id = Some(target_entry_id);
+                                self.hex_viewer_state.logical_path = target_path.clone();
                                 self.begin_hex_read(
                                     ctx.clone(),
                                     BoundedByteRequest::simple(
                                         case_path,
-                                        self.selected_evidence_id.unwrap_or(0),
-                                        0,
-                                        Some(path),
-                                        Some(entry_id),
+                                        target_evidence_id,
+                                        target_volume_index,
+                                        Some(target_path.clone()),
+                                        Some(target_entry_id),
                                         ByteSourceNamespace::LogicalFile,
                                         0,
                                         512,
                                         false,
                                     ),
                                 );
+                                if uses_source {
+                                    self.status = format!(
+                                        "Opening original source entry #{target_entry_id} in Hex & ASCII: {target_path}"
+                                    );
+                                }
                             }
                         }
                         artifacts::ArtifactsViewAction::BookmarkEntry {
@@ -4636,8 +5029,29 @@ impl eframe::App for KDFTDesktopApp {
                             });
                         }
                         artifacts::ArtifactsViewAction::ExportEntry { entry_id, path } => {
-                            let evidence_id = self.selected_evidence_id.unwrap_or(1);
-                            let file_name = std::path::Path::new(&path)
+                            let selected_row = self
+                                .artifacts_state
+                                .current_rows
+                                .iter()
+                                .find(|row| row.id == entry_id)
+                                .cloned();
+                            let target_entry_id = selected_row
+                                .as_ref()
+                                .and_then(|row| row.source_entry_id)
+                                .unwrap_or(entry_id);
+                            let target_path = selected_row
+                                .as_ref()
+                                .and_then(|row| row.source_logical_path.clone())
+                                .unwrap_or(path);
+                            let evidence_id = selected_row
+                                .as_ref()
+                                .map(|row| row.evidence_id)
+                                .unwrap_or_else(|| self.selected_evidence_id.unwrap_or(1));
+                            let volume_index = selected_row
+                                .as_ref()
+                                .and_then(|row| row.source_volume_index)
+                                .unwrap_or(self.browse_selected_volume);
+                            let file_name = std::path::Path::new(&target_path)
                                 .file_name()
                                 .and_then(|n| n.to_str())
                                 .unwrap_or("exported_file");
@@ -4648,23 +5062,46 @@ impl eframe::App for KDFTDesktopApp {
                                 self.begin_export_file(
                                     ctx.clone(),
                                     evidence_id,
-                                    self.browse_selected_volume,
-                                    path,
-                                    Some(entry_id),
+                                    volume_index,
+                                    target_path.clone(),
+                                    Some(target_entry_id),
                                     dest_path,
                                 );
                             } else {
-                                self.status = format!("Export Canceled: no destination chosen for {path}.");
+                                self.status = format!(
+                                    "Export Canceled: no destination chosen for {target_path}."
+                                );
                             }
                         }
                         artifacts::ArtifactsViewAction::CalculateHashes { entry_id, path } => {
-                            let evidence_id = self.selected_evidence_id.unwrap_or(1);
+                            let selected_row = self
+                                .artifacts_state
+                                .current_rows
+                                .iter()
+                                .find(|row| row.id == entry_id)
+                                .cloned();
+                            let target_entry_id = selected_row
+                                .as_ref()
+                                .and_then(|row| row.source_entry_id)
+                                .unwrap_or(entry_id);
+                            let target_path = selected_row
+                                .as_ref()
+                                .and_then(|row| row.source_logical_path.clone())
+                                .unwrap_or(path);
+                            let evidence_id = selected_row
+                                .as_ref()
+                                .map(|row| row.evidence_id)
+                                .unwrap_or_else(|| self.selected_evidence_id.unwrap_or(1));
+                            let volume_index = selected_row
+                                .as_ref()
+                                .and_then(|row| row.source_volume_index)
+                                .unwrap_or(self.browse_selected_volume);
                             self.begin_calculate_hashes(
                                 ctx.clone(),
                                 evidence_id,
-                                self.browse_selected_volume,
-                                path,
-                                Some(entry_id),
+                                volume_index,
+                                target_path,
+                                Some(target_entry_id),
                             );
                         }
                         artifacts::ArtifactsViewAction::ShowInTimeline { path } => {
@@ -4840,6 +5277,7 @@ impl eframe::App for KDFTDesktopApp {
                             match_length,
                         } => {
                             if let Some(case_path) = self.opened_path.clone() {
+                                self.clear_inspector();
                                 let window =
                                     search::hex_window_for_match(match_offset, match_length);
                                 self.hex_viewer_state.active = true;
@@ -5034,6 +5472,69 @@ impl eframe::App for KDFTDesktopApp {
                                         page: self.timeline_state.page,
                                         page_size: self.timeline_state.page_size,
                                     },
+                                );
+                            }
+                        }
+                        timeline::TimelineViewAction::ExportCsv => {
+                            if let (Some(case_path), Some(destination)) = (
+                                self.opened_path.clone(),
+                                rfd::FileDialog::new()
+                                    .add_filter("CSV timeline", &["csv"])
+                                    .set_file_name("kdft-timeline.csv")
+                                    .save_file(),
+                            ) {
+                                self.begin_timeline_export(
+                                    ctx.clone(),
+                                    TimelineQuery {
+                                        case_path,
+                                        evidence_id: self.selected_evidence_id,
+                                        from_utc: if self.timeline_state.from_date.trim().is_empty()
+                                        {
+                                            None
+                                        } else {
+                                            Some(self.timeline_state.from_date.clone())
+                                        },
+                                        to_utc: if self.timeline_state.to_date.trim().is_empty() {
+                                            None
+                                        } else {
+                                            Some(self.timeline_state.to_date.clone())
+                                        },
+                                        category_filter: if self
+                                            .timeline_state
+                                            .category_filter
+                                            .trim()
+                                            .is_empty()
+                                        {
+                                            None
+                                        } else {
+                                            Some(self.timeline_state.category_filter.clone())
+                                        },
+                                        timestamp_type_filter: if self
+                                            .timeline_state
+                                            .type_filter
+                                            .trim()
+                                            .is_empty()
+                                        {
+                                            None
+                                        } else {
+                                            Some(self.timeline_state.type_filter.clone())
+                                        },
+                                        text_filter: if self
+                                            .timeline_state
+                                            .text_filter
+                                            .trim()
+                                            .is_empty()
+                                        {
+                                            None
+                                        } else {
+                                            Some(self.timeline_state.text_filter.clone())
+                                        },
+                                        // Export deliberately ignores pagination and streams
+                                        // the entire filtered result set.
+                                        page: 0,
+                                        page_size: 1,
+                                    },
+                                    destination,
                                 );
                             }
                         }
@@ -5289,6 +5790,38 @@ impl eframe::App for KDFTDesktopApp {
                                 .save_file()
                             {
                                 self.begin_report_export(ctx.clone(), dest);
+                            }
+                        }
+                        reports::ReportsViewAction::ExportEvtxCsv { include_raw_json } => {
+                            if let Some(destination) = rfd::FileDialog::new()
+                                .set_file_name("Windows_Event_Logs.csv")
+                                .add_filter("CSV Dataset", &["csv"])
+                                .save_file()
+                            {
+                                self.begin_evtx_csv_export(
+                                    ctx.clone(),
+                                    destination,
+                                    include_raw_json,
+                                    None,
+                                );
+                            }
+                        }
+                        reports::ReportsViewAction::CancelEvtxExport => {
+                            self.cancel_evtx_csv_export();
+                        }
+                        reports::ReportsViewAction::ExportRegistryCsv {
+                            include_raw_metadata_json,
+                        } => {
+                            if let Some(destination) = rfd::FileDialog::new()
+                                .set_file_name("Windows_Registry.csv")
+                                .add_filter("CSV Dataset", &["csv"])
+                                .save_file()
+                            {
+                                self.begin_registry_csv_export(
+                                    ctx.clone(),
+                                    destination,
+                                    include_raw_metadata_json,
+                                );
                             }
                         }
                         reports::ReportsViewAction::None => {}
@@ -5672,6 +6205,16 @@ impl eframe::App for KDFTDesktopApp {
 // --- Helper Functions ---
 
 pub fn open_case(path: &Path) -> Result<OpenedCase, String> {
+    open_case_prepared(path)
+}
+
+pub(crate) fn open_case_after_recovery(path: &Path) -> Result<OpenedCase, String> {
+    NativeProcessingService::reconcile_orphaned_jobs_in_case(path)
+        .map_err(|error| format!("preparing case for open: {error}"))?;
+    open_case_prepared(path)
+}
+
+fn open_case_prepared(path: &Path) -> Result<OpenedCase, String> {
     match open_case_once(path) {
         Err(error) if error.starts_with("case changed while loading native snapshot") => {
             open_case_once(path)
@@ -5742,7 +6285,7 @@ pub fn read_evidence_page(
     after_id: Option<i64>,
     expected_generation: Option<i64>,
 ) -> Result<EvidencePage, String> {
-    NativeWorkflowService::list_evidence(EvidenceListRequest {
+    NativeWorkflowService::list_evidence_prepared(EvidenceListRequest {
         case_path: case_path.to_path_buf(),
         after_id,
         limit: Some(DEFAULT_EVIDENCE_PAGE_SIZE),
@@ -5872,10 +6415,13 @@ pub fn process_status_text(result: &ProcessEvidenceSummary, view_refreshed: bool
 
 pub fn format_elapsed(elapsed_ms: u64) -> String {
     let seconds = elapsed_ms / 1_000;
-    let hours = seconds / 3_600;
+    let days = seconds / 86_400;
+    let hours = (seconds % 86_400) / 3_600;
     let minutes = (seconds % 3_600) / 60;
     let seconds = seconds % 60;
-    if hours > 0 {
+    if days > 0 {
+        format!("{days}d {hours:02}h {minutes:02}m {seconds:02}s")
+    } else if hours > 0 {
         format!("{hours}h {minutes:02}m {seconds:02}s")
     } else {
         format!("{minutes}m {seconds:02}s")

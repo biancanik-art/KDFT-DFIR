@@ -645,6 +645,108 @@ mod tests {
     }
 
     #[test]
+    fn normalized_evtx_system_and_payload_fields_are_visible_in_inspector() -> Result<()> {
+        let path = fixture()?;
+        let conn = Connection::open(&path)?;
+        conn.execute(
+            "UPDATE filesystem_entries
+             SET name = 'Successful logon',
+                 logical_path = '/Windows Artifacts/Security.evtx/42.record',
+                 metadata_json = ?1
+             WHERE id = 2",
+            [serde_json::json!({
+                "artifact_kind": "evtx_event_record",
+                "evtx_logged_utc": "2026-07-28T18:38:02.000Z",
+                "evtx_event_id": 4624,
+                "evtx_event_title": "Successful logon: alice",
+                "evtx_level": "Information",
+                "evtx_level_code": 4,
+                "evtx_provider": "Microsoft-Windows-Security-Auditing",
+                "evtx_provider_guid": "{54849625-5478-4994-A5BA-3E3B0328C30D}",
+                "evtx_channel": "Security",
+                "evtx_computer": "LAB-PC",
+                "evtx_user": "alice",
+                "evtx_user_sid": "S-1-5-21-1000",
+                "evtx_system_user_id": "S-1-5-18",
+                "evtx_record_id": 42,
+                "evtx_version": 2,
+                "evtx_task": 12544,
+                "evtx_opcode": 0,
+                "evtx_keywords": "0x8020000000000000",
+                "evtx_process_id": 736,
+                "evtx_thread_id": 812,
+                "evtx_activity_id": "{11111111-2222-3333-4444-555555555555}",
+                "evtx_related_activity_id": "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}",
+                "evtx_summary": "EventID=4624; TargetUserName=alice; IpAddress=10.0.0.5",
+                "evtx_field_count": 3,
+                "evtx_fields": {
+                    "IpAddress": "10.0.0.5",
+                    "TargetUserName": "alice",
+                    "GroupMembership": ["Users", "Remote Desktop Users"]
+                },
+                "evtx_event_data": {"Data": [{"Name": "TargetUserName", "Value": "alice"}]},
+                "evtx_user_data": {"Logon": {"AuthenticationPackage": "Negotiate"}},
+                "evtx_source_log": "Security.evtx",
+                "evtx_parser": "evtx 0.12.2",
+                "evtx_parser_status": "parsed",
+                "evtx_parser_scope": "all structurally decoded records",
+                "evtx_message_template_resolution": "custom provider message template expansion is deferred",
+                "evtx_event_id_curation": "bounded forensic label only",
+                "evtx_event_correlation": "not attempted",
+                "evtx_rendered_json_storage": "filesystem_entry_text_segments: evtx 0.12.2/record"
+            })
+            .to_string()],
+        )?;
+        drop(conn);
+
+        let backend = DesktopBackend::open(&path)?;
+        let detail = backend.artifact_detail(ArtifactDetailQuery {
+            entry_id: 2,
+            expected_generation: 7,
+        })?;
+        let field = |name: &str| {
+            detail
+                .fields
+                .iter()
+                .find(|field| field.name == name)
+                .map(|field| field.value.as_str())
+        };
+
+        for (name, expected) in [
+            ("evtx_event_id", "4624"),
+            ("evtx_event_title", "Successful logon: alice"),
+            ("evtx_level", "Information"),
+            ("evtx_level_code", "4"),
+            ("evtx_provider", "Microsoft-Windows-Security-Auditing"),
+            ("evtx_channel", "Security"),
+            ("evtx_computer", "LAB-PC"),
+            ("evtx_user", "alice"),
+            ("evtx_record_id", "42"),
+            ("evtx_process_id", "736"),
+            ("evtx_thread_id", "812"),
+            ("evtx_parser_status", "parsed"),
+        ] {
+            assert_eq!(field(name), Some(expected), "missing field {name}");
+        }
+        assert!(field("evtx_fields")
+            .is_some_and(|value| value.contains("TargetUserName") && value.contains("10.0.0.5")));
+        assert!(field("evtx_event_data")
+            .is_some_and(|value| value.contains("TargetUserName") && value.contains("alice")));
+        assert!(
+            field("evtx_user_data").is_some_and(|value| value.contains("AuthenticationPackage"))
+        );
+        assert!(field("evtx_message_template_resolution")
+            .is_some_and(|value| value.contains("deferred")));
+        assert!(detail.timestamps.iter().any(|timestamp| {
+            timestamp.semantic_field == "evtx_logged_utc"
+                && timestamp.raw_value == "2026-07-28T18:38:02.000Z"
+        }));
+
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
     fn artifact_detail_rejects_invalid_missing_and_stale_selections() -> Result<()> {
         let path = fixture()?;
         let backend = DesktopBackend::open(&path)?;

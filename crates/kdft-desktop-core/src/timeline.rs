@@ -5,14 +5,24 @@
 //! Extracts, unifies, and normalizes persisted timestamps into a coherent,
 //! paginated forensic event stream without conflating distinct temporal semantics.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_TIMELINE_PAGE_SIZE: usize = 100;
 pub const MAX_TIMELINE_PAGE_SIZE: usize = 1_000;
+const TIMELINE_PROJECTION_VERSION: i64 = 1;
+const TIMELINE_SEARCH_PROJECTION_VERSION: i64 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimelineTextSearch {
+    None,
+    Fts,
+    Like,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimelineEvent {
@@ -52,15 +62,64 @@ pub struct TimelinePage {
     pub has_more: bool,
 }
 
+/// Result of a bounded-memory export of every event matching a timeline query.
+/// `page` and `page_size` are deliberately ignored by the exporter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineCsvExport {
+    pub destination: PathBuf,
+    pub rows_exported: usize,
+    pub total_matching: usize,
+    pub exported_at_utc: String,
+}
+
 pub struct NativeTimelineService;
 
 impl NativeTimelineService {
+    /// Lightweight readiness check used only to explain a first text search to
+    /// the examiner. Missing legacy projection state is expected, not an error.
+    pub fn search_projection_ready(case_path: &Path) -> bool {
+        let Ok(conn) = Connection::open_with_flags(case_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT projection_version
+               FROM timeline_search_projection_state
+              WHERE singleton = 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+            == Some(TIMELINE_SEARCH_PROJECTION_VERSION)
+    }
+
     /// Queries unified timeline events for the case.
     pub fn query_timeline(query: &TimelineQuery) -> Result<TimelinePage> {
         let page_size = query.page_size.clamp(1, MAX_TIMELINE_PAGE_SIZE);
         let offset = query.page * page_size;
 
-        let conn = Connection::open(&query.case_path)?;
+        let mut conn = Connection::open(&query.case_path)?;
+        conn.execute_batch("PRAGMA busy_timeout = 15000;")?;
+        ensure_timeline_projection(&mut conn)?;
+
+        let raw_text_filter = query
+            .text_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let text_search = match raw_text_filter {
+            Some(value) => {
+                ensure_timeline_search_projection(&mut conn)?;
+                if value.chars().count() >= 3 {
+                    TimelineTextSearch::Fts
+                } else {
+                    TimelineTextSearch::Like
+                }
+            }
+            None => TimelineTextSearch::None,
+        };
 
         let mut bookmarked_set = std::collections::HashSet::new();
         if let Ok(mut stmt) =
@@ -73,46 +132,61 @@ impl NativeTimelineService {
             }
         }
 
-        let cat_param = like_filter(query.category_filter.as_deref());
-        let text_param = like_filter(query.text_filter.as_deref());
-        let type_param = like_filter(query.timestamp_type_filter.as_deref());
+        let cat_param =
+            like_filter(query.category_filter.as_deref()).unwrap_or_else(|| "%".to_string());
+        let text_param = like_filter(raw_text_filter);
+        let fts_param = raw_text_filter
+            .map(fts5_phrase_query)
+            .unwrap_or_else(|| "\"\"".to_string());
+        let type_param =
+            like_filter(query.timestamp_type_filter.as_deref()).unwrap_or_else(|| "%".to_string());
         let from_param = normalize_utc_boundary(query.from_utc.as_deref(), false)?;
         let to_param = normalize_utc_boundary(query.to_utc.as_deref(), true)?;
+        let from_sort = utc_boundary_to_julian(from_param.as_deref())?.unwrap_or(-1.0e308);
+        let to_sort = utc_boundary_to_julian(to_param.as_deref())?.unwrap_or(1.0e308);
 
         let count_sql = format!(
             "{} SELECT COUNT(*) FROM filtered_events",
-            timeline_events_cte()
+            timeline_events_cte(text_search)
         );
         let total_matching: usize = conn.query_row(
             &count_sql,
             rusqlite::named_params! {
                 ":evidence_id": query.evidence_id,
-                ":text_param": text_param,
+                ":text_param": text_param.as_deref().unwrap_or("%"),
+                ":fts_param": fts_param,
                 ":cat_param": cat_param,
                 ":type_param": type_param,
-                ":from_param": from_param,
-                ":to_param": to_param,
+                ":from_sort": from_sort,
+                ":to_sort": to_sort,
             },
             |row| row.get(0),
         )?;
 
         let page_sql = format!(
-            "{} SELECT entry_id, evidence_id, timestamp_utc, timestamp_type, basis,
-                       event_origin, artifact_kind, display_name, logical_path, category, is_deleted
-                  FROM filtered_events
-                 ORDER BY julianday(timestamp_utc) DESC, timestamp_utc DESC, entry_id ASC
-                 LIMIT :limit OFFSET :offset",
-            timeline_events_cte()
+            "{} SELECT page.entry_id, page.evidence_id, page.timestamp_utc,
+                       page.timestamp_type, page.basis, page.event_origin,
+                       page.artifact_kind, fe.name, fe.logical_path,
+                       page.category, fe.is_deleted
+                  FROM (
+                       SELECT * FROM filtered_events
+                        ORDER BY timestamp_sort DESC, timestamp_utc DESC, entry_id ASC
+                        LIMIT :limit OFFSET :offset
+                  ) AS page
+                  JOIN filesystem_entries AS fe ON fe.id = page.entry_id
+                 ORDER BY page.timestamp_sort DESC, page.timestamp_utc DESC, page.entry_id ASC",
+            timeline_events_cte(text_search)
         );
         let mut stmt = conn.prepare(&page_sql)?;
         let rows = stmt.query_map(
             rusqlite::named_params! {
                 ":evidence_id": query.evidence_id,
-                ":text_param": text_param,
+                ":text_param": text_param.as_deref().unwrap_or("%"),
+                ":fts_param": fts_param,
                 ":cat_param": cat_param,
                 ":type_param": type_param,
-                ":from_param": from_param,
-                ":to_param": to_param,
+                ":from_sort": from_sort,
+                ":to_sort": to_sort,
                 ":limit": page_size as i64,
                 ":offset": offset as i64,
             },
@@ -147,11 +221,202 @@ impl NativeTimelineService {
             has_more,
         })
     }
+
+    /// Streams all timeline events matching `query` to an RFC 4180 CSV file.
+    ///
+    /// The count and rows are read inside one SQLite snapshot, the output is
+    /// published atomically without replacing an existing examiner file, and
+    /// events are written one row at a time rather than accumulated in RAM.
+    pub fn export_timeline_csv(
+        query: &TimelineQuery,
+        destination: &Path,
+    ) -> Result<TimelineCsvExport> {
+        let mut conn = Connection::open(&query.case_path)
+            .with_context(|| format!("opening case database {}", query.case_path.display()))?;
+        conn.execute_batch("PRAGMA busy_timeout = 15000;")?;
+        ensure_timeline_projection(&mut conn)?;
+
+        let raw_text_filter = query
+            .text_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let text_search = match raw_text_filter {
+            Some(value) => {
+                ensure_timeline_search_projection(&mut conn)?;
+                if value.chars().count() >= 3 {
+                    TimelineTextSearch::Fts
+                } else {
+                    TimelineTextSearch::Like
+                }
+            }
+            None => TimelineTextSearch::None,
+        };
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let cat_param =
+            like_filter(query.category_filter.as_deref()).unwrap_or_else(|| "%".to_string());
+        let text_param = like_filter(raw_text_filter);
+        let fts_param = raw_text_filter
+            .map(fts5_phrase_query)
+            .unwrap_or_else(|| "\"\"".to_string());
+        let type_param =
+            like_filter(query.timestamp_type_filter.as_deref()).unwrap_or_else(|| "%".to_string());
+        let from_param = normalize_utc_boundary(query.from_utc.as_deref(), false)?;
+        let to_param = normalize_utc_boundary(query.to_utc.as_deref(), true)?;
+        let from_sort = utc_boundary_to_julian(from_param.as_deref())?.unwrap_or(-1.0e308);
+        let to_sort = utc_boundary_to_julian(to_param.as_deref())?.unwrap_or(1.0e308);
+
+        let count_sql = format!(
+            "{} SELECT COUNT(*) FROM filtered_events",
+            timeline_events_cte(text_search)
+        );
+        let total_matching: usize = tx.query_row(
+            &count_sql,
+            rusqlite::named_params! {
+                ":evidence_id": query.evidence_id,
+                ":text_param": text_param.as_deref().unwrap_or("%"),
+                ":fts_param": fts_param,
+                ":cat_param": cat_param,
+                ":type_param": type_param,
+                ":from_sort": from_sort,
+                ":to_sort": to_sort,
+            },
+            |row| row.get(0),
+        )?;
+
+        let export_sql = format!(
+            "{} SELECT filtered_events.entry_id, filtered_events.evidence_id,
+                       filtered_events.timestamp_utc, filtered_events.timestamp_type,
+                       filtered_events.basis, filtered_events.event_origin,
+                       filtered_events.artifact_kind, fe.name, fe.logical_path,
+                       filtered_events.category, fe.is_deleted,
+                       EXISTS(SELECT 1 FROM bookmark_items bi
+                               WHERE bi.entry_id = filtered_events.entry_id)
+                  FROM filtered_events
+                  JOIN filesystem_entries AS fe ON fe.id = filtered_events.entry_id
+                 ORDER BY filtered_events.timestamp_sort DESC,
+                          filtered_events.timestamp_utc DESC,
+                          filtered_events.entry_id ASC",
+            timeline_events_cte(text_search)
+        );
+        let mut stmt = tx.prepare(&export_sql)?;
+        let mut rows = stmt.query(rusqlite::named_params! {
+            ":evidence_id": query.evidence_id,
+            ":text_param": text_param.as_deref().unwrap_or("%"),
+            ":fts_param": fts_param,
+            ":cat_param": cat_param,
+            ":type_param": type_param,
+            ":from_sort": from_sort,
+            ":to_sort": to_sort,
+        })?;
+
+        let mut output = kdft_case::AtomicOutput::create(destination)?;
+        // UTF-8 BOM keeps non-ASCII paths legible in Excel while remaining a
+        // standards-compliant UTF-8 CSV for other forensic tooling.
+        output.write_all(b"\xEF\xBB\xBF")?;
+        write_csv_record(
+            &mut output,
+            &[
+                "timestamp_utc",
+                "timestamp_type",
+                "basis",
+                "event_origin",
+                "category",
+                "artifact_kind",
+                "display_name",
+                "logical_path",
+                "evidence_id",
+                "entry_id",
+                "is_deleted",
+                "is_bookmarked",
+            ],
+        )?;
+
+        let mut rows_exported = 0usize;
+        while let Some(row) = rows.next()? {
+            let entry_id: i64 = row.get(0)?;
+            let evidence_id: i64 = row.get(1)?;
+            let timestamp_utc: String = row.get(2)?;
+            let timestamp_type: String = row.get(3)?;
+            let basis: String = row.get(4)?;
+            let event_origin: String = row.get(5)?;
+            let artifact_kind: String = row.get(6)?;
+            let display_name: String = row.get(7)?;
+            let logical_path: String = row.get(8)?;
+            let category: String = row.get(9)?;
+            let is_deleted = row.get::<_, i64>(10)? != 0;
+            let is_bookmarked = row.get::<_, i64>(11)? != 0;
+            let evidence_id = evidence_id.to_string();
+            let entry_id = entry_id.to_string();
+            let is_deleted = is_deleted.to_string();
+            let is_bookmarked = is_bookmarked.to_string();
+            write_csv_record(
+                &mut output,
+                &[
+                    &timestamp_utc,
+                    &timestamp_type,
+                    &basis,
+                    &event_origin,
+                    &category,
+                    &artifact_kind,
+                    &display_name,
+                    &logical_path,
+                    &evidence_id,
+                    &entry_id,
+                    &is_deleted,
+                    &is_bookmarked,
+                ],
+            )?;
+            rows_exported = rows_exported.saturating_add(1);
+        }
+        drop(rows);
+        drop(stmt);
+        tx.commit()?;
+
+        if rows_exported != total_matching {
+            bail!(
+                "timeline export snapshot count mismatch: expected {total_matching}, wrote {rows_exported}"
+            );
+        }
+        output.commit()?;
+        Ok(TimelineCsvExport {
+            destination: destination.to_path_buf(),
+            rows_exported,
+            total_matching,
+            exported_at_utc: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        })
+    }
+}
+
+fn write_csv_record(output: &mut impl Write, fields: &[&str]) -> Result<()> {
+    for (index, field) in fields.iter().enumerate() {
+        if index > 0 {
+            output.write_all(b",")?;
+        }
+        output.write_all(b"\"")?;
+        for chunk in field.split_inclusive('"') {
+            if let Some(prefix) = chunk.strip_suffix('"') {
+                output.write_all(prefix.as_bytes())?;
+                output.write_all(b"\"\"")?;
+            } else {
+                output.write_all(chunk.as_bytes())?;
+            }
+        }
+        output.write_all(b"\"")?;
+    }
+    output.write_all(b"\r\n")?;
+    Ok(())
 }
 
 fn like_filter(value: Option<&str>) -> Option<String> {
     let trimmed = value.unwrap_or("").trim();
     (!trimmed.is_empty()).then(|| format!("%{}%", trimmed.to_lowercase()))
+}
+
+fn fts5_phrase_query(value: &str) -> String {
+    // Preserve literal contains-search semantics instead of interpreting
+    // examiner punctuation as FTS5 query syntax.
+    format!("\"{}\"", value.trim().replace('"', "\"\""))
 }
 
 /// Normalize examiner input to an inclusive UTC boundary. Supported forms:
@@ -209,87 +474,421 @@ pub fn normalize_utc_boundary(value: Option<&str>, end_boundary: bool) -> Result
     Ok(Some(utc.to_rfc3339_opts(SecondsFormat::Nanos, true)))
 }
 
-fn timeline_events_cte() -> &'static str {
-    r#"WITH base AS (
-           SELECT id AS entry_id, evidence_id, logical_path, name AS display_name,
-                  is_deleted,
-                  CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END AS metadata_json,
+fn utc_boundary_to_julian(value: Option<&str>) -> Result<Option<f64>> {
+    value
+        .map(|value| {
+            let parsed = DateTime::parse_from_rfc3339(value)
+                .with_context(|| format!("parsing normalized UTC boundary {value}"))?
+                .with_timezone(&Utc);
+            Ok(parsed.timestamp() as f64 / 86_400.0
+                + parsed.timestamp_subsec_nanos() as f64 / 86_400_000_000_000.0
+                + 2_440_587.5)
+        })
+        .transpose()
+}
+
+/// The original Timeline query expanded five JSON timestamp projections for
+/// every request. On a multi-million-row case, the COUNT and page reads each
+/// rescanned the entire `filesystem_entries` table and could run for minutes.
+/// This derived, reproducible projection is built once for legacy cases and
+/// then maintained by triggers. It contains no evidence bytes and can always
+/// be reconstructed from the canonical entry metadata.
+fn ensure_timeline_projection(conn: &mut Connection) -> Result<()> {
+    ensure_timeline_projection_schema(conn)?;
+    let current_version = conn
+        .query_row(
+            "SELECT projection_version
+               FROM timeline_projection_state
+              WHERE singleton = 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    if current_version == Some(TIMELINE_PROJECTION_VERSION) {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Bulk-load the reproducible projection before building its secondary
+    // indexes. Maintaining two large b-trees for every inserted event made a
+    // legacy-case upgrade several times slower than the underlying scan.
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS ix_timeline_events_timestamp;
+         DROP INDEX IF EXISTS ix_timeline_events_evidence_timestamp;
+         DELETE FROM timeline_events;",
+    )?;
+    tx.execute_batch(timeline_projection_backfill_sql())
+        .context("building normalized Timeline projection")?;
+    tx.execute_batch(
+        "CREATE INDEX ix_timeline_events_timestamp
+             ON timeline_events(timestamp_sort DESC, timestamp_utc DESC, entry_id ASC);
+         CREATE INDEX ix_timeline_events_evidence_timestamp
+             ON timeline_events(evidence_id, timestamp_sort DESC, timestamp_utc DESC, entry_id ASC);",
+    )
+    .context("indexing normalized Timeline projection")?;
+    tx.execute(
+        "INSERT OR REPLACE INTO timeline_projection_state(
+             singleton, projection_version, completed_at
+         ) VALUES(1, ?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        [TIMELINE_PROJECTION_VERSION],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn ensure_timeline_projection_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS timeline_events (
+             entry_id INTEGER NOT NULL
+                 REFERENCES filesystem_entries(id) ON DELETE CASCADE,
+             evidence_id INTEGER NOT NULL,
+             timestamp_utc TEXT NOT NULL,
+             timestamp_sort REAL NOT NULL,
+             timestamp_type TEXT NOT NULL,
+             basis TEXT NOT NULL,
+             event_origin TEXT NOT NULL,
+             artifact_kind TEXT NOT NULL,
+             category TEXT NOT NULL,
+             PRIMARY KEY(entry_id, timestamp_type)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS ix_timeline_events_timestamp
+             ON timeline_events(timestamp_sort DESC, timestamp_utc DESC, entry_id ASC);
+         CREATE INDEX IF NOT EXISTS ix_timeline_events_evidence_timestamp
+             ON timeline_events(evidence_id, timestamp_sort DESC, timestamp_utc DESC, entry_id ASC);
+         CREATE TABLE IF NOT EXISTS timeline_projection_state (
+             singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+             projection_version INTEGER NOT NULL,
+             completed_at TEXT NOT NULL
+         );",
+    )
+    .context("ensuring normalized Timeline projection schema")?;
+
+    let trigger_sql = format!(
+        "CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_insert_v1
+             AFTER INSERT ON filesystem_entries
+             WHEN EXISTS(
+                 SELECT 1 FROM timeline_projection_state
+                  WHERE singleton = 1 AND projection_version = {TIMELINE_PROJECTION_VERSION}
+             )
+         BEGIN
+             {insert}
+         END;
+         CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_update_v1
+             AFTER UPDATE OF evidence_id, metadata_json ON filesystem_entries
+             WHEN EXISTS(
+                 SELECT 1 FROM timeline_projection_state
+                  WHERE singleton = 1 AND projection_version = {TIMELINE_PROJECTION_VERSION}
+             )
+         BEGIN
+             DELETE FROM timeline_events WHERE entry_id = NEW.id;
+             {insert}
+         END;
+         CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_delete_v1
+             AFTER DELETE ON filesystem_entries
+         BEGIN
+             DELETE FROM timeline_events WHERE entry_id = OLD.id;
+         END;",
+        insert = timeline_projection_trigger_inserts()
+    );
+    conn.execute_batch(&trigger_sql)
+        .context("ensuring normalized Timeline projection maintenance")?;
+    Ok(())
+}
+
+fn timeline_projection_trigger_inserts() -> String {
+    let metadata = "CASE WHEN json_valid(NEW.metadata_json) THEN NEW.metadata_json ELSE '{}' END";
+    let artifact_kind = format!(
+        "COALESCE(NULLIF(json_extract({metadata}, '$.artifact_kind'), ''), 'filesystem_entry')"
+    );
+    let category =
+        format!("COALESCE(NULLIF(json_extract({metadata}, '$.category_main'), ''), 'Filesystem')");
+    let created = format!(
+        "COALESCE(json_extract({metadata}, '$.created_at'), json_extract({metadata}, '$.ntfs_creation_time_utc'), json_extract({metadata}, '$.fat_created'), json_extract({metadata}, '$.file_created'))"
+    );
+    let modified = format!(
+        "COALESCE(json_extract({metadata}, '$.modified_at'), json_extract({metadata}, '$.ntfs_modification_time_utc'), json_extract({metadata}, '$.fat_modified'), json_extract({metadata}, '$.file_modified'))"
+    );
+    let visit = format!("json_extract({metadata}, '$.visit_time')");
+    let event = format!("json_extract({metadata}, '$.time_created')");
+    let registry = format!("json_extract({metadata}, '$.registry_key_last_write_utc')");
+
+    [
+        timeline_projection_trigger_insert(
+            &created,
+            "Created",
+            "Filesystem creation time (UTC)",
+            "Raw filesystem metadata",
+            &artifact_kind,
+            &category,
+            None,
+        ),
+        timeline_projection_trigger_insert(
+            &modified,
+            "Modified",
+            "Filesystem last written/modified time (UTC)",
+            "Raw filesystem metadata",
+            &artifact_kind,
+            &category,
+            None,
+        ),
+        timeline_projection_trigger_insert(
+            &visit,
+            "Browser Visit",
+            "Browser history visit timestamp",
+            "Parsed browser artifact",
+            &artifact_kind,
+            "'Browser Activity'",
+            None,
+        ),
+        timeline_projection_trigger_insert(
+            &event,
+            "Event Log",
+            "EVTX System.TimeCreated",
+            "Parsed event-log artifact",
+            &artifact_kind,
+            "'Windows Event Logs'",
+            None,
+        ),
+        timeline_projection_trigger_insert(
+            &registry,
+            "Registry Last Write",
+            "Parsed Registry key LastWrite timestamp (UTC); Registry values do not have an individual modification timestamp",
+            "Parsed Registry artifact",
+            &artifact_kind,
+            "'Windows Registry'",
+            Some(&format!("{artifact_kind} = 'registry_key'")),
+        ),
+    ]
+    .join("\n")
+}
+
+fn timeline_projection_trigger_insert(
+    timestamp: &str,
+    timestamp_type: &str,
+    basis: &str,
+    origin: &str,
+    artifact_kind: &str,
+    category: &str,
+    extra_condition: Option<&str>,
+) -> String {
+    let extra_condition = extra_condition
+        .map(|condition| format!(" AND ({condition})"))
+        .unwrap_or_default();
+    format!(
+        "INSERT OR REPLACE INTO timeline_events(
+             entry_id, evidence_id, timestamp_utc, timestamp_sort,
+             timestamp_type, basis, event_origin, artifact_kind, category
+         )
+         SELECT NEW.id, NEW.evidence_id, CAST({timestamp} AS TEXT), julianday({timestamp}),
+                '{timestamp_type}', '{basis}', '{origin}', {artifact_kind}, {category}
+          WHERE {timestamp} IS NOT NULL
+            AND trim(CAST({timestamp} AS TEXT)) <> ''
+            AND julianday({timestamp}) IS NOT NULL{extra_condition};"
+    )
+}
+
+fn timeline_projection_backfill_sql() -> &'static str {
+    r#"INSERT OR REPLACE INTO timeline_events(
+           entry_id, evidence_id, timestamp_utc, timestamp_sort,
+           timestamp_type, basis, event_origin, artifact_kind, category
+       )
+       WITH event_types(event_kind, timestamp_type, basis, event_origin, fixed_category) AS (
+           VALUES
+             (1, 'Created', 'Filesystem creation time (UTC)',
+                 'Raw filesystem metadata', NULL),
+             (2, 'Modified', 'Filesystem last written/modified time (UTC)',
+                 'Raw filesystem metadata', NULL),
+             (3, 'Browser Visit', 'Browser history visit timestamp',
+                 'Parsed browser artifact', 'Browser Activity'),
+             (4, 'Event Log', 'EVTX System.TimeCreated',
+                 'Parsed event-log artifact', 'Windows Event Logs'),
+             (5, 'Registry Last Write',
+                 'Parsed Registry key LastWrite timestamp (UTC); Registry values do not have an individual modification timestamp',
+                 'Parsed Registry artifact', 'Windows Registry')
+       ), raw_events AS (
+           SELECT fe.id AS entry_id, fe.evidence_id, event_types.event_kind,
+                  CASE event_types.event_kind
+                    WHEN 1 THEN COALESCE(
+                        json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.created_at'),
+                        json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.ntfs_creation_time_utc'),
+                        json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.fat_created'),
+                        json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.file_created'))
+                    WHEN 2 THEN COALESCE(
+                        json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.modified_at'),
+                        json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.ntfs_modification_time_utc'),
+                        json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.fat_modified'),
+                        json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.file_modified'))
+                    WHEN 3 THEN json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.visit_time')
+                    WHEN 4 THEN json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.time_created')
+                    WHEN 5 THEN json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.registry_key_last_write_utc')
+                  END AS timestamp_utc,
+                  event_types.timestamp_type, event_types.basis, event_types.event_origin,
                   COALESCE(
-                      NULLIF(json_extract(CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END, '$.artifact_kind'), ''),
+                      NULLIF(json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.artifact_kind'), ''),
                       'filesystem_entry'
                   ) AS artifact_kind,
                   COALESCE(
-                      NULLIF(json_extract(CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END, '$.category_main'), ''),
+                      event_types.fixed_category,
+                      NULLIF(json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.category_main'), ''),
                       'Filesystem'
-                  ) AS base_category
-             FROM filesystem_entries
-            WHERE (:evidence_id IS NULL OR evidence_id = :evidence_id)
-              AND (:text_param IS NULL
-                   OR lower(name) LIKE :text_param
-                   OR lower(logical_path) LIKE :text_param
-                   OR lower(COALESCE(json_extract(CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END, '$.source_artifact_path'), '')) LIKE :text_param
-                   OR lower(COALESCE(json_extract(CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END, '$.source_artifact_path_exact'), '')) LIKE :text_param
-                   OR lower(COALESCE(json_extract(CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END, '$.windows_registry_source_exact_path'), '')) LIKE :text_param
-                   OR lower(COALESCE(json_extract(CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END, '$.registry_key_path'), '')) LIKE :text_param)
-       ), raw_events AS (
-           SELECT entry_id, evidence_id,
-                  COALESCE(
-                      json_extract(metadata_json, '$.created_at'),
-                      json_extract(metadata_json, '$.ntfs_creation_time_utc'),
-                      json_extract(metadata_json, '$.fat_created'),
-                      json_extract(metadata_json, '$.file_created')
-                  ) AS timestamp_utc,
-                  'Created' AS timestamp_type,
-                  'Filesystem creation time (UTC)' AS basis,
-                  'Raw filesystem metadata' AS event_origin,
-                  artifact_kind,
-                  display_name, logical_path, base_category AS category, is_deleted
-             FROM base
-           UNION ALL
-           SELECT entry_id, evidence_id,
-                  COALESCE(
-                      json_extract(metadata_json, '$.modified_at'),
-                      json_extract(metadata_json, '$.ntfs_modification_time_utc'),
-                      json_extract(metadata_json, '$.fat_modified'),
-                      json_extract(metadata_json, '$.file_modified')
-                  ),
-                  'Modified', 'Filesystem last written/modified time (UTC)',
-                  'Raw filesystem metadata', artifact_kind,
-                  display_name, logical_path, base_category, is_deleted
-             FROM base
-           UNION ALL
-           SELECT entry_id, evidence_id, json_extract(metadata_json, '$.visit_time'),
-                  'Browser Visit', 'Browser history visit timestamp',
-                  'Parsed browser artifact', artifact_kind,
-                  display_name, logical_path, 'Browser Activity', is_deleted
-             FROM base
-           UNION ALL
-           SELECT entry_id, evidence_id, json_extract(metadata_json, '$.time_created'),
-                  'Event Log', 'EVTX System.TimeCreated',
-                  'Parsed event-log artifact', artifact_kind,
-                  display_name, logical_path, 'Windows Event Logs', is_deleted
-             FROM base
-           UNION ALL
-           SELECT entry_id, evidence_id,
-                  json_extract(metadata_json, '$.registry_key_last_write_utc'),
-                  'Registry Last Write',
-                  'Parsed Registry key LastWrite timestamp (UTC); Registry values do not have an individual modification timestamp',
-                  'Parsed Registry artifact', artifact_kind,
-                  display_name, logical_path, 'Windows Registry', is_deleted
-             FROM base
-            WHERE artifact_kind = 'registry_key'
-       ), events AS (
-           SELECT * FROM raw_events
-            WHERE timestamp_utc IS NOT NULL
-              AND trim(CAST(timestamp_utc AS TEXT)) <> ''
-              AND julianday(timestamp_utc) IS NOT NULL
-       ), filtered_events AS (
-           SELECT * FROM events
-            WHERE (:cat_param IS NULL OR lower(category) LIKE :cat_param)
-              AND (:type_param IS NULL OR lower(timestamp_type) LIKE :type_param)
-              AND (:from_param IS NULL OR julianday(timestamp_utc) >= julianday(:from_param))
-              AND (:to_param IS NULL OR julianday(timestamp_utc) <= julianday(:to_param))
-       )"#
+                  ) AS category
+             FROM filesystem_entries AS fe
+             CROSS JOIN event_types
+       )
+       SELECT entry_id, evidence_id, CAST(timestamp_utc AS TEXT), julianday(timestamp_utc),
+              timestamp_type, basis, event_origin, artifact_kind, category
+         FROM raw_events
+        WHERE timestamp_utc IS NOT NULL
+          AND trim(CAST(timestamp_utc AS TEXT)) <> ''
+          AND julianday(timestamp_utc) IS NOT NULL
+          AND (event_kind <> 5 OR artifact_kind = 'registry_key');"#
+}
+
+/// Builds one searchable row per canonical entry. The trigram tokenizer keeps
+/// the UI's documented "contains" behavior while avoiding JSON extraction and
+/// full path scans for every Timeline request. This is reproducible derived
+/// state and is transactionally rebuilt for legacy cases.
+fn ensure_timeline_search_projection(conn: &mut Connection) -> Result<()> {
+    ensure_timeline_search_projection_schema(conn)?;
+    let current_version = conn
+        .query_row(
+            "SELECT projection_version
+               FROM timeline_search_projection_state
+              WHERE singleton = 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    if current_version == Some(TIMELINE_SEARCH_PROJECTION_VERSION) {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute("DELETE FROM timeline_entry_search", [])?;
+    let search_text = timeline_search_text_expression("fe");
+    tx.execute_batch(&format!(
+        "INSERT INTO timeline_entry_search(rowid, search_text)
+         SELECT fe.id, {search_text}
+           FROM filesystem_entries AS fe;"
+    ))
+    .context("building Timeline entry search projection")?;
+    tx.execute(
+        "INSERT OR REPLACE INTO timeline_search_projection_state(
+             singleton, projection_version, completed_at
+         ) VALUES(1, ?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        [TIMELINE_SEARCH_PROJECTION_VERSION],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn ensure_timeline_search_projection_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS timeline_entry_search
+             USING fts5(search_text, tokenize='trigram');
+         CREATE TABLE IF NOT EXISTS timeline_search_projection_state (
+             singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+             projection_version INTEGER NOT NULL,
+             completed_at TEXT NOT NULL
+         );",
+    )
+    .context("ensuring Timeline entry search projection schema")?;
+
+    let search_text = timeline_search_text_expression("NEW");
+    let trigger_sql = format!(
+        "CREATE TRIGGER IF NOT EXISTS kdft_timeline_search_entry_insert_v1
+             AFTER INSERT ON filesystem_entries
+             WHEN EXISTS(
+                 SELECT 1 FROM timeline_search_projection_state
+                  WHERE singleton = 1
+                    AND projection_version = {TIMELINE_SEARCH_PROJECTION_VERSION}
+             )
+         BEGIN
+             INSERT INTO timeline_entry_search(rowid, search_text)
+             VALUES(NEW.id, {search_text});
+         END;
+         CREATE TRIGGER IF NOT EXISTS kdft_timeline_search_entry_update_v1
+             AFTER UPDATE OF name, logical_path, metadata_json ON filesystem_entries
+             WHEN EXISTS(
+                 SELECT 1 FROM timeline_search_projection_state
+                  WHERE singleton = 1
+                    AND projection_version = {TIMELINE_SEARCH_PROJECTION_VERSION}
+             )
+         BEGIN
+             DELETE FROM timeline_entry_search WHERE rowid = OLD.id;
+             INSERT INTO timeline_entry_search(rowid, search_text)
+             VALUES(NEW.id, {search_text});
+         END;
+         CREATE TRIGGER IF NOT EXISTS kdft_timeline_search_entry_delete_v1
+             AFTER DELETE ON filesystem_entries
+         BEGIN
+             DELETE FROM timeline_entry_search WHERE rowid = OLD.id;
+         END;"
+    );
+    conn.execute_batch(&trigger_sql)
+        .context("ensuring Timeline entry search projection maintenance")?;
+    Ok(())
+}
+
+fn timeline_search_text_expression(prefix: &str) -> String {
+    let metadata = format!(
+        "CASE WHEN json_valid({prefix}.metadata_json) THEN {prefix}.metadata_json ELSE '{{}}' END"
+    );
+    let fields = [
+        format!("COALESCE({prefix}.name, '')"),
+        format!("COALESCE({prefix}.logical_path, '')"),
+        format!("COALESCE(json_extract({metadata}, '$.source_artifact_path'), '')"),
+        format!("COALESCE(json_extract({metadata}, '$.source_artifact_path_exact'), '')"),
+        format!("COALESCE(json_extract({metadata}, '$.windows_registry_source_exact_path'), '')"),
+        format!("COALESCE(json_extract({metadata}, '$.registry_key_path'), '')"),
+    ];
+    format!("lower({})", fields.join(" || char(10) || "))
+}
+
+fn timeline_events_cte(text_search: TimelineTextSearch) -> &'static str {
+    match text_search {
+        TimelineTextSearch::Fts => {
+            r#"WITH filtered_events AS MATERIALIZED (
+               SELECT te.*
+                 FROM timeline_entry_search
+                 JOIN timeline_events AS te ON te.entry_id = timeline_entry_search.rowid
+                WHERE timeline_entry_search MATCH :fts_param
+                  AND te.timestamp_sort >= :from_sort
+                  AND te.timestamp_sort <= :to_sort
+                  AND (:evidence_id IS NULL OR te.evidence_id = :evidence_id)
+                  AND lower(te.category) LIKE :cat_param
+                  AND lower(te.timestamp_type) LIKE :type_param
+                  AND :text_param = :text_param
+           )"#
+        }
+        TimelineTextSearch::Like => {
+            r#"WITH filtered_events AS MATERIALIZED (
+               SELECT te.*
+                 FROM timeline_events AS te
+                 JOIN timeline_entry_search AS tes ON tes.rowid = te.entry_id
+                WHERE te.timestamp_sort >= :from_sort
+                  AND te.timestamp_sort <= :to_sort
+                  AND (:evidence_id IS NULL OR te.evidence_id = :evidence_id)
+                  AND lower(te.category) LIKE :cat_param
+                  AND lower(te.timestamp_type) LIKE :type_param
+                  AND lower(tes.search_text) LIKE :text_param
+                  AND :fts_param = :fts_param
+           )"#
+        }
+        TimelineTextSearch::None => {
+            r#"WITH filtered_events AS (
+               SELECT *
+                 FROM timeline_events
+                WHERE timestamp_sort >= :from_sort
+                  AND timestamp_sort <= :to_sort
+                  AND :text_param = :text_param
+                  AND :fts_param = :fts_param
+                  AND (:evidence_id IS NULL OR evidence_id = :evidence_id)
+                  AND lower(category) LIKE :cat_param
+                  AND lower(timestamp_type) LIKE :type_param
+           )"#
+        }
+    }
 }
 
 #[cfg(test)]
@@ -427,6 +1026,44 @@ mod tests {
     }
 
     #[test]
+    fn csv_export_streams_every_matching_event_and_ignores_page_bounds() {
+        let path = timeline_test_db();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("INSERT INTO bookmark_items(entry_id) VALUES(1)", [])
+            .unwrap();
+        drop(conn);
+        let destination = std::env::temp_dir().join(format!(
+            "kdft-timeline-export-{}-{}.csv",
+            std::process::id(),
+            TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let query = TimelineQuery {
+            case_path: path.clone(),
+            evidence_id: Some(7),
+            from_utc: Some("2025".to_string()),
+            to_utc: Some("2026".to_string()),
+            category_filter: Some("Documents and Office".to_string()),
+            timestamp_type_filter: None,
+            text_filter: Some("transfer".to_string()),
+            page: 99,
+            page_size: 1,
+        };
+
+        let report = NativeTimelineService::export_timeline_csv(&query, &destination).unwrap();
+        assert_eq!(report.total_matching, 2);
+        assert_eq!(report.rows_exported, 2);
+        let csv = std::fs::read_to_string(&destination).unwrap();
+        assert!(csv.starts_with('\u{feff}'));
+        assert!(csv.contains("\"timestamp_utc\",\"timestamp_type\""));
+        assert!(csv.contains("2026-03-04T05:06:07.123456Z"));
+        assert!(csv.contains("2025-02-03T04:05:06Z"));
+        assert!(csv.contains("\"true\"\r\n"));
+
+        std::fs::remove_file(destination).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn registry_source_search_returns_decoded_registry_last_write_events() {
         let path = timeline_test_db();
         let conn = Connection::open(&path).unwrap();
@@ -461,6 +1098,46 @@ mod tests {
         assert_eq!(page.events[0].event_origin, "Parsed Registry artifact");
         assert_eq!(page.events[0].artifact_kind, "registry_key");
         assert_eq!(page.events[0].timestamp_type, "Registry Last Write");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn projection_triggers_keep_new_entries_visible_to_trigram_contains_search() {
+        let path = timeline_test_db();
+        let base_query = TimelineQuery {
+            case_path: path.clone(),
+            evidence_id: Some(7),
+            from_utc: Some("2027-01-01".to_string()),
+            to_utc: Some("2027-01-02".to_string()),
+            category_filter: None,
+            timestamp_type_filter: None,
+            text_filter: Some("ter-bui".to_string()),
+            page: 0,
+            page_size: 100,
+        };
+        assert_eq!(
+            NativeTimelineService::query_timeline(&base_query)
+                .unwrap()
+                .total_matching,
+            0
+        );
+
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO filesystem_entries VALUES(9, 7, '/after-build.txt', 'after-build.txt', 0, ?1)",
+            [serde_json::json!({
+                "created_at": "2027-01-01T12:34:56Z",
+                "category_main": "Documents and Office"
+            })
+            .to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let page = NativeTimelineService::query_timeline(&base_query).unwrap();
+        assert_eq!(page.total_matching, 1);
+        assert_eq!(page.events[0].display_name, "after-build.txt");
+        assert_eq!(page.events[0].timestamp_type, "Created");
         std::fs::remove_file(path).unwrap();
     }
 }

@@ -9,14 +9,15 @@ use crate::unlock::{TransientUnlockManager, BITLOCKER_LOCKED_FILESYSTEM};
 use anyhow::{anyhow, bail, Context, Result};
 use kdft_case::progress::{JobProgressState, JobProgressTracker};
 use kdft_case::{
-    list_image_volumes, parse_archive_artifacts, parse_document_artifacts,
+    active_case_id, list_image_volumes, parse_archive_artifacts, parse_document_artifacts,
     parse_embedded_mailboxes, parse_identity_artifacts,
     windows_artifacts::{
         parse_windows_artifacts_with_bitlocker_and_filter, parse_windows_artifacts_with_filter,
         WindowsArtifactFilter,
     },
     windows_registry_artifacts::{
-        parse_windows_registry_artifacts, parse_windows_registry_artifacts_with_bitlocker,
+        parse_windows_registry_artifacts_scoped,
+        parse_windows_registry_artifacts_with_bitlocker_scoped, RegistryProcessingScope,
     },
     ProcessEvidenceOptions, ProcessingProfile,
 };
@@ -142,12 +143,35 @@ impl ProcessingPreset {
         }
     }
 
+    /// Examiner-facing scope disclosure. These descriptions deliberately
+    /// avoid promising a duration: image layout, source counts, read latency,
+    /// and damaged artifacts dominate wall-clock time.
+    pub fn scope_summary(&self) -> &'static str {
+        match self {
+            Self::FullForensicAnalysis => {
+                "All implemented artifact modules, including mail, documents, archives, and bounded 64 KiB content-head capture."
+            }
+            Self::IncidentResponseTriage => {
+                "High-value IR artifacts: filesystem/deleted metadata, targeted Registry, EVTX, browsers, execution/persistence, SRUM, and identities. Skips mail, documents, archives, and content-head capture."
+            }
+            Self::FilesystemMetadataOnly => {
+                "Filesystem and deleted/recovery metadata only; no Registry, event-log, browser, document, archive, or content-head parsing."
+            }
+            Self::Custom => "Examiner-selected modules and limits.",
+        }
+    }
+
+    pub fn timing_disclosure(&self) -> &'static str {
+        "No pre-run ETA is fabricated. Elapsed and per-stage timers start immediately; ETA appears only when a measurable rate and a reliable remaining total exist."
+    }
+
     pub fn apply(&self, groups: &mut ProcessorGroupSelection) {
         match self {
             Self::FilesystemMetadataOnly => {
                 groups.filesystem_metadata = true;
                 groups.deleted_recovery_metadata = true;
                 groups.windows_registry = false;
+                groups.registry_full_tree = false;
                 groups.windows_event_logs = false;
                 groups.browser_activity = false;
                 groups.email = false;
@@ -166,6 +190,7 @@ impl ProcessingPreset {
                 groups.filesystem_metadata = true;
                 groups.deleted_recovery_metadata = true;
                 groups.windows_registry = true;
+                groups.registry_full_tree = false;
                 groups.windows_event_logs = true;
                 groups.browser_activity = true;
                 groups.email = false;
@@ -184,6 +209,7 @@ impl ProcessingPreset {
                 groups.filesystem_metadata = true;
                 groups.deleted_recovery_metadata = true;
                 groups.windows_registry = true;
+                groups.registry_full_tree = false;
                 groups.windows_event_logs = true;
                 groups.browser_activity = true;
                 groups.email = true;
@@ -208,6 +234,11 @@ pub struct ProcessorGroupSelection {
     pub filesystem_metadata: bool,
     pub deleted_recovery_metadata: bool,
     pub windows_registry: bool,
+    /// Explicit opt-in for materializing every allocated Registry key/value.
+    /// Targeted Registry artifacts are decoded whenever `windows_registry` is
+    /// enabled, regardless of this setting.
+    #[serde(default)]
+    pub registry_full_tree: bool,
     pub windows_event_logs: bool,
     pub browser_activity: bool,
     pub email: bool,
@@ -229,6 +260,7 @@ impl Default for ProcessorGroupSelection {
             filesystem_metadata: true,
             deleted_recovery_metadata: true,
             windows_registry: true,
+            registry_full_tree: false,
             windows_event_logs: true,
             browser_activity: true,
             email: true,
@@ -285,6 +317,10 @@ pub struct NativeAnalysisResult {
     pub job_id: i64,
     pub evidence_id: i64,
     pub entries_indexed: usize,
+    pub attempt_entries_indexed: usize,
+    pub replacement_committed: bool,
+    pub canonical_generation_preserved: bool,
+    pub retained_entry_count: usize,
     pub truncated: bool,
     pub partial: bool,
     pub cancelled: bool,
@@ -299,10 +335,10 @@ impl NativeAnalysisResult {
             job_id: self.job_id,
             evidence_id: self.evidence_id,
             entries_indexed: self.entries_indexed,
-            attempt_entries_indexed: self.entries_indexed,
-            replacement_committed: true,
-            canonical_generation_preserved: true,
-            retained_entry_count: self.entries_indexed,
+            attempt_entries_indexed: self.attempt_entries_indexed,
+            replacement_committed: self.replacement_committed,
+            canonical_generation_preserved: self.canonical_generation_preserved,
+            retained_entry_count: self.retained_entry_count,
             truncated: self.truncated,
             partial_artifact_coverage: self.partial,
             completed_with_diagnostics: self.completed_with_diagnostics,
@@ -1236,6 +1272,10 @@ impl NativeProcessingService {
                         job_id: master_job_id,
                         evidence_id: config.evidence_id,
                         entries_indexed: base_res.entries_indexed,
+                        attempt_entries_indexed: base_res.attempt_entries_indexed,
+                        replacement_committed: base_res.replacement_committed,
+                        canonical_generation_preserved: base_res.canonical_generation_preserved,
+                        retained_entry_count: base_res.retained_entry_count,
                         truncated: is_truncated,
                         partial: true,
                         cancelled: is_cancelled,
@@ -1261,25 +1301,50 @@ impl NativeProcessingService {
                         "hives",
                         None,
                     );
+                    let registry_scope = if config.processors.registry_full_tree {
+                        RegistryProcessingScope::FullTree
+                    } else {
+                        RegistryProcessingScope::TargetedArtifacts
+                    };
                     let reg_res = if let Some((vol_idx, ref cred)) = dynamic_bitlocker {
                         let ctx = kdft_case::BitLockerProcessingContext {
                             volume_index: vol_idx,
                             credential: cred.as_case_credential(),
                         };
-                        parse_windows_registry_artifacts_with_bitlocker(
+                        parse_windows_registry_artifacts_with_bitlocker_scoped(
                             &config.case_path,
                             config.evidence_id,
                             ctx,
+                            registry_scope,
                         )
                     } else {
-                        parse_windows_registry_artifacts(&config.case_path, config.evidence_id)
+                        parse_windows_registry_artifacts_scoped(
+                            &config.case_path,
+                            config.evidence_id,
+                            registry_scope,
+                        )
                     };
                     let (status, discovered, terminal, diag) = match reg_res {
                         Ok(res) => {
-                            stage_summaries.push(format!(
-                                "Registry & SRUM: {} hives parsed, {} values indexed (status: {})",
-                                res.hives_parsed, res.generic_values_indexed, res.status
-                            ));
+                            stage_summaries.push(if registry_scope
+                                == RegistryProcessingScope::FullTree
+                            {
+                                format!(
+                                    "Registry & SRUM: {} hives parsed, {} keys and {} values materialized, {} targeted artifacts indexed (status: {})",
+                                    res.hives_parsed,
+                                    res.generic_keys_indexed,
+                                    res.generic_values_indexed,
+                                    res.targeted_artifacts_indexed(),
+                                    res.status
+                                )
+                            } else {
+                                format!(
+                                    "Registry & SRUM fast triage: {} hives parsed, {} targeted artifacts indexed; generic key/value tree not materialized (status: {})",
+                                    res.hives_parsed,
+                                    res.targeted_artifacts_indexed(),
+                                    res.status
+                                )
+                            });
                             let stage_status = if res.status == "cancelled" {
                                 "cancelled"
                             } else if res.hives_parsed == 0 && res.status == "failed" {
@@ -1302,6 +1367,8 @@ impl NativeProcessingService {
                                 res.terminal_sources(),
                                 serde_json::json!({
                                     "derived_registry_values": res.generic_values_indexed,
+                                    "registry_scope": res.registry_scope,
+                                    "targeted_artifacts_indexed": res.targeted_artifacts_indexed(),
                                     "sources_discovered": res.discovered_sources(),
                                     "terminal_sources": res.terminal_sources(),
                                     "hives_found": res.hives_found,
@@ -1605,6 +1672,10 @@ impl NativeProcessingService {
                     job_id: master_job_id,
                     evidence_id: config.evidence_id,
                     entries_indexed: base_res.entries_indexed,
+                    attempt_entries_indexed: base_res.attempt_entries_indexed,
+                    replacement_committed: base_res.replacement_committed,
+                    canonical_generation_preserved: base_res.canonical_generation_preserved,
+                    retained_entry_count: base_res.retained_entry_count,
                     truncated: false,
                     partial: terminal != JobProgressState::Complete,
                     cancelled: tracker.is_cancellation_requested(),
@@ -1737,17 +1808,58 @@ impl NativeProcessingService {
         evidence_id: Option<i64>,
     ) -> Result<Vec<ProcessorCoverageRecord>> {
         let conn = rusqlite::Connection::open(case_path)?;
+        // Coverage uses the same persisted, partial expression indexes as the
+        // Artifacts catalog. Build only the two grouping indexes required by
+        // this projection. This direct compatibility path also supports older
+        // KDFT databases that predate schema_migrations.
+        conn.execute_batch(
+            "PRAGMA temp_store = FILE;
+             CREATE INDEX IF NOT EXISTS ix_filesystem_entries_artifact_catalog
+             ON filesystem_entries(
+                 case_id,
+                 evidence_id,
+                 COALESCE(json_extract(metadata_json, '$.category_main'), 'Uncategorized'),
+                 COALESCE(json_extract(metadata_json, '$.category_sub'), ''),
+                 logical_path,
+                 id
+             )
+             WHERE (entry_kind != 'directory'
+                    OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+                       IN ('registry_hive', 'registry_key'))
+               AND COALESCE(json_extract(metadata_json, '$.category_hidden'), 0) <> 1
+               AND COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+                   NOT IN ('filesystem_parser_error', 'filesystem_parser_summary');
+             CREATE INDEX IF NOT EXISTS ix_filesystem_entries_artifact_catalog_all
+             ON filesystem_entries(
+                 case_id,
+                 COALESCE(json_extract(metadata_json, '$.category_main'), 'Uncategorized'),
+                 COALESCE(json_extract(metadata_json, '$.category_sub'), ''),
+                 logical_path,
+                 id
+             )
+             WHERE (entry_kind != 'directory'
+                    OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+                       IN ('registry_hive', 'registry_key'))
+               AND COALESCE(json_extract(metadata_json, '$.category_hidden'), 0) <> 1
+               AND COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+                   NOT IN ('filesystem_parser_error', 'filesystem_parser_summary');",
+        )
+        .context("preparing bounded processor-coverage catalog indexes")?;
+        let case_id = active_case_id(&conn)?;
         let mut records = Vec::new();
 
         // Check whether processor_executions exists
         let has_proc_execs = conn
             .prepare("SELECT 1 FROM processor_executions LIMIT 0")
             .is_ok();
-        let mut execution_map: std::collections::HashMap<String, (String, usize, usize)> =
-            std::collections::HashMap::new();
+        let mut execution_map: std::collections::HashMap<
+            String,
+            (String, usize, usize, serde_json::Value),
+        > = std::collections::HashMap::new();
         if has_proc_execs {
             let mut stmt = conn.prepare(
-                "SELECT processor_name, status, items_indexed, items_discovered
+                "SELECT processor_name, status, items_indexed, items_discovered,
+                        diagnostics_json
                  FROM processor_executions
                  WHERE (?1 IS NULL OR job_id IN (SELECT id FROM evidence_jobs WHERE evidence_id = ?1))
                  ORDER BY id ASC",
@@ -1758,21 +1870,15 @@ impl NativeProcessingService {
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2).map(|v| v.max(0) as usize).unwrap_or(0),
                     row.get::<_, i64>(3).map(|v| v.max(0) as usize).unwrap_or(0),
+                    row.get::<_, Option<String>>(4)?
+                        .and_then(|value| serde_json::from_str(&value).ok())
+                        .unwrap_or_else(|| serde_json::json!({})),
                 ))
             })?;
-            for (name, status, indexed, disc) in rows.flatten() {
-                execution_map.insert(name, (status, indexed, disc));
+            for (name, status, indexed, disc, diagnostics) in rows.flatten() {
+                execution_map.insert(name, (status, indexed, disc, diagnostics));
             }
         }
-
-        let has_cat_col = conn
-            .prepare("SELECT category_main FROM filesystem_entries LIMIT 0")
-            .is_ok();
-        let cat_col = if has_cat_col {
-            "category_main"
-        } else {
-            "COALESCE(json_extract(metadata_json, '$.category_main'), '')"
-        };
 
         // Helper to resolve processor coverage status
         let resolve_coverage = |group_name: &str,
@@ -1788,7 +1894,7 @@ impl NativeProcessingService {
                         None
                     }
                 });
-                if let Some((status, indexed, disc)) = exec_entry {
+                if let Some((status, indexed, disc, _diagnostics)) = exec_entry {
                     let (disp_status, msg) = match status.as_str() {
                         "completed" => (
                             "Complete".to_string(),
@@ -1808,11 +1914,15 @@ impl NativeProcessingService {
                         ),
                         "canceled" | "cancelled" => (
                             "Canceled".to_string(),
-                            Some("Processor execution was canceled by examiner.".to_string()),
+                            Some(format!(
+                                "Latest processor execution was canceled by the examiner; {row_count} persisted output rows are currently available and may include an earlier committed generation."
+                            )),
                         ),
                         "failed" => (
                             "Failed".to_string(),
-                            Some("Processor reported a terminal failure.".to_string()),
+                            Some(format!(
+                                "Latest processor execution failed; {row_count} persisted output rows are currently available and may include an earlier committed generation."
+                            )),
                         ),
                         "running" => (
                             "Active".to_string(),
@@ -1834,7 +1944,9 @@ impl NativeProcessingService {
                         ),
                         "interrupted" => (
                             "Interrupted".to_string(),
-                            Some("Processor was interrupted before finishing.".to_string()),
+                            Some(format!(
+                                "Latest processor execution was interrupted; {row_count} persisted output rows are currently available and may include an earlier committed generation."
+                            )),
                         ),
                         other => (other.to_string(), None),
                     };
@@ -1856,13 +1968,110 @@ impl NativeProcessingService {
             }
         };
 
-        let fs_count: usize = conn
-            .query_row(
-                "SELECT COUNT(*) FROM filesystem_entries WHERE (?1 IS NULL OR evidence_id = ?1)",
-                [evidence_id],
-                |r| r.get(0),
+        // One indexed category aggregation replaces the previous sequence of
+        // JSON predicates and path wildcards, each of which scanned the whole
+        // filesystem_entries table on large cases.
+        let catalog_sql = if evidence_id.is_some() {
+            "SELECT COALESCE(json_extract(metadata_json, '$.category_main'), 'Uncategorized'),
+                    COALESCE(json_extract(metadata_json, '$.category_sub'), ''),
+                    COUNT(*)
+               FROM filesystem_entries
+              WHERE case_id = ?1 AND evidence_id = ?2
+                AND (entry_kind != 'directory'
+                     OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+                        IN ('registry_hive', 'registry_key'))
+                AND COALESCE(json_extract(metadata_json, '$.category_hidden'), 0) <> 1
+                AND COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+                    NOT IN ('filesystem_parser_error', 'filesystem_parser_summary')
+              GROUP BY 1, 2"
+        } else {
+            "SELECT COALESCE(json_extract(metadata_json, '$.category_main'), 'Uncategorized'),
+                    COALESCE(json_extract(metadata_json, '$.category_sub'), ''),
+                    COUNT(*)
+               FROM filesystem_entries
+              WHERE case_id = ?1
+                AND (entry_kind != 'directory'
+                     OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+                        IN ('registry_hive', 'registry_key'))
+                AND COALESCE(json_extract(metadata_json, '$.category_hidden'), 0) <> 1
+                AND COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+                    NOT IN ('filesystem_parser_error', 'filesystem_parser_summary')
+              GROUP BY 1, 2"
+        };
+        let mut catalog_stmt = conn.prepare(catalog_sql)?;
+        let mut catalog_counts = std::collections::HashMap::<(String, String), usize>::new();
+        if let Some(evidence_id) = evidence_id {
+            let rows = catalog_stmt.query_map(rusqlite::params![case_id, evidence_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?.max(0) as usize,
+                ))
+            })?;
+            for row in rows {
+                let (main, sub, count) = row?;
+                catalog_counts.insert((main, sub), count);
+            }
+        } else {
+            let rows = catalog_stmt.query_map([case_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?.max(0) as usize,
+                ))
+            })?;
+            for row in rows {
+                let (main, sub, count) = row?;
+                catalog_counts.insert((main, sub), count);
+            }
+        }
+        drop(catalog_stmt);
+
+        let count_main = |main: &str| -> usize {
+            catalog_counts
+                .iter()
+                .filter(|((candidate, _), _)| candidate == main)
+                .map(|(_, count)| *count)
+                .sum()
+        };
+        let count_sub = |main: &str, sub: &str| -> usize {
+            catalog_counts
+                .get(&(main.to_string(), sub.to_string()))
+                .copied()
+                .unwrap_or(0)
+        };
+        let diagnostic_count = |processor: &str, fields: &[&str]| -> usize {
+            execution_map
+                .get(processor)
+                .map(|(_, _, _, diagnostics)| {
+                    fields
+                        .iter()
+                        .filter_map(|field| diagnostics.get(*field))
+                        .filter_map(serde_json::Value::as_u64)
+                        .filter_map(|value| usize::try_from(value).ok())
+                        .max()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0)
+        };
+
+        let fs_count: usize = if let Some(evidence_id) = evidence_id {
+            conn.query_row(
+                "SELECT COUNT(*) FROM filesystem_entries WHERE case_id = ?1 AND evidence_id = ?2",
+                rusqlite::params![case_id, evidence_id],
+                |row| row.get::<_, i64>(0),
             )
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(0) as usize
+        } else {
+            conn.query_row(
+                "SELECT COUNT(*) FROM filesystem_entries WHERE case_id = ?1",
+                [case_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize
+        };
         records.push(resolve_coverage(
             "Filesystem & NTFS Metadata",
             "All allocated and indexed files",
@@ -1870,13 +2079,7 @@ impl NativeProcessingService {
             fs_count,
         ));
 
-        let del_count: usize = conn
-            .query_row(
-                "SELECT COUNT(*) FROM filesystem_entries WHERE is_deleted = 1 AND (?1 IS NULL OR evidence_id = ?1)",
-                [evidence_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+        let del_count = count_sub("Recovery", "Deleted files");
         records.push(resolve_coverage(
             "Deleted & Recovery Records",
             "Carved and flagged deleted MFT entries",
@@ -1884,12 +2087,14 @@ impl NativeProcessingService {
             del_count,
         ));
 
-        let reg_sql = format!(
-            "SELECT COUNT(*) FROM filesystem_entries WHERE ({cat_col} = 'Registry' OR COALESCE(json_extract(metadata_json, '$.windows_registry_derived'), 0) = 1) AND (?1 IS NULL OR evidence_id = ?1)"
-        );
-        let reg_count: usize = conn
-            .query_row(&reg_sql, [evidence_id], |r| r.get(0))
-            .unwrap_or(0);
+        // Targeted Registry findings are intentionally categorized by their
+        // forensic meaning (execution, identity, networking, and so on), not
+        // forced into a Registry-only tree.  The persisted processor
+        // diagnostics therefore provide the authoritative output-row count.
+        let reg_count = count_main("Windows Registry").max(diagnostic_count(
+            "windows_registry",
+            &["targeted_artifacts_indexed", "derived_registry_values"],
+        ));
         records.push(resolve_coverage(
             "Windows Registry",
             "System, SAM, Software, NTUSER hives",
@@ -1897,12 +2102,7 @@ impl NativeProcessingService {
             reg_count,
         ));
 
-        let evtx_sql = format!(
-            "SELECT COUNT(*) FROM filesystem_entries WHERE ({cat_col} = 'Event Logs' OR logical_path LIKE '%.evtx') AND (?1 IS NULL OR evidence_id = ?1)"
-        );
-        let evtx_count: usize = conn
-            .query_row(&evtx_sql, [evidence_id], |r| r.get(0))
-            .unwrap_or(0);
+        let evtx_count = count_sub("Operating System", "Windows EVTX records");
         records.push(resolve_coverage(
             "Windows Event Logs",
             "Winevt/Logs EVTX records",
@@ -1910,12 +2110,7 @@ impl NativeProcessingService {
             evtx_count,
         ));
 
-        let web_sql = format!(
-            "SELECT COUNT(*) FROM filesystem_entries WHERE ({cat_col} = 'Web Activity' OR {cat_col} = 'Browser' OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '') LIKE 'browser_%') AND (?1 IS NULL OR evidence_id = ?1)"
-        );
-        let web_count: usize = conn
-            .query_row(&web_sql, [evidence_id], |r| r.get(0))
-            .unwrap_or(0);
+        let web_count = count_main("Web Activity");
         records.push(resolve_coverage(
             "Web Browsers",
             "Chrome, Edge, Firefox history & cache",
@@ -1923,12 +2118,7 @@ impl NativeProcessingService {
             web_count,
         ));
 
-        let pf_sql = format!(
-            "SELECT COUNT(*) FROM filesystem_entries WHERE ({cat_col} LIKE '%Execution%' OR logical_path LIKE '%.pf' OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '') = 'windows_prefetch') AND (?1 IS NULL OR evidence_id = ?1)"
-        );
-        let pf_count: usize = conn
-            .query_row(&pf_sql, [evidence_id], |r| r.get(0))
-            .unwrap_or(0);
+        let pf_count = count_sub("Program Execution", "Execution artifacts");
         records.push(resolve_coverage(
             "Prefetch & Execution",
             "Windows Prefetch (*.pf)",
@@ -1936,12 +2126,7 @@ impl NativeProcessingService {
             pf_count,
         ));
 
-        let lnk_sql = format!(
-            "SELECT COUNT(*) FROM filesystem_entries WHERE ({cat_col} LIKE '%LNK%' OR logical_path LIKE '%.lnk' OR logical_path LIKE '%.automaticDestinations-ms') AND (?1 IS NULL OR evidence_id = ?1)"
-        );
-        let lnk_count: usize = conn
-            .query_row(&lnk_sql, [evidence_id], |r| r.get(0))
-            .unwrap_or(0);
+        let lnk_count = count_sub("Program Execution", "Shortcuts and jump lists");
         records.push(resolve_coverage(
             "LNK & Jump Lists",
             "Shell shortcuts and AutomaticDestinations",
@@ -1949,25 +2134,18 @@ impl NativeProcessingService {
             lnk_count,
         ));
 
-        let doc_sql = format!(
-            "SELECT COUNT(*) FROM filesystem_entries WHERE ({cat_col} = 'Documents') AND (?1 IS NULL OR evidence_id = ?1)"
-        );
-        let doc_count: usize = conn
-            .query_row(&doc_sql, [evidence_id], |r| r.get(0))
-            .unwrap_or(0);
+        // The document category is a source-file catalog. Parsed document
+        // output is stored as searchable text segments on those source rows,
+        // so counting catalog files would misstate parser output coverage.
+        let doc_count = diagnostic_count("documents", &["segments_indexed"]);
         records.push(resolve_coverage(
             "Documents & Office",
-            "Office, PDF, text documents",
+            "Parsed Office, PDF, and text segments",
             Some("documents"),
             doc_count,
         ));
 
-        let id_sql = format!(
-            "SELECT COUNT(*) FROM filesystem_entries WHERE ({cat_col} = 'Accounts & Identity' OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '') = 'local_account') AND (?1 IS NULL OR evidence_id = ?1)"
-        );
-        let id_count: usize = conn
-            .query_row(&id_sql, [evidence_id], |r| r.get(0))
-            .unwrap_or(0);
+        let id_count = count_main("Accounts and Identity");
         records.push(resolve_coverage(
             "Accounts & Identity",
             "User profiles, security identifiers",
@@ -2028,6 +2206,39 @@ mod tests {
         assert!(groups.filesystem_metadata);
         assert!(groups.windows_registry);
         assert!(groups.hashing_content_capture);
+        assert!(ProcessingPreset::IncidentResponseTriage
+            .scope_summary()
+            .contains("Skips mail, documents, archives"));
+        assert!(ProcessingPreset::FullForensicAnalysis
+            .timing_disclosure()
+            .contains("No pre-run ETA"));
+    }
+
+    #[test]
+    fn cancelled_native_analysis_summary_preserves_canonical_inventory_counts() {
+        let summary = NativeAnalysisResult {
+            job_id: 8,
+            evidence_id: 3,
+            entries_indexed: 0,
+            attempt_entries_indexed: 321_238,
+            replacement_committed: false,
+            canonical_generation_preserved: true,
+            retained_entry_count: 403_321,
+            truncated: false,
+            partial: true,
+            cancelled: true,
+            completed_with_diagnostics: false,
+            terminal_state: JobProgressState::Cancelled,
+            stage_summaries: vec!["Filesystem inventory cancelled".to_string()],
+        }
+        .into_summary();
+
+        assert_eq!(summary.entries_indexed, 0);
+        assert_eq!(summary.attempt_entries_indexed, 321_238);
+        assert!(!summary.replacement_committed);
+        assert!(summary.canonical_generation_preserved);
+        assert_eq!(summary.retained_entry_count, 403_321);
+        assert_eq!(summary.status, "cancelled");
     }
 
     #[test]
@@ -2041,21 +2252,35 @@ mod tests {
                 .as_nanos()
         );
         let case_path = std::env::temp_dir().join(unique);
+        kdft_case::create_case(
+            &case_path,
+            kdft_case::CreateCaseOptions {
+                name: "Coverage Projection Case".to_string(),
+                examiner_name: Some("Examiner".to_string()),
+                case_number: None,
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )
+        .expect("create coverage fixture case");
         let conn = rusqlite::Connection::open(&case_path).expect("create coverage fixture");
         conn.execute_batch(
-            "CREATE TABLE filesystem_entries(
-                 id INTEGER PRIMARY KEY,
-                 evidence_id INTEGER NOT NULL,
-                 logical_path TEXT NOT NULL,
-                 category_main TEXT,
-                 is_deleted INTEGER NOT NULL DEFAULT 0
-             );
+            "INSERT INTO evidence_sources(
+                 id, case_id, display_name, source_kind, source_path
+             ) VALUES (7, 1, 'Coverage Evidence', 'image', 'C:/mock/coverage.E01');
              INSERT INTO filesystem_entries(
-                 id, evidence_id, logical_path, category_main, is_deleted
+                 id, case_id, evidence_id, logical_path, name, entry_kind,
+                 is_deleted, metadata_json
              ) VALUES
-                 (1, 7, '/Windows/System32/config/SYSTEM', 'Registry', 0),
-                 (2, 7, '/Windows/Prefetch/EXAMPLE.PF', 'Execution', 0),
-                 (3, 7, '/Recovery/deleted.bin', 'Recovery', 1);",
+                 (1, 1, 7, '/Windows/System32/config/SYSTEM', 'SYSTEM', 'file', 0,
+                  '{\"category_main\":\"Windows Registry\",\"category_sub\":\"Hives\",\"artifact_kind\":\"registry_hive\"}'),
+                 (2, 1, 7, '/Windows/Prefetch/EXAMPLE.PF', 'EXAMPLE.PF', 'record', 0,
+                  '{\"category_main\":\"Program Execution\",\"category_sub\":\"Execution artifacts\",\"artifact_kind\":\"windows_prefetch_record\"}'),
+                 (3, 1, 7, '/Recovery/deleted.bin', 'deleted.bin', 'record', 1,
+                  '{\"category_main\":\"Recovery\",\"category_sub\":\"Deleted files\",\"artifact_kind\":\"deleted_file_record\"}');",
         )
         .expect("populate coverage fixture");
         drop(conn);
@@ -2494,7 +2719,7 @@ mod tests {
             "completed",
             42,
             42,
-            &serde_json::json!({"hives": 3}),
+            &serde_json::json!({"hives": 3, "targeted_artifacts_indexed": 73}),
         )
         .expect("record windows_registry execution");
 
@@ -2519,12 +2744,12 @@ mod tests {
             .find(|c| c.group_name == "Windows Registry")
             .expect("reg cov");
         assert_eq!(reg_cov.status, "Complete");
-        assert_eq!(reg_cov.count, 0);
+        assert_eq!(reg_cov.count, 73);
         assert!(reg_cov
             .message
             .as_deref()
             .is_some_and(|message| message.contains("42 of 42 candidate sources")
-                && message.contains("0 output rows")));
+                && message.contains("73 output rows")));
 
         let web_cov = cov
             .iter()

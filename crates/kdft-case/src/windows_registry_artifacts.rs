@@ -33,9 +33,33 @@ const MAX_EMBEDDED_REGISTRY_HIVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_EMBEDDED_REGISTRY_ENTRIES: usize = 5_000_000;
 static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// Controls whether Registry processing emits only examiner-useful decoded
+/// artifacts or also materializes every allocated key and value as a case row.
+///
+/// Targeted artifact extraction still parses the complete allocated hive so
+/// sources such as UserAssist, ShellBags, RecentDocs, RunMRU, Amcache, and
+/// ShimCache are not skipped. It avoids the expensive JSON cloning and SQLite
+/// insertion of hundreds of thousands of generic Registry rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistryProcessingScope {
+    TargetedArtifacts,
+    FullTree,
+}
+
+impl RegistryProcessingScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TargetedArtifacts => "targeted_artifacts",
+            Self::FullTree => "full_tree",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct WindowsRegistryArtifactParseResult {
     pub evidence_id: i64,
+    pub registry_scope: String,
     pub hives_found: usize,
     pub hives_parsed: usize,
     pub hives_failed: usize,
@@ -99,6 +123,26 @@ impl WindowsRegistryArtifactParseResult {
             .saturating_add(self.srum_sources_validated)
             .saturating_add(self.srum_sources_failed)
             .saturating_add(self.srum_sources_cancelled)
+    }
+
+    /// Examiner-facing decoded records, excluding the generic key/value tree
+    /// and source-level coverage counters.
+    pub fn targeted_artifacts_indexed(&self) -> usize {
+        self.amcache_records_indexed
+            .saturating_add(self.userassist_records_indexed)
+            .saturating_add(self.shellbag_records_indexed)
+            .saturating_add(self.recent_docs_records_indexed)
+            .saturating_add(self.run_mru_records_indexed)
+            .saturating_add(self.typed_paths_records_indexed)
+            .saturating_add(self.search_query_records_indexed)
+            .saturating_add(self.network_drive_records_indexed)
+            .saturating_add(self.mount_point_records_indexed)
+            .saturating_add(self.muicache_records_indexed)
+            .saturating_add(self.first_logon_records_indexed)
+            .saturating_add(self.startup_records_indexed)
+            .saturating_add(self.shimcache_records_indexed)
+            .saturating_add(self.regripper_lines_indexed)
+            .saturating_add(self.srum_records_indexed)
     }
 }
 
@@ -222,7 +266,19 @@ pub fn parse_windows_registry_artifacts(
     case_path: &Path,
     evidence_id: i64,
 ) -> Result<WindowsRegistryArtifactParseResult> {
-    parse_windows_registry_artifacts_impl(case_path, evidence_id, None)
+    parse_windows_registry_artifacts_scoped(
+        case_path,
+        evidence_id,
+        RegistryProcessingScope::FullTree,
+    )
+}
+
+pub fn parse_windows_registry_artifacts_scoped(
+    case_path: &Path,
+    evidence_id: i64,
+    scope: RegistryProcessingScope,
+) -> Result<WindowsRegistryArtifactParseResult> {
+    parse_windows_registry_artifacts_impl(case_path, evidence_id, None, scope)
 }
 
 /// Parses indexed registry and SRUM sources through a worker-local plaintext
@@ -233,7 +289,21 @@ pub fn parse_windows_registry_artifacts_with_bitlocker(
     evidence_id: i64,
     context: BitLockerProcessingContext<'_>,
 ) -> Result<WindowsRegistryArtifactParseResult> {
-    parse_windows_registry_artifacts_impl(case_path, evidence_id, Some(context))
+    parse_windows_registry_artifacts_with_bitlocker_scoped(
+        case_path,
+        evidence_id,
+        context,
+        RegistryProcessingScope::FullTree,
+    )
+}
+
+pub fn parse_windows_registry_artifacts_with_bitlocker_scoped(
+    case_path: &Path,
+    evidence_id: i64,
+    context: BitLockerProcessingContext<'_>,
+    scope: RegistryProcessingScope,
+) -> Result<WindowsRegistryArtifactParseResult> {
+    parse_windows_registry_artifacts_impl(case_path, evidence_id, Some(context), scope)
 }
 
 fn active_cancellation_requested() -> bool {
@@ -252,6 +322,7 @@ fn parse_windows_registry_artifacts_impl(
     case_path: &Path,
     evidence_id: i64,
     bitlocker_context: Option<BitLockerProcessingContext<'_>>,
+    scope: RegistryProcessingScope,
 ) -> Result<WindowsRegistryArtifactParseResult> {
     let candidates = registry_candidates(case_path, evidence_id)?;
     let srum_candidates = srum_candidates(case_path, evidence_id)?;
@@ -262,6 +333,7 @@ fn parse_windows_registry_artifacts_impl(
     ));
     let mut result = WindowsRegistryArtifactParseResult {
         evidence_id,
+        registry_scope: scope.as_str().to_string(),
         hives_found: candidates.len(),
         srum_sources_seen,
         limitations: vec![
@@ -281,6 +353,12 @@ fn parse_windows_registry_artifacts_impl(
         status: "completed".to_string(),
         ..WindowsRegistryArtifactParseResult::default()
     };
+    if scope == RegistryProcessingScope::TargetedArtifacts {
+        result.limitations.push(
+            "Fast triage scope decoded targeted Registry artifacts from the complete allocated hive but did not materialize every generic key and value as a case row. Re-run with complete Registry tree indexing only when raw tree browsing is required."
+                .to_string(),
+        );
+    }
     let mut read_session = if let Some(context) = bitlocker_context {
         EvidenceReadSession::open_with_bitlocker(case_path, evidence_id, context)?
     } else {
@@ -297,7 +375,7 @@ fn parse_windows_registry_artifacts_impl(
             break;
         }
         super::progress::progress_current(candidate.exact_path.clone());
-        match parse_one_hive(case_path, &mut read_session, evidence_id, candidate) {
+        match parse_one_hive(case_path, &mut read_session, evidence_id, candidate, scope) {
             Ok(counts) => {
                 result.hives_parsed = result.hives_parsed.saturating_add(1);
                 result.generic_keys_indexed = result
@@ -1126,6 +1204,7 @@ fn parse_one_hive(
     read_session: &mut EvidenceReadSession,
     evidence_id: i64,
     candidate: &HiveCandidate,
+    scope: RegistryProcessingScope,
 ) -> Result<DerivedCounts> {
     let (directory, staging_path) =
         reserve_staging_destination(candidate.entry_id, &candidate.name)?;
@@ -1187,12 +1266,8 @@ fn parse_one_hive(
         )
         .with_context(|| format!("parsing Registry hive {}", candidate.exact_path))?;
         let is_standalone = candidate.logical_path.starts_with("/Registry/");
-        let (mut records, mut counts) = if is_standalone {
-            fail_if_active_cancellation_requested("Registry artifact derivation")?;
-            derive_specialized_hive_records(candidate, &import)?
-        } else {
-            derive_hive_records(candidate, &import)?
-        };
+        let (mut records, mut counts) =
+            derive_hive_records_for_scope(candidate, &import, scope, is_standalone)?;
         fail_if_active_cancellation_requested("Registry external parser dispatch")?;
         if let Some(tool_path) =
             super::external_tools::configured_tool("KDFT_REGRIPPER_PATH", &["rip.exe", "rip"])
@@ -1228,6 +1303,20 @@ fn parse_one_hive(
         .with_context(|| format!("removing staged hive directory {}", directory.display()))?;
     replace_source_records(case_path, evidence_id, candidate, &records)?;
     Ok(counts)
+}
+
+fn derive_hive_records_for_scope(
+    candidate: &HiveCandidate,
+    import: &RegistryImportData,
+    scope: RegistryProcessingScope,
+    is_standalone: bool,
+) -> Result<(Vec<DerivedRecord>, DerivedCounts)> {
+    if is_standalone || scope == RegistryProcessingScope::TargetedArtifacts {
+        fail_if_active_cancellation_requested("Registry artifact derivation")?;
+        derive_specialized_hive_records(candidate, import)
+    } else {
+        derive_hive_records(candidate, import)
+    }
 }
 
 const REGRIPPER_LINE_LIMIT: usize = 200_000;
@@ -3857,5 +3946,71 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("byte offset within the recovered Registry hive file"));
+    }
+
+    #[test]
+    fn targeted_scope_emits_specialized_artifacts_without_generic_tree_rows() {
+        let import = RegistryImportData {
+            entries: vec![RegistryImportEntry {
+                logical_path:
+                    "/Registry/NTUSER/Software/Microsoft/Windows/CurrentVersion/Run/Agent"
+                        .to_string(),
+                display_name: "Agent".to_string(),
+                entry_kind: "record",
+                size_bytes: Some(24),
+                metadata: serde_json::json!({
+                    "artifact_kind": "registry_value",
+                    "registry_key_path": "ROOT\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                    "registry_key_last_write_utc": "2026-10-05T00:00:06Z",
+                    "registry_value_name": "Agent",
+                    "registry_value_type": "REG_SZ",
+                    "registry_value_data": "agent.exe",
+                }),
+                raw_value_bytes: None,
+            }],
+            keys_indexed: 1,
+            values_indexed: 1,
+            total_entries_seen: 1,
+            truncated: false,
+            root_logical_path: "/Registry/NTUSER".to_string(),
+        };
+        let candidate = HiveCandidate {
+            entry_id: 901,
+            source_job_id: 90,
+            logical_path: "/Image Analysis/Users/Alice/NTUSER.DAT".to_string(),
+            exact_path: "Users/Alice/NTUSER.DAT".to_string(),
+            name: "NTUSER.DAT".to_string(),
+            size: None,
+        };
+
+        let (targeted, targeted_counts) = derive_hive_records_for_scope(
+            &candidate,
+            &import,
+            RegistryProcessingScope::TargetedArtifacts,
+            false,
+        )
+        .expect("derive targeted Registry artifacts");
+        let (full, full_counts) = derive_hive_records_for_scope(
+            &candidate,
+            &import,
+            RegistryProcessingScope::FullTree,
+            false,
+        )
+        .expect("derive full Registry tree and artifacts");
+
+        assert_eq!(targeted_counts.generic_keys, 0);
+        assert_eq!(targeted_counts.generic_values, 0);
+        assert_eq!(targeted_counts.startup, 1);
+        assert_eq!(targeted.len(), 1);
+        assert_eq!(
+            targeted[0].metadata["artifact_kind"],
+            "windows_startup_record"
+        );
+        assert_eq!(full_counts.generic_keys, 1);
+        assert_eq!(full_counts.generic_values, 1);
+        assert!(full.len() > targeted.len());
+        assert!(full
+            .iter()
+            .any(|record| record.metadata["artifact_kind"] == "registry_value"));
     }
 }

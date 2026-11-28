@@ -10,6 +10,8 @@ use kdft_desktop_core::{
     JobProgressSnapshot, ProcessEvidenceSummary, ProcessingJobRecord, ProcessorCoverageRecord,
 };
 
+use crate::app::format_elapsed;
+
 pub enum ProcessingViewAction {
     None,
     CancelProcessing,
@@ -176,10 +178,14 @@ pub fn show(
                         }
                         if let Some(eta) = snap.eta_seconds {
                             ui.separator();
-                            ui.label(format!("ETA: {eta}s"));
+                            ui.label(format!("ETA: {}", format_elapsed(eta.saturating_mul(1_000))));
                         }
                         ui.separator();
-                        ui.label(format!("Elapsed: {}s (Stage: {}s)", snap.elapsed_ms / 1000, snap.stage_elapsed_ms / 1000));
+                        ui.label(format!(
+                            "Elapsed: {} (Stage: {})",
+                            format_elapsed(snap.elapsed_ms),
+                            format_elapsed(snap.stage_elapsed_ms)
+                        ));
                     });
 
                     if let Some(obj) = &snap.current_object {

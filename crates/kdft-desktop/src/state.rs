@@ -463,6 +463,7 @@ pub struct ArtifactsViewState {
     pub has_more: bool,
     pub total_count: Option<i64>,
     pub loading: bool,
+    pub loading_message: Option<String>,
     pub error: Option<String>,
     pub cached_generation: Option<i64>,
     pub active_tree_request_id: u64,
@@ -483,6 +484,7 @@ impl ArtifactsViewState {
         self.selected_artifact = None;
         self.error = None;
         self.loading = false;
+        self.loading_message = None;
     }
 }
 
@@ -514,6 +516,9 @@ pub struct TimelineViewState {
     pub has_more: bool,
     pub total_matching: usize,
     pub loading: bool,
+    pub loading_message: Option<String>,
+    pub exporting: bool,
+    pub export_status: Option<String>,
     pub error: Option<String>,
 }
 
@@ -531,6 +536,9 @@ impl Default for TimelineViewState {
             has_more: false,
             total_matching: 0,
             loading: false,
+            loading_message: None,
+            exporting: false,
+            export_status: None,
             error: None,
         }
     }
@@ -543,9 +551,14 @@ pub struct ReportViewState {
     pub include_artifacts: bool,
     pub include_timeline: bool,
     pub include_bookmarks: bool,
+    pub evtx_include_raw_json: bool,
+    pub registry_include_raw_metadata_json: bool,
     pub preview: Option<ReportPreview>,
     pub export_status: Option<String>,
     pub loading: bool,
+    pub loading_message: Option<String>,
+    pub evtx_export_rows: Option<u64>,
+    pub evtx_export_cancelling: bool,
     pub error: Option<String>,
 }
 
@@ -557,9 +570,14 @@ impl Default for ReportViewState {
             include_artifacts: true,
             include_timeline: true,
             include_bookmarks: true,
+            evtx_include_raw_json: false,
+            registry_include_raw_metadata_json: false,
             preview: None,
             export_status: None,
             loading: false,
+            loading_message: None,
+            evtx_export_rows: None,
+            evtx_export_cancelling: false,
             error: None,
         }
     }

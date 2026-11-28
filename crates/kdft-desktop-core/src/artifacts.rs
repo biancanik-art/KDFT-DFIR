@@ -5,13 +5,14 @@
 //! Provides SQL-backed, bounded pagination across categorized forensic entries
 //! without full-table vectors or silent truncation.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use kdft_case::{
     active_case_id, list_entries_by_category_filtered, open_existing_case, read_case_generation,
     CategoryCount, CategoryEntryCursor, CategoryEntryFilters,
 };
-use rusqlite::TransactionBehavior;
+use rusqlite::{OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_ARTIFACTS_PAGE_SIZE: usize = 100;
@@ -45,7 +46,7 @@ pub struct ArtifactPageSnapshot {
     pub category_sub: Option<String>,
     pub rows: Vec<ArtifactRow>,
     pub total_in_category: i64,
-    pub total_matching: i64,
+    pub total_matching: Option<i64>,
     pub limit: usize,
     pub next_cursor: Option<CategoryEntryCursor>,
     pub has_more: bool,
@@ -90,6 +91,12 @@ pub struct ArtifactRow {
     pub value_type: Option<String>,
     pub value_preview: Option<String>,
     pub key_last_written: Option<String>,
+    #[serde(default)]
+    pub registry_timestamp_utc: Option<String>,
+    #[serde(default)]
+    pub registry_source_hive: Option<String>,
+    #[serde(default)]
+    pub registry_decoded_summary: Option<String>,
     pub browser_url: Option<String>,
     pub visit_time_utc: Option<String>,
     pub visit_origin: Option<String>,
@@ -99,13 +106,46 @@ pub struct ArtifactRow {
     pub originator_sync_guid_short: Option<String>,
     pub originator_sync_guid_full: Option<String>,
     pub originator_sync_guid_note: Option<String>,
+    #[serde(default)]
+    pub evtx_timestamp_utc: Option<String>,
+    #[serde(default)]
+    pub evtx_event_id: Option<String>,
+    #[serde(default)]
+    pub evtx_event_title: Option<String>,
+    #[serde(default)]
+    pub evtx_level: Option<String>,
+    #[serde(default)]
+    pub evtx_provider: Option<String>,
+    #[serde(default)]
+    pub evtx_channel: Option<String>,
+    #[serde(default)]
+    pub evtx_computer: Option<String>,
+    #[serde(default)]
+    pub evtx_user: Option<String>,
+    #[serde(default)]
+    pub evtx_payload_preview: Option<String>,
+    /// Indexed filesystem entry that owns the original evidence bytes for a
+    /// parser-derived row.  This is intentionally separate from `id`: `id`
+    /// identifies the decoded finding, while `source_entry_id` identifies the
+    /// byte-backed source file (for example Chromium's `Preferences`).
+    #[serde(default)]
+    pub source_entry_id: Option<i64>,
+    /// Exact logical evidence path associated with `source_entry_id` when the
+    /// parser persisted one.  Synthetic `/Parsed Artifacts/.../*.record` paths
+    /// must never be presented as if they were evidence-file byte streams.
+    #[serde(default)]
+    pub source_logical_path: Option<String>,
+    /// Source volume recorded by the parser.  Older rows may omit it; callers
+    /// may still read by indexed entry ID, but must not invent coordinates.
+    #[serde(default)]
+    pub source_volume_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArtifactsPage {
     pub rows: Vec<ArtifactRow>,
     pub total_in_category: i64,
-    pub total_matching: i64,
+    pub total_matching: Option<i64>,
     pub limit: usize,
     pub next_cursor: Option<CategoryEntryCursor>,
     pub has_more: bool,
@@ -113,7 +153,164 @@ pub struct ArtifactsPage {
 
 pub struct NativeArtifactService;
 
+#[derive(Debug, Clone)]
+struct VerifiedSourceEntry {
+    evidence_id: i64,
+    logical_path: String,
+    volume_index: Option<usize>,
+}
+
+fn candidate_source_entry_id(metadata: &serde_json::Value) -> Option<i64> {
+    [
+        "source_entry_id",
+        "derived_from_entry_id",
+        "windows_artifact_source_entry_id",
+        "windows_registry_source_entry_id",
+        "archive_derived_from_entry_id",
+    ]
+    .iter()
+    .find_map(|key| metadata.get(*key).and_then(json_i64))
+}
+
+fn verified_source_entries(
+    case_path: &Path,
+    candidate_ids: &HashSet<i64>,
+) -> Result<HashMap<i64, VerifiedSourceEntry>> {
+    if candidate_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let conn = open_existing_case(case_path)?;
+    let case_id = active_case_id(&conn)?;
+    let mut statement = conn.prepare(
+        "SELECT evidence_id, logical_path, entry_kind, metadata_json
+           FROM filesystem_entries
+          WHERE case_id = ?1 AND id = ?2",
+    )?;
+    let mut verified = HashMap::with_capacity(candidate_ids.len());
+    for source_id in candidate_ids {
+        let source = statement
+            .query_row(rusqlite::params![case_id, source_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .optional()?;
+        let Some((evidence_id, logical_path, entry_kind, metadata_json)) = source else {
+            continue;
+        };
+        let normalized_path = logical_path.to_ascii_lowercase();
+        if entry_kind == "record"
+            || normalized_path.starts_with("/parsed artifacts/")
+            || normalized_path.starts_with("/windows artifacts/")
+        {
+            continue;
+        }
+        let volume_index = metadata_json
+            .as_deref()
+            .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+            .as_ref()
+            .and_then(|metadata| {
+                [
+                    "volume_index",
+                    "source_volume_index",
+                    "partition_table_index",
+                ]
+                .iter()
+                .find_map(|key| metadata.get(*key).and_then(json_usize))
+            });
+        verified.insert(
+            *source_id,
+            VerifiedSourceEntry {
+                evidence_id,
+                logical_path,
+                volume_index,
+            },
+        );
+    }
+    Ok(verified)
+}
+
 impl NativeArtifactService {
+    /// Ensures the persisted expression index used by the artifact taxonomy and
+    /// category pages. New cases create it with the base schema; older cases
+    /// pay this disk-backed build cost once instead of JSON-scanning every row
+    /// on every Artifacts-tab visit.
+    pub fn ensure_artifact_catalog_index(case_path: &Path) -> Result<bool> {
+        let conn = open_existing_case(case_path)?;
+        let existing_count = conn.query_row(
+            "SELECT COUNT(*)
+               FROM sqlite_master
+              WHERE type = 'index'
+                AND name IN (
+                    'ix_filesystem_entries_artifact_catalog',
+                     'ix_filesystem_entries_artifact_catalog_all',
+                     'ix_filesystem_entries_artifact_path',
+                     'ix_filesystem_entries_artifact_path_all'
+                )",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+        if existing_count == 4 {
+            return Ok(false);
+        }
+        // FILE prevents a large legacy case from turning index construction
+        // into a RAM spike on constrained examiner machines.
+        conn.execute_batch(
+            "PRAGMA temp_store = FILE;
+             CREATE INDEX IF NOT EXISTS ix_filesystem_entries_artifact_catalog
+             ON filesystem_entries(
+                 case_id,
+                 evidence_id,
+                 COALESCE(json_extract(metadata_json, '$.category_main'), 'Uncategorized'),
+                 COALESCE(json_extract(metadata_json, '$.category_sub'), ''),
+                 logical_path,
+                 id
+             )
+             WHERE (entry_kind != 'directory'
+                    OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+                       IN ('registry_hive', 'registry_key'))
+               AND COALESCE(json_extract(metadata_json, '$.category_hidden'), 0) <> 1
+               AND COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+                   NOT IN ('filesystem_parser_error', 'filesystem_parser_summary');
+             CREATE INDEX IF NOT EXISTS ix_filesystem_entries_artifact_catalog_all
+             ON filesystem_entries(
+                 case_id,
+                 COALESCE(json_extract(metadata_json, '$.category_main'), 'Uncategorized'),
+                 COALESCE(json_extract(metadata_json, '$.category_sub'), ''),
+                 logical_path,
+                 id
+             )
+             WHERE (entry_kind != 'directory'
+                    OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+                       IN ('registry_hive', 'registry_key'))
+               AND COALESCE(json_extract(metadata_json, '$.category_hidden'), 0) <> 1
+               AND COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+                    NOT IN ('filesystem_parser_error', 'filesystem_parser_summary');
+              CREATE INDEX IF NOT EXISTS ix_filesystem_entries_artifact_path
+              ON filesystem_entries(case_id, evidence_id, logical_path, id)
+              WHERE (entry_kind != 'directory'
+                     OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+                        IN ('registry_hive', 'registry_key'))
+                AND COALESCE(json_extract(metadata_json, '$.category_hidden'), 0) <> 1
+                AND COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+                    NOT IN ('filesystem_parser_error', 'filesystem_parser_summary');
+              CREATE INDEX IF NOT EXISTS ix_filesystem_entries_artifact_path_all
+              ON filesystem_entries(case_id, logical_path, id)
+              WHERE (entry_kind != 'directory'
+                     OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+                        IN ('registry_hive', 'registry_key'))
+                AND COALESCE(json_extract(metadata_json, '$.category_hidden'), 0) <> 1
+                AND COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+                    NOT IN ('filesystem_parser_error', 'filesystem_parser_summary');",
+        )
+        .context("building the one-time artifact category catalog index")?;
+        Ok(true)
+    }
+
     /// Builds the hierarchical category tree representing persisted records.
     /// Only categories backed by persisted records (count > 0) are shown.
     pub fn get_category_tree(
@@ -133,15 +330,16 @@ impl NativeArtifactService {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let case_id = active_case_id(&tx)?;
         let case_generation = read_case_generation(&tx, Some(case_id))?;
-        let mut query = String::from(
+        let mut query = format!(
             "SELECT COALESCE(json_extract(metadata_json, '$.category_main'), 'Uncategorized') as main,
                     COALESCE(json_extract(metadata_json, '$.category_sub'), '') as sub,
                     COUNT(*) as cnt
              FROM filesystem_entries
-             WHERE (entry_kind != 'directory' OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '') IN ('registry_hive', 'registry_key'))
+             WHERE case_id = {case_id}
+               AND (entry_kind != 'directory' OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '') IN ('registry_hive', 'registry_key'))
                AND COALESCE(json_extract(metadata_json, '$.category_hidden'), 0) <> 1
                AND COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
-                   NOT IN ('filesystem_parser_error', 'filesystem_parser_summary')",
+                   NOT IN ('filesystem_parser_error', 'filesystem_parser_summary')"
         );
         if let Some(ev_id) = evidence_id {
             query.push_str(&format!(" AND evidence_id = {ev_id}"));
@@ -265,6 +463,12 @@ impl NativeArtifactService {
         )?;
 
         let case_generation = page.case_generation;
+        let source_candidate_ids = page
+            .entries
+            .iter()
+            .filter_map(|entry| candidate_source_entry_id(&entry.metadata_json))
+            .collect::<HashSet<_>>();
+        let verified_sources = verified_source_entries(&query.case_path, &source_candidate_ids)?;
 
         let has_more = page.entries.len() > limit || page.next_cursor.is_some();
         let rows = page
@@ -344,6 +548,28 @@ impl NativeArtifactService {
                     .get("registry_key_last_write_utc")
                     .and_then(|v| v.as_str())
                     .map(String::from);
+                let registry_timestamp_utc = [
+                    "artifact_time_utc",
+                    "userassist_last_execution_utc",
+                    "shimcache_file_last_modified_utc",
+                    "registry_key_last_write_utc",
+                ]
+                .iter()
+                .find_map(|key| {
+                    e.metadata_json
+                        .get(*key)
+                        .and_then(|value| value.as_str())
+                        .filter(|value| !value.trim().is_empty())
+                        .map(String::from)
+                });
+                let registry_source_hive = e
+                    .metadata_json
+                    .get("source_hive_name")
+                    .and_then(|value| value.as_str())
+                    .filter(|value| !value.trim().is_empty())
+                    .map(String::from);
+                let registry_decoded_summary =
+                    registry_decoded_summary(&e.metadata_json, value_preview.as_deref());
 
                 let browser_url = e
                     .metadata_json
@@ -392,6 +618,55 @@ impl NativeArtifactService {
                     .get("originator_sync_guid_note")
                     .and_then(|v| v.as_str())
                     .map(String::from);
+                let evtx_timestamp_utc = e
+                    .metadata_json
+                    .get("evtx_logged_utc")
+                    .and_then(|value| value.as_str())
+                    .map(String::from);
+                let evtx_event_id = e
+                    .metadata_json
+                    .get("evtx_event_id")
+                    .and_then(json_scalar_text);
+                let evtx_event_title = e
+                    .metadata_json
+                    .get("evtx_event_title")
+                    .and_then(|value| value.as_str())
+                    .map(String::from);
+                let evtx_level = e.metadata_json.get("evtx_level").and_then(json_scalar_text);
+                let evtx_provider = e
+                    .metadata_json
+                    .get("evtx_provider")
+                    .and_then(|value| value.as_str())
+                    .map(String::from);
+                let evtx_channel = e
+                    .metadata_json
+                    .get("evtx_channel")
+                    .and_then(|value| value.as_str())
+                    .map(String::from);
+                let evtx_computer = e
+                    .metadata_json
+                    .get("evtx_computer")
+                    .and_then(|value| value.as_str())
+                    .map(String::from);
+                let evtx_user = e
+                    .metadata_json
+                    .get("evtx_user")
+                    .or_else(|| e.metadata_json.get("evtx_user_sid"))
+                    .and_then(json_scalar_text);
+                let evtx_payload_preview = evtx_payload_preview(&e.metadata_json);
+                // A parser-emitted numeric reference is not byte provenance by
+                // itself.  Publish source actions only after the referenced
+                // entry is verified in this case and evidence source, then use
+                // the referenced row's path/volume instead of trusting copied
+                // metadata on the synthetic finding.
+                let source = candidate_source_entry_id(&e.metadata_json)
+                    .and_then(|source_id| {
+                        verified_sources.get(&source_id).map(|row| (source_id, row))
+                    })
+                    .filter(|(_, row)| row.evidence_id == e.evidence_id);
+                let source_entry_id = source.map(|(source_id, _)| source_id);
+                let source_logical_path = source.map(|(_, row)| row.logical_path.clone());
+                let source_volume_index = source.and_then(|(_, row)| row.volume_index);
 
                 ArtifactRow {
                     id: e.id,
@@ -413,6 +688,9 @@ impl NativeArtifactService {
                     value_type,
                     value_preview,
                     key_last_written,
+                    registry_timestamp_utc,
+                    registry_source_hive,
+                    registry_decoded_summary,
                     browser_url,
                     visit_time_utc,
                     visit_origin,
@@ -422,6 +700,18 @@ impl NativeArtifactService {
                     originator_sync_guid_short,
                     originator_sync_guid_full,
                     originator_sync_guid_note,
+                    evtx_timestamp_utc,
+                    evtx_event_id,
+                    evtx_event_title,
+                    evtx_level,
+                    evtx_provider,
+                    evtx_channel,
+                    evtx_computer,
+                    evtx_user,
+                    evtx_payload_preview,
+                    source_entry_id,
+                    source_logical_path,
+                    source_volume_index,
                 }
             })
             .collect();
@@ -440,6 +730,104 @@ impl NativeArtifactService {
             has_more,
         })
     }
+}
+
+fn json_scalar_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(value) => Some(value.clone()),
+        serde_json::Value::Bool(value) => Some(value.to_string()),
+        serde_json::Value::Number(value) => Some(value.to_string()),
+        value => serde_json::to_string(value).ok(),
+    }
+}
+
+fn json_i64(value: &serde_json::Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|number| i64::try_from(number).ok()))
+        .or_else(|| value.as_str()?.trim().parse::<i64>().ok())
+}
+
+fn json_usize(value: &serde_json::Value) -> Option<usize> {
+    json_i64(value).and_then(|number| usize::try_from(number).ok())
+}
+
+fn evtx_payload_preview(metadata: &serde_json::Value) -> Option<String> {
+    let mut fields = std::collections::BTreeMap::<String, String>::new();
+    for key in ["evtx_fields", "evtxecmd_fields"] {
+        if let Some(object) = metadata.get(key).and_then(|value| value.as_object()) {
+            for (name, value) in object {
+                fields
+                    .entry(name.clone())
+                    .or_insert_with(|| json_scalar_text(value).unwrap_or_default());
+            }
+        }
+    }
+    let mut preview = fields
+        .into_iter()
+        .take(8)
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    if preview.is_empty() {
+        preview = metadata
+            .get("evtx_summary")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string();
+    }
+    if preview.chars().count() > 512 {
+        preview = preview.chars().take(511).collect::<String>();
+        preview.push('…');
+    }
+    (!preview.is_empty()).then_some(preview)
+}
+
+fn registry_decoded_summary(
+    metadata: &serde_json::Value,
+    primary_value: Option<&str>,
+) -> Option<String> {
+    let mut fragments = Vec::<String>::new();
+    if let Some(value) = primary_value.filter(|value| !value.trim().is_empty()) {
+        fragments.push(value.to_string());
+    }
+    for key in [
+        "user_activity_value",
+        "mru_position",
+        "userassist_decoded_name",
+        "userassist_run_count",
+        "userassist_focus_time_ms",
+        "amcache_path",
+        "amcache_name",
+        "amcache_publisher",
+        "amcache_version",
+        "amcache_sha1",
+        "shimcache_path",
+        "shimcache_execution_flag",
+        "shellbag_path",
+        "shellbag_item_name",
+        "startup_command",
+        "network_drive_path",
+        "first_logon_utc",
+    ] {
+        let Some(value) = metadata.get(key).and_then(json_scalar_text) else {
+            continue;
+        };
+        if value.is_empty() || fragments.iter().any(|existing| existing == &value) {
+            continue;
+        }
+        fragments.push(format!("{key}={value}"));
+        if fragments.len() >= 8 {
+            break;
+        }
+    }
+    let mut preview = fragments.join(" | ");
+    if preview.chars().count() > 512 {
+        preview = preview.chars().take(511).collect::<String>();
+        preview.push('…');
+    }
+    (!preview.is_empty()).then_some(preview)
 }
 
 #[cfg(test)]
@@ -498,6 +886,220 @@ mod tests {
         )
         .expect("insert evidence source");
         (path, conn)
+    }
+
+    #[test]
+    fn evtx_rows_project_examiner_columns_and_named_payload() {
+        let (path, conn) = fixture_case("evtx-column-projection");
+        let metadata = serde_json::json!({
+            "artifact_kind": "evtx_event_record",
+            "category_main": "Operating System",
+            "category_sub": "Windows EVTX records",
+            "evtx_logged_utc": "2026-07-28T18:38:02.000Z",
+            "evtx_event_id": 4624,
+            "evtx_event_title": "Successful logon",
+            "evtx_level": "Information",
+            "evtx_provider": "Microsoft-Windows-Security-Auditing",
+            "evtx_channel": "Security",
+            "evtx_computer": "LAB-PC",
+            "evtx_user": "alice",
+            "evtx_fields": {"IpAddress": "10.0.0.5", "TargetUserName": "alice"},
+            "evtxecmd_fields": {"LogonType": 3, "TargetUserName": "adapter-value"}
+        });
+        conn.execute(
+            "INSERT INTO filesystem_entries(
+                 case_id, evidence_id, logical_path, name, entry_kind, metadata_json
+             ) VALUES (1, 1, '/Windows Artifacts/1/evtx/42.record',
+                       'Successful logon', 'record', ?1)",
+            [metadata.to_string()],
+        )
+        .expect("insert EVTX row");
+        drop(conn);
+
+        let page = NativeArtifactService::query_artifacts_page_snapshot(&ArtifactPageQuery {
+            case_path: path.clone(),
+            evidence_id: Some(1),
+            request_id: 7,
+            category_main: "Operating System".to_string(),
+            category_sub: Some("Windows EVTX records".to_string()),
+            name_filter: None,
+            extension_filter: None,
+            entry_type_filter: None,
+            deleted_only: false,
+            date_from_utc: None,
+            date_to_utc: None,
+            cursor: None,
+            limit: 100,
+        })
+        .expect("query EVTX projection");
+        assert_eq!(page.rows.len(), 1);
+        let row = &page.rows[0];
+        assert_eq!(row.evtx_event_id.as_deref(), Some("4624"));
+        assert_eq!(
+            row.evtx_provider.as_deref(),
+            Some("Microsoft-Windows-Security-Auditing")
+        );
+        let payload = row
+            .evtx_payload_preview
+            .as_deref()
+            .expect("payload preview");
+        assert!(payload.contains("IpAddress=10.0.0.5"));
+        assert!(payload.contains("LogonType=3"));
+        assert!(payload.contains("TargetUserName=alice"));
+
+        std::fs::remove_file(path).expect("remove EVTX fixture");
+    }
+
+    #[test]
+    fn registry_rows_project_time_hive_and_decoded_artifact_fields() {
+        let (path, conn) = fixture_case("registry-column-projection");
+        let metadata = serde_json::json!({
+            "artifact_kind": "windows_userassist_record",
+            "category_main": "Windows Registry",
+            "category_sub": "Interpreted Registry Artifacts",
+            "windows_registry_derived": true,
+            "source_hive_name": "NTUSER.DAT",
+            "userassist_registry_key": "ROOT\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\UserAssist",
+            "userassist_decoded_name": "C:\\Tools\\demo.exe",
+            "userassist_run_count": 4,
+            "userassist_focus_time_ms": 1200,
+            "userassist_last_execution_utc": "2026-07-28T19:00:00Z",
+            "artifact_time_utc": "2026-07-28T19:00:00Z"
+        });
+        conn.execute(
+            "INSERT INTO filesystem_entries(
+                 case_id, evidence_id, logical_path, name, entry_kind, metadata_json
+             ) VALUES (1, 1, '/Windows Artifacts/Registry/99/userassist/1.record',
+                       'C:\\Tools\\demo.exe', 'record', ?1)",
+            [metadata.to_string()],
+        )
+        .expect("insert Registry row");
+        drop(conn);
+
+        let page = NativeArtifactService::query_artifacts_page_snapshot(&ArtifactPageQuery {
+            case_path: path.clone(),
+            evidence_id: Some(1),
+            request_id: 8,
+            category_main: "Windows Registry".to_string(),
+            category_sub: Some("Interpreted Registry Artifacts".to_string()),
+            name_filter: None,
+            extension_filter: None,
+            entry_type_filter: None,
+            deleted_only: false,
+            date_from_utc: None,
+            date_to_utc: None,
+            cursor: None,
+            limit: 100,
+        })
+        .expect("query Registry projection");
+        assert_eq!(page.rows.len(), 1);
+        let row = &page.rows[0];
+        assert_eq!(
+            row.registry_timestamp_utc.as_deref(),
+            Some("2026-07-28T19:00:00Z")
+        );
+        assert_eq!(row.registry_source_hive.as_deref(), Some("NTUSER.DAT"));
+        let summary = row
+            .registry_decoded_summary
+            .as_deref()
+            .expect("decoded Registry summary");
+        assert!(summary.contains("userassist_decoded_name=C:\\Tools\\demo.exe"));
+        assert!(summary.contains("userassist_run_count=4"));
+
+        std::fs::remove_file(path).expect("remove Registry fixture");
+    }
+
+    #[test]
+    fn legacy_case_builds_artifact_catalog_index_exactly_once() {
+        let (path, conn) = fixture_case("legacy-artifact-catalog-index");
+        conn.execute("DROP INDEX ix_filesystem_entries_artifact_catalog", [])
+            .expect("remove new-case index to emulate a legacy case");
+        conn.execute("DROP INDEX ix_filesystem_entries_artifact_catalog_all", [])
+            .expect("remove all-evidence index to emulate a legacy case");
+        conn.execute("DROP INDEX ix_filesystem_entries_artifact_path", [])
+            .expect("remove evidence-scoped path index to emulate a legacy case");
+        conn.execute("DROP INDEX ix_filesystem_entries_artifact_path_all", [])
+            .expect("remove all-evidence path index to emulate a legacy case");
+        drop(conn);
+
+        assert!(
+            NativeArtifactService::ensure_artifact_catalog_index(&path)
+                .expect("build legacy catalog index"),
+            "the first check must build the missing index"
+        );
+        assert!(
+            !NativeArtifactService::ensure_artifact_catalog_index(&path)
+                .expect("recheck catalog index"),
+            "an existing catalog index must be a no-op"
+        );
+
+        let conn = rusqlite::Connection::open(&path).expect("reopen fixture");
+        let index_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                  WHERE type = 'index'
+                    AND name IN (
+                        'ix_filesystem_entries_artifact_catalog',
+                        'ix_filesystem_entries_artifact_catalog_all',
+                        'ix_filesystem_entries_artifact_path',
+                        'ix_filesystem_entries_artifact_path_all'
+                    )",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read index catalog");
+        assert_eq!(index_count, 4);
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN
+                 SELECT id FROM filesystem_entries
+                  WHERE case_id = 1
+                    AND (entry_kind != 'directory' OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '') IN ('registry_hive', 'registry_key'))
+                    AND COALESCE(json_extract(metadata_json, '$.category_hidden'), 0) <> 1
+                    AND COALESCE(json_extract(metadata_json, '$.artifact_kind'), '') NOT IN ('filesystem_parser_error', 'filesystem_parser_summary')
+                    AND COALESCE(json_extract(metadata_json, '$.category_main'), 'Uncategorized') = 'Operating System'
+                    AND COALESCE(json_extract(metadata_json, '$.category_sub'), '') = 'Windows EVTX records'
+                  ORDER BY logical_path, id
+                  LIMIT 101",
+                [],
+                |row| row.get(3),
+            )
+            .expect("explain all-evidence category query");
+        assert!(
+            plan.contains("ix_filesystem_entries_artifact_catalog_all"),
+            "all-evidence category query must seek its catalog index: {plan}"
+        );
+        let all_items_plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT id FROM filesystem_entries
+                  WHERE case_id = 1
+                    AND (entry_kind != 'directory' OR COALESCE(json_extract(metadata_json, '$.artifact_kind'), '') IN ('registry_hive', 'registry_key'))
+                    AND COALESCE(json_extract(metadata_json, '$.category_hidden'), 0) <> 1
+                    AND COALESCE(json_extract(metadata_json, '$.artifact_kind'), '') NOT IN ('filesystem_parser_error', 'filesystem_parser_summary')
+                  ORDER BY logical_path, id
+                  LIMIT 101",
+            )
+            .expect("prepare all-items plan")
+            .query_map([], |row| row.get(3))
+            .expect("explain all-items query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("collect all-items plan");
+        assert!(
+            all_items_plan
+                .iter()
+                .any(|step| step.contains("ix_filesystem_entries_artifact_path_all")),
+            "all-items page must seek the path-order index: {all_items_plan:?}"
+        );
+        assert!(
+            all_items_plan
+                .iter()
+                .all(|step| !step.contains("USE TEMP B-TREE FOR ORDER BY")),
+            "all-items page must not sort the full projection: {all_items_plan:?}"
+        );
+        drop(conn);
+
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -799,7 +1401,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(page.total_in_category, 1);
-        assert_eq!(page.total_matching, 1);
+        assert_eq!(page.total_matching, Some(1));
         assert_eq!(page.rows.len(), 1);
         assert_eq!(page.rows[0].display_name, "visible.txt");
 
@@ -809,6 +1411,17 @@ mod tests {
     #[test]
     fn chromium_visit_origin_provenance_is_projected_into_bounded_page_rows() {
         let (path, conn) = fixture_case("browser-origin-page");
+        conn.execute(
+            "INSERT INTO filesystem_entries(
+                 id, case_id, evidence_id, parent_id, logical_path, name, entry_kind, metadata_json
+             ) VALUES (
+                 251418, 1, 1, NULL,
+                 'Users/Alice/AppData/Local/Microsoft/Edge/User Data/Default/History',
+                 'History', 'file', '{\"volume_index\":2,\"category_hidden\":1}'
+             )",
+            [],
+        )
+        .unwrap();
         let metadata = serde_json::json!({
             "artifact_kind": "browser_history_visit",
             "category_main": "Web Activity",
@@ -821,7 +1434,10 @@ mod tests {
             "visit_source_label": "synced",
             "originator_sync_guid_short": "abcdef12",
             "originator_sync_guid_full": "abcdef12-3456-7890-abcd-ef1234567890",
-            "originator_sync_guid_note": "Opaque Chromium Sync client identifier; not a hardware-device ID."
+            "originator_sync_guid_note": "Opaque Chromium Sync client identifier; not a hardware-device ID.",
+            "source_entry_id": "251418",
+            "source_path_exact": "Users/Alice/AppData/Local/Microsoft/Edge/User Data/Default/History",
+            "source_volume_index": 2
         });
         conn.execute(
             "INSERT INTO filesystem_entries(case_id, evidence_id, parent_id, logical_path, name, entry_kind, metadata_json)
@@ -876,6 +1492,66 @@ mod tests {
             .originator_sync_guid_note
             .as_deref()
             .is_some_and(|note| note.contains("not a hardware-device ID")));
+        assert_eq!(row.source_entry_id, Some(251418));
+        assert_eq!(
+            row.source_logical_path.as_deref(),
+            Some("Users/Alice/AppData/Local/Microsoft/Edge/User Data/Default/History")
+        );
+        assert_eq!(row.source_volume_index, Some(2));
+
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn synthetic_record_source_actions_require_a_verified_byte_backed_entry() {
+        let (path, conn) = fixture_case("verified-source-bridge");
+        let metadata = serde_json::json!({
+            "artifact_kind": "browser_profile_setting",
+            "category_main": "Web Activity",
+            "category_sub": "Settings",
+            "source_entry_id": 999_999,
+            "source_path_exact": "/spoofed/evidence/path/Preferences",
+            "source_volume_index": 17
+        });
+        conn.execute(
+            "INSERT INTO filesystem_entries(
+                 case_id, evidence_id, parent_id, logical_path, name, entry_kind, metadata_json
+             ) VALUES (
+                 1, 1, NULL, '/Parsed Artifacts/Browser/Preferences/setting.record',
+                 'Setting', 'record', ?1
+             )",
+            [metadata.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO audit_events(case_id, event_type, actor, object_type, object_id, details_json)
+             VALUES (1, 'populate', 'test', 'case', 1, '{}')",
+            [],
+        )
+        .unwrap();
+
+        let page = NativeArtifactService::query_artifacts_page_snapshot(&ArtifactPageQuery {
+            case_path: path.clone(),
+            evidence_id: Some(1),
+            request_id: 8,
+            category_main: "Web Activity".to_string(),
+            category_sub: Some("Settings".to_string()),
+            name_filter: None,
+            extension_filter: None,
+            entry_type_filter: None,
+            deleted_only: false,
+            date_from_utc: None,
+            date_to_utc: None,
+            cursor: None,
+            limit: 100,
+        })
+        .unwrap();
+
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].source_entry_id, None);
+        assert_eq!(page.rows[0].source_logical_path, None);
+        assert_eq!(page.rows[0].source_volume_index, None);
 
         drop(conn);
         let _ = std::fs::remove_file(path);

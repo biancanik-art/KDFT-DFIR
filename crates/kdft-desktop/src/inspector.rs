@@ -8,6 +8,7 @@ use kdft_desktop_core::{
 pub(crate) struct InspectorResponse {
     pub bookmark_clicked: bool,
     pub close_clicked: bool,
+    pub collapse_clicked: bool,
 }
 
 pub(crate) fn show(
@@ -36,6 +37,13 @@ pub(crate) fn show(
             .clicked()
         {
             resp.close_clicked = true;
+        }
+        if ui
+            .button("▾ Collapse")
+            .on_hover_text("Collapse Inspector to a one-line bar")
+            .clicked()
+        {
+            resp.collapse_clicked = true;
         }
         if detail.is_some()
             && !view_stale
