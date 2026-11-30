@@ -11,13 +11,14 @@ use kdft_case::{
     add_bookmark_item, add_evidence, analyze_signatures, case_info, create_bookmark,
     create_bookmark_folder, create_case, deep_search_page, filesystem_entry_count, global_options,
     import_browser_history, import_browser_history_for_family, list_bookmark_folders,
-    list_bookmark_items, list_bookmarks, list_evidence, list_installed_resources,
-    parse_archive_artifacts, parse_document_artifacts, remove_bookmark, remove_bookmark_item,
-    report_data, update_global_options, AddEvidenceOptions, AnalyzeSignaturesOptions, BookmarkType,
-    BrowserDatabaseDetected, CreateBookmarkItemOptions, CreateBookmarkOptions, CreateCaseOptions,
-    DeepSearchCursor, DeepSearchOptions, DeepSearchResult, EvidenceKind, GlobalOptionPathUpdate,
-    ImportBrowserHistoryOptions, ProcessEvidenceOptions, UpdateGlobalOptions,
+    list_bookmark_items, list_bookmarks, list_evidence, list_installed_resources, remove_bookmark,
+    remove_bookmark_item, report_data, update_global_options, AddEvidenceOptions,
+    AnalyzeSignaturesOptions, BookmarkType, BrowserDatabaseDetected, CreateBookmarkItemOptions,
+    CreateBookmarkOptions, CreateCaseOptions, DeepSearchCursor, DeepSearchOptions,
+    DeepSearchResult, EvidenceKind, GlobalOptionPathUpdate, ImportBrowserHistoryOptions,
+    UpdateGlobalOptions,
 };
+use kdft_desktop_core::{NativeProcessingService, ProcessingPreset, ProcessorGroupSelection};
 use serde::Serialize;
 use std::fs;
 use std::io::{self, Write};
@@ -159,6 +160,20 @@ struct ProcessEvidenceArgs {
     /// selected evidence is processed.
     #[arg(long, default_value_t = 0)]
     max_entries: usize,
+    /// Shared processing preset. IR triage skips high-cost mail, document,
+    /// archive, and content-head passes while keeping the high-value Windows
+    /// and browser processors.
+    #[arg(long, value_enum, default_value_t = CliProcessingPreset::FullForensic)]
+    preset: CliProcessingPreset,
+    /// Explicit processor groups for a custom run. Repeat the option or use a
+    /// comma-separated list. Filesystem and deleted-record metadata remain on.
+    #[arg(
+        long,
+        value_enum,
+        value_delimiter = ',',
+        conflicts_with = "metadata_only"
+    )]
+    processors: Vec<CliProcessorGroup>,
     /// Skip every per-file content read (fast metadata-only index). Content
     /// search stays unavailable for this evidence until re-processed.
     #[arg(long)]
@@ -166,8 +181,47 @@ struct ProcessEvidenceArgs {
     /// Skip parsing .eml / RFC-822 messages into email metadata.
     #[arg(long)]
     skip_emails: bool,
+    /// Materialize every allocated Registry key/value in addition to targeted
+    /// decoded artifacts. This can be substantially slower and larger.
+    #[arg(long, conflicts_with = "metadata_only")]
+    registry_full_tree: bool,
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, clap::ValueEnum)]
+enum CliProcessingPreset {
+    #[default]
+    FullForensic,
+    IrTriage,
+    FilesystemMetadataOnly,
+}
+
+impl From<CliProcessingPreset> for ProcessingPreset {
+    fn from(value: CliProcessingPreset) -> Self {
+        match value {
+            CliProcessingPreset::FullForensic => ProcessingPreset::FullForensicAnalysis,
+            CliProcessingPreset::IrTriage => ProcessingPreset::IncidentResponseTriage,
+            CliProcessingPreset::FilesystemMetadataOnly => ProcessingPreset::FilesystemMetadataOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum CliProcessorGroup {
+    Registry,
+    RegistryFullTree,
+    EventLogs,
+    Browsers,
+    Email,
+    LnkJumpLists,
+    Prefetch,
+    ScheduledTasks,
+    Srum,
+    Identities,
+    Archives,
+    Documents,
+    ContentCapture,
 }
 
 #[derive(Debug, Args)]
@@ -647,6 +701,109 @@ fn execute_add_evidence(args: &AddEvidenceArgs) -> Result<AddEvidenceOutcome> {
     }
 }
 
+fn cli_processor_selection(
+    args: &ProcessEvidenceArgs,
+) -> (ProcessingPreset, ProcessorGroupSelection) {
+    let preset = if args.metadata_only {
+        ProcessingPreset::FilesystemMetadataOnly
+    } else if args.processors.is_empty() {
+        args.preset.into()
+    } else {
+        ProcessingPreset::Custom
+    };
+
+    let mut groups = ProcessorGroupSelection::default();
+    preset.apply(&mut groups);
+    if !args.processors.is_empty() {
+        ProcessingPreset::FilesystemMetadataOnly.apply(&mut groups);
+        for processor in &args.processors {
+            match processor {
+                CliProcessorGroup::Registry => groups.windows_registry = true,
+                CliProcessorGroup::RegistryFullTree => {
+                    groups.windows_registry = true;
+                    groups.registry_full_tree = true;
+                }
+                CliProcessorGroup::EventLogs => groups.windows_event_logs = true,
+                CliProcessorGroup::Browsers => groups.browser_activity = true,
+                CliProcessorGroup::Email => groups.email = true,
+                CliProcessorGroup::LnkJumpLists => groups.lnk_jump_lists = true,
+                CliProcessorGroup::Prefetch => groups.prefetch = true,
+                CliProcessorGroup::ScheduledTasks => groups.scheduled_tasks = true,
+                CliProcessorGroup::Srum => groups.srum_network = true,
+                CliProcessorGroup::Identities => groups.accounts_identity = true,
+                CliProcessorGroup::Archives => groups.archives_containers = true,
+                CliProcessorGroup::Documents => groups.office_documents = true,
+                CliProcessorGroup::ContentCapture => groups.hashing_content_capture = true,
+            }
+        }
+    }
+    if args.skip_emails {
+        groups.email = false;
+    }
+    if args.registry_full_tree {
+        groups.windows_registry = true;
+        groups.registry_full_tree = true;
+    }
+    (preset, groups)
+}
+
+fn execute_process_evidence(args: &ProcessEvidenceArgs) -> Result<serde_json::Value> {
+    let (preset, processors) = cli_processor_selection(args);
+    let mut config = NativeProcessingService::inspect_evidence(&args.case, args.evidence_id, None)?;
+    config.preset = preset;
+    config.processors = processors.clone();
+    config.max_entries = args.max_entries;
+
+    let tracker = cli_progress_tracker(args.evidence_id, "process");
+    let analyzed = with_job_progress(&tracker, || {
+        NativeProcessingService::execute_analysis(&config, &tracker, None)
+    });
+    let result = match analyzed {
+        Ok(result) => result,
+        Err(error) => {
+            tracker.record_error(None);
+            tracker.finish(JobProgressState::Failed);
+            persist_failed_progress(&args.case, &tracker);
+            return Err(error);
+        }
+    };
+
+    let stopped_at_examiner_limit = result.truncated;
+    let completed_with_diagnostics =
+        !stopped_at_examiner_limit && (result.completed_with_diagnostics || result.partial);
+    let final_progress = tracker.snapshot();
+    let mut output = serde_json::json!({
+        "job_id": result.job_id,
+        "evidence_id": result.evidence_id,
+        "entries_indexed": result.entries_indexed,
+        "attempt_entries_indexed": result.attempt_entries_indexed,
+        "replacement_committed": result.replacement_committed,
+        "canonical_generation_preserved": result.canonical_generation_preserved,
+        "retained_entry_count": result.retained_entry_count,
+        "cancelled": result.cancelled,
+        "terminal_state": format!("{:?}", result.terminal_state).to_ascii_lowercase(),
+        "processing_preset": preset.as_str(),
+        "processor_selection": processors,
+        "stage_summaries": result.stage_summaries,
+    });
+    apply_cli_pipeline_status(
+        &mut output,
+        stopped_at_examiner_limit,
+        completed_with_diagnostics,
+        &final_progress,
+    )?;
+    if result.cancelled {
+        let object = output
+            .as_object_mut()
+            .context("process result serialized to a non-object")?;
+        object.insert(
+            "status".to_string(),
+            serde_json::Value::String("cancelled".to_string()),
+        );
+    }
+    Ok(output)
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -740,177 +897,7 @@ fn main() -> Result<()> {
                 }
             },
             EvidenceCommand::Process(args) => {
-                let tracker = cli_progress_tracker(args.evidence_id, "process");
-                let stage_count = if args.metadata_only { 2 } else { 5 };
-                tracker.start_stage(
-                    if args.metadata_only {
-                        "Filesystem inventory"
-                    } else {
-                        "Filesystem inventory and content capture"
-                    },
-                    1,
-                    Some(stage_count),
-                    "entries",
-                    None,
-                );
-                tracker.set_evidence_id(args.evidence_id);
-                tracker.set_auto_advance_database_entries(true);
-                let processed = with_job_progress(&tracker, || {
-                    let result = kdft_case::process_evidence_with_profile(
-                        &args.case,
-                        ProcessEvidenceOptions {
-                            evidence_id: args.evidence_id,
-                            max_entries: args.max_entries,
-                        },
-                        kdft_case::ProcessingProfile {
-                            capture_content: !args.metadata_only,
-                            parse_emails: !args.metadata_only && !args.skip_emails,
-                            parse_browsers: !args.metadata_only,
-                        },
-                    )?;
-                    tracker.set_auto_advance_database_entries(false);
-                    let (archive_result, document_result, windows_artifact_result) =
-                        if args.metadata_only {
-                            (None, None, None)
-                        } else {
-                            tracker.start_stage(
-                                "Archive member parsing",
-                                2,
-                                Some(stage_count),
-                                "archives",
-                                None,
-                            );
-                            let archives = parse_archive_artifacts(&args.case, args.evidence_id)?;
-                            tracker.start_stage(
-                                "Document content parsing",
-                                3,
-                                Some(stage_count),
-                                "documents",
-                                None,
-                            );
-                            let documents = parse_document_artifacts(&args.case, args.evidence_id)?;
-                            tracker.start_stage(
-                                "Windows artifact parsing",
-                                4,
-                                Some(stage_count),
-                                "Windows artifact sources",
-                                None,
-                            );
-                            let windows_artifacts =
-                                kdft_case::windows_artifacts::parse_windows_artifacts(
-                                    &args.case,
-                                    args.evidence_id,
-                                )?;
-                            (Some(archives), Some(documents), Some(windows_artifacts))
-                        };
-                    Ok::<_, anyhow::Error>((
-                        result,
-                        archive_result,
-                        document_result,
-                        windows_artifact_result,
-                    ))
-                });
-                let (result, archive_result, document_result, windows_artifact_result) =
-                    match processed {
-                        Ok(result) => result,
-                        Err(error) => {
-                            tracker.record_error(None);
-                            tracker.finish(JobProgressState::Failed);
-                            persist_failed_progress(&args.case, &tracker);
-                            return Err(error);
-                        }
-                    };
-                tracker.set_auto_advance_database_entries(false);
-                tracker.start_stage(
-                    "Finalization",
-                    stage_count,
-                    Some(stage_count),
-                    "steps",
-                    Some(1),
-                );
-                tracker.advance(1, Some("Process results committed".to_string()));
-                let pipeline_has_diagnostics = result.partial_artifact_coverage
-                    || archive_result
-                        .as_ref()
-                        .is_some_and(|archives| archives.truncated)
-                    || document_result
-                        .as_ref()
-                        .is_some_and(|documents| documents.truncated)
-                    || windows_artifact_result
-                        .as_ref()
-                        .is_some_and(|artifacts| artifacts.status == "truncated");
-                if archive_result
-                    .as_ref()
-                    .is_some_and(|archives| archives.truncated)
-                {
-                    tracker.record_truncation(
-                        "archive parsing completed with partial coverage; filesystem indexing completed",
-                    );
-                }
-                if document_result
-                    .as_ref()
-                    .is_some_and(|documents| documents.truncated)
-                {
-                    tracker.record_truncation(
-                        "document parsing completed with partial coverage; filesystem indexing completed",
-                    );
-                }
-                if windows_artifact_result
-                    .as_ref()
-                    .is_some_and(|artifacts| artifacts.status == "truncated")
-                {
-                    tracker.record_truncation(
-                        "Windows artifact parsing completed with partial coverage; filesystem indexing completed",
-                    );
-                }
-                let stopped_at_examiner_limit = result.truncated;
-                tracker.finish(if stopped_at_examiner_limit {
-                    JobProgressState::Truncated
-                } else if pipeline_has_diagnostics {
-                    JobProgressState::CompleteWithDiagnostics
-                } else {
-                    JobProgressState::Complete
-                });
-                kdft_case::record_job_progress_summary(
-                    &args.case,
-                    result.job_id,
-                    &tracker.snapshot(),
-                )?;
-                let mut output = serde_json::to_value(&result)?;
-                if let Some(archive_result) = archive_result {
-                    output
-                        .as_object_mut()
-                        .context("process result serialized to a non-object")?
-                        .insert(
-                            "archive_parsing".to_string(),
-                            serde_json::to_value(archive_result)?,
-                        );
-                }
-                if let Some(document_result) = document_result {
-                    output
-                        .as_object_mut()
-                        .context("process result serialized to a non-object")?
-                        .insert(
-                            "document_parsing".to_string(),
-                            serde_json::to_value(document_result)?,
-                        );
-                }
-                if let Some(windows_artifact_result) = windows_artifact_result {
-                    output
-                        .as_object_mut()
-                        .context("process result serialized to a non-object")?
-                        .insert(
-                            "windows_artifact_parsing".to_string(),
-                            serde_json::to_value(windows_artifact_result)?,
-                        );
-                }
-                let final_progress = tracker.snapshot();
-                apply_cli_pipeline_status(
-                    &mut output,
-                    stopped_at_examiner_limit,
-                    pipeline_has_diagnostics && !stopped_at_examiner_limit,
-                    &final_progress,
-                )?;
+                let output = execute_process_evidence(&args)?;
                 print_json_or_debug(args.json, &output)?;
             }
             EvidenceCommand::SignatureAnalysis(args) => {
@@ -1385,6 +1372,77 @@ mod tests {
         }
     }
 
+    fn parsed_process_args(extra: &[&str]) -> ProcessEvidenceArgs {
+        let mut argv = vec![
+            "kdft",
+            "evidence",
+            "process",
+            "--case",
+            "case.kdft.sqlite",
+            "--evidence-id",
+            "7",
+        ];
+        argv.extend_from_slice(extra);
+        let cli = Cli::try_parse_from(argv).expect("process arguments should parse");
+        match cli.command {
+            Command::Evidence {
+                command: EvidenceCommand::Process(args),
+            } => args,
+            _ => panic!("expected evidence process command"),
+        }
+    }
+
+    #[test]
+    fn cli_processing_presets_match_shared_desktop_groups() {
+        let defaults = parsed_process_args(&[]);
+        let (preset, full) = cli_processor_selection(&defaults);
+        assert_eq!(preset, ProcessingPreset::FullForensicAnalysis);
+        assert!(full.windows_registry);
+        assert!(full.windows_event_logs);
+        assert!(full.email);
+        assert!(full.hashing_content_capture);
+
+        let triage = parsed_process_args(&["--preset", "ir-triage"]);
+        let (preset, groups) = cli_processor_selection(&triage);
+        assert_eq!(preset, ProcessingPreset::IncidentResponseTriage);
+        assert!(groups.windows_registry);
+        assert!(groups.windows_event_logs);
+        assert!(groups.browser_activity);
+        assert!(groups.srum_network);
+        assert!(!groups.registry_full_tree);
+        assert!(!groups.email);
+        assert!(!groups.archives_containers);
+        assert!(!groups.office_documents);
+        assert!(!groups.hashing_content_capture);
+
+        let metadata = parsed_process_args(&["--metadata-only"]);
+        let (preset, groups) = cli_processor_selection(&metadata);
+        assert_eq!(preset, ProcessingPreset::FilesystemMetadataOnly);
+        assert!(groups.filesystem_metadata);
+        assert!(!groups.windows_registry);
+        assert!(!groups.windows_event_logs);
+    }
+
+    #[test]
+    fn cli_custom_processor_list_does_not_force_other_windows_modules() {
+        let args = parsed_process_args(&[
+            "--processors",
+            "event-logs,prefetch",
+            "--registry-full-tree",
+        ]);
+        let (preset, groups) = cli_processor_selection(&args);
+        assert_eq!(preset, ProcessingPreset::Custom);
+        assert!(groups.windows_event_logs);
+        assert!(groups.prefetch);
+        assert!(groups.windows_registry);
+        assert!(groups.registry_full_tree);
+        assert!(!groups.lnk_jump_lists);
+        assert!(!groups.scheduled_tasks);
+        assert!(!groups.srum_network);
+        assert!(!groups.browser_activity);
+        assert!(!groups.hashing_content_capture);
+    }
+
     #[test]
     fn deep_search_cli_defaults_to_all_and_preserves_explicit_limit() {
         let defaults = parsed_deep_args(&[]);
@@ -1471,7 +1529,7 @@ mod tests {
         )?;
         kdft_case::process_evidence(
             &case,
-            ProcessEvidenceOptions {
+            kdft_case::ProcessEvidenceOptions {
                 evidence_id,
                 max_entries: 100,
             },

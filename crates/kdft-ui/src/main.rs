@@ -31,6 +31,7 @@ use kdft_case::{
     ImportBrowserArtifactsIntoEvidenceOptions, ImportBrowserHistoryOptions, ProcessEvidenceOptions,
     ReadEntryBytesOptions, RecoverEntryOptions,
 };
+use kdft_desktop_core::processing::{ProcessingPreset, ProcessorGroupSelection};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -456,6 +457,11 @@ struct ProcessEvidenceRequest {
     // forces a file-system index; an examiner must explicitly select this
     // option to discard and rebuild an existing snapshot.
     reindex_filesystem: Option<bool>,
+    /// Shared desktop/web processing preset. The explicit group selection,
+    /// when present, is authoritative and lets the web UI expose the same
+    /// module granularity as the desktop application.
+    processing_preset: Option<String>,
+    processor_selection: Option<ProcessorGroupSelection>,
     // Processing options (professional-suite style). Omitted fields keep the
     // established defaults so existing API callers remain compatible.
     capture_content: Option<bool>,
@@ -3283,7 +3289,9 @@ fn api_run_processors_tracked(
         bail!("evidence source does not exist in the active case");
     }
 
-    let stage_count = run_processors_optional_stage_count(request).saturating_add(1);
+    let processor_selection = resolved_processor_selection(request)?;
+    let stage_count =
+        run_processors_optional_stage_count(request, &processor_selection).saturating_add(1);
     let mut stage_index = 0_usize;
     let mut response = serde_json::json!({
         "evidence_id": request.evidence_id,
@@ -3292,6 +3300,7 @@ fn api_run_processors_tracked(
     let passes_outcome = append_optional_processing_passes(
         case_path,
         request,
+        &processor_selection,
         &mut response,
         tracker,
         &mut stage_index,
@@ -3394,9 +3403,10 @@ fn api_process_evidence_tracked(
     unlock: UnlockOnly,
     tracker: &JobProgressTracker,
 ) -> Result<serde_json::Value> {
-    let stage_count = process_stage_count(request);
+    let processor_selection = resolved_processor_selection(request)?;
+    let stage_count = process_stage_count(request, &processor_selection);
     let mut stage_index = 1_usize;
-    let inventory_stage = if request.capture_content.unwrap_or(true) {
+    let inventory_stage = if processor_selection.hashing_content_capture {
         "Filesystem inventory and content capture"
     } else {
         "Filesystem inventory"
@@ -3428,9 +3438,9 @@ fn api_process_evidence_tracked(
             max_entries: request.max_entries.unwrap_or(0),
         },
         kdft_case::ProcessingProfile {
-            capture_content: request.capture_content.unwrap_or(true),
-            parse_emails: request.parse_emails.unwrap_or(true),
-            parse_browsers: request.parse_browsers.unwrap_or(true),
+            capture_content: processor_selection.hashing_content_capture,
+            parse_emails: processor_selection.email,
+            parse_browsers: processor_selection.browser_activity,
         },
         bitlocker_ctx,
     )?;
@@ -3484,6 +3494,7 @@ fn api_process_evidence_tracked(
     let passes_outcome = append_optional_processing_passes(
         case_path,
         request,
+        &processor_selection,
         &mut response,
         tracker,
         &mut stage_index,
@@ -3635,51 +3646,125 @@ fn response_contains_truncated_pass(response: &serde_json::Value) -> bool {
     })
 }
 
-// Preserve the historical API contract for callers that predate the three
-// explicit parser switches: content-enabled processing ran all three passes,
-// while metadata-only processing skipped them. The browser always sends the
-// new fields, so an examiner can now run any pass independently of content_head
-// capture.
-fn parse_archives_enabled(request: &ProcessEvidenceRequest) -> bool {
-    request
-        .parse_archives
-        .unwrap_or_else(|| request.capture_content.unwrap_or(true))
+fn processing_preset(value: &str) -> Result<ProcessingPreset> {
+    match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "full" | "full_forensic" | "full_forensic_analysis" => {
+            Ok(ProcessingPreset::FullForensicAnalysis)
+        }
+        "ir" | "triage" | "ir_triage" | "incident_response_triage" => {
+            Ok(ProcessingPreset::IncidentResponseTriage)
+        }
+        "filesystem" | "filesystem_only" | "filesystem_metadata_only" => {
+            Ok(ProcessingPreset::FilesystemMetadataOnly)
+        }
+        "custom" => Ok(ProcessingPreset::Custom),
+        other => bail!(
+            "unsupported processing_preset '{other}'; expected full_forensic, ir_triage, filesystem_metadata_only, or custom"
+        ),
+    }
 }
 
-fn parse_documents_enabled(request: &ProcessEvidenceRequest) -> bool {
-    request
-        .parse_documents
-        .unwrap_or_else(|| request.capture_content.unwrap_or(true))
+/// Resolve the web request into the exact processor-group model used by the
+/// desktop application. Older API clients keep their historical coarse
+/// switches, while current clients can send the complete shared selection.
+fn resolved_processor_selection(
+    request: &ProcessEvidenceRequest,
+) -> Result<ProcessorGroupSelection> {
+    let mut groups = ProcessorGroupSelection::default();
+    let has_named_preset = request.processing_preset.is_some();
+    if let Some(value) = request.processing_preset.as_deref() {
+        processing_preset(value)?.apply(&mut groups);
+    }
+
+    // Backward-compatible legacy overlays. Omitted switches retain the chosen
+    // preset. The old Windows switch intentionally maps to every Windows
+    // group because that is exactly what it meant before fine-grained groups
+    // were exposed.
+    if let Some(enabled) = request.capture_content {
+        groups.hashing_content_capture = enabled;
+    }
+    if let Some(enabled) = request.parse_emails {
+        groups.email = enabled;
+    }
+    if let Some(enabled) = request.parse_browsers {
+        groups.browser_activity = enabled;
+    }
+    if let Some(enabled) = request.parse_identities {
+        groups.accounts_identity = enabled;
+    }
+    let legacy_content_default = request.capture_content.unwrap_or(true);
+    if let Some(enabled) = request.parse_archives {
+        groups.archives_containers = enabled;
+    } else if !has_named_preset {
+        groups.archives_containers = legacy_content_default;
+    }
+    if let Some(enabled) = request.parse_documents {
+        groups.office_documents = enabled;
+    } else if !has_named_preset {
+        groups.office_documents = legacy_content_default;
+    }
+    if let Some(enabled) = request.parse_windows_artifacts {
+        groups.windows_registry = enabled;
+        groups.windows_event_logs = enabled;
+        groups.lnk_jump_lists = enabled;
+        groups.prefetch = enabled;
+        groups.scheduled_tasks = enabled;
+        groups.srum_network = enabled;
+    } else if !has_named_preset {
+        groups.windows_registry = legacy_content_default;
+        groups.windows_event_logs = legacy_content_default;
+        groups.lnk_jump_lists = legacy_content_default;
+        groups.prefetch = legacy_content_default;
+        groups.scheduled_tasks = legacy_content_default;
+        groups.srum_network = legacy_content_default;
+    }
+
+    if let Some(explicit) = request.processor_selection.as_ref() {
+        groups = explicit.clone();
+    }
+    Ok(groups)
 }
 
-fn parse_windows_artifacts_enabled(request: &ProcessEvidenceRequest) -> bool {
-    request
-        .parse_windows_artifacts
-        .unwrap_or_else(|| request.capture_content.unwrap_or(true))
+fn windows_artifact_processing_enabled(groups: &ProcessorGroupSelection) -> bool {
+    groups.windows_event_logs || groups.lnk_jump_lists || groups.prefetch || groups.scheduled_tasks
 }
 
-fn process_stage_count(request: &ProcessEvidenceRequest) -> usize {
-    2 + optional_processing_stage_count(request)
+fn registry_processing_enabled(groups: &ProcessorGroupSelection) -> bool {
+    groups.windows_registry || groups.srum_network
 }
 
-fn optional_processing_stage_count(request: &ProcessEvidenceRequest) -> usize {
+fn process_stage_count(
+    request: &ProcessEvidenceRequest,
+    groups: &ProcessorGroupSelection,
+) -> usize {
+    2 + optional_processing_stage_count(request, groups)
+}
+
+fn optional_processing_stage_count(
+    request: &ProcessEvidenceRequest,
+    groups: &ProcessorGroupSelection,
+) -> usize {
     usize::from(request.run_hash.unwrap_or(false))
         + usize::from(request.run_signature_analysis.unwrap_or(false))
         + usize::from(request.run_carve.unwrap_or(false))
         + usize::from(request.run_file_hash.unwrap_or(false))
-        + usize::from(parse_archives_enabled(request))
-        + usize::from(parse_documents_enabled(request))
-        + (2 * usize::from(parse_windows_artifacts_enabled(request)))
-        + usize::from(request.parse_emails.unwrap_or(true))
-        + usize::from(request.parse_browsers.unwrap_or(true))
-        + usize::from(request.parse_identities.unwrap_or(true))
+        + usize::from(groups.archives_containers)
+        + usize::from(groups.office_documents)
+        + usize::from(windows_artifact_processing_enabled(groups))
+        + usize::from(registry_processing_enabled(groups))
+        + usize::from(groups.email)
+        + usize::from(groups.browser_activity)
+        + usize::from(groups.accounts_identity)
 }
 
 /// The additive run-processors endpoint may also backfill content_head for an
 /// existing metadata-only index when capture_content=true. That pass needs its
 /// own stage so progress accounting matches what the UI shows.
-fn run_processors_optional_stage_count(request: &ProcessEvidenceRequest) -> usize {
-    optional_processing_stage_count(request) + usize::from(request.capture_content.unwrap_or(true))
+fn run_processors_optional_stage_count(
+    request: &ProcessEvidenceRequest,
+    groups: &ProcessorGroupSelection,
+) -> usize {
+    optional_processing_stage_count(request, groups) + usize::from(groups.hashing_content_capture)
 }
 
 fn begin_processing_stage(
@@ -3703,6 +3788,7 @@ enum OptionalPassesOutcome {
 fn append_optional_processing_passes(
     case_path: &Path,
     request: &ProcessEvidenceRequest,
+    processor_selection: &ProcessorGroupSelection,
     response: &mut serde_json::Value,
     tracker: &JobProgressTracker,
     stage_index: &mut usize,
@@ -3723,7 +3809,7 @@ fn append_optional_processing_passes(
     if tracker.is_cancellation_requested() {
         return Ok(OptionalPassesOutcome::Cancelled);
     }
-    if run_content_head_backfill && request.capture_content.unwrap_or(true) {
+    if run_content_head_backfill && processor_selection.hashing_content_capture {
         begin_processing_stage(
             tracker,
             stage_index,
@@ -3757,7 +3843,7 @@ fn append_optional_processing_passes(
     if tracker.is_cancellation_requested() {
         return Ok(OptionalPassesOutcome::Cancelled);
     }
-    if parse_archives_enabled(request) {
+    if processor_selection.archives_containers {
         begin_processing_stage(
             tracker,
             stage_index,
@@ -3783,7 +3869,7 @@ fn append_optional_processing_passes(
     if tracker.is_cancellation_requested() {
         return Ok(OptionalPassesOutcome::Cancelled);
     }
-    if parse_documents_enabled(request) {
+    if processor_selection.office_documents {
         begin_processing_stage(
             tracker,
             stage_index,
@@ -3809,62 +3895,43 @@ fn append_optional_processing_passes(
     if tracker.is_cancellation_requested() {
         return Ok(OptionalPassesOutcome::Cancelled);
     }
-    if parse_windows_artifacts_enabled(request) {
+    // Keep the same stage order and scope contract as the desktop service:
+    // targeted Registry/SRUM first, then only the selected file-backed
+    // Windows artifact families. This avoids the web UI silently forcing a
+    // full Registry tree whenever an examiner only requested EVTX.
+    if registry_processing_enabled(processor_selection) {
         begin_processing_stage(
             tracker,
             stage_index,
             stage_count,
-            "Windows artifact parsing",
-            "Windows artifact sources",
+            "Windows Registry & SRUM parsing",
+            "Registry and SRUM sources",
         );
-        extras.insert(
-            "windows_artifact_parsing".to_string(),
-            run_optional_processing_pass(
-                case_path,
-                request.evidence_id,
-                "Windows artifact parsing",
-                tracker,
-                || {
-                    if let Some(context) = bitlocker_context {
-                        kdft_case::windows_artifacts::parse_windows_artifacts_with_bitlocker(
-                            case_path,
-                            request.evidence_id,
-                            context,
-                        )
-                    } else {
-                        kdft_case::windows_artifacts::parse_windows_artifacts(
-                            case_path,
-                            request.evidence_id,
-                        )
-                    }
-                },
-            )?,
-        );
-        begin_processing_stage(
-            tracker,
-            stage_index,
-            stage_count,
-            "Windows Registry artifact parsing",
-            "Registry hives",
-        );
+        let registry_scope = if processor_selection.registry_full_tree {
+            kdft_case::windows_registry_artifacts::RegistryProcessingScope::FullTree
+        } else {
+            kdft_case::windows_registry_artifacts::RegistryProcessingScope::TargetedArtifacts
+        };
         extras.insert(
             "windows_registry_artifact_parsing".to_string(),
             run_optional_processing_pass(
                 case_path,
                 request.evidence_id,
-                "Windows Registry artifact parsing",
+                "Windows Registry and SRUM parsing",
                 tracker,
                 || {
                     if let Some(context) = bitlocker_context {
-                        kdft_case::windows_registry_artifacts::parse_windows_registry_artifacts_with_bitlocker(
+                        kdft_case::windows_registry_artifacts::parse_windows_registry_artifacts_with_bitlocker_scoped(
                             case_path,
                             request.evidence_id,
                             context,
+                            registry_scope,
                         )
                     } else {
-                        kdft_case::windows_registry_artifacts::parse_windows_registry_artifacts(
+                        kdft_case::windows_registry_artifacts::parse_windows_registry_artifacts_scoped(
                             case_path,
                             request.evidence_id,
+                            registry_scope,
                         )
                     }
                 },
@@ -3874,7 +3941,50 @@ fn append_optional_processing_passes(
     if tracker.is_cancellation_requested() {
         return Ok(OptionalPassesOutcome::Cancelled);
     }
-    if request.parse_emails.unwrap_or(true) {
+    if windows_artifact_processing_enabled(processor_selection) {
+        begin_processing_stage(
+            tracker,
+            stage_index,
+            stage_count,
+            "Windows artifact and event-log parsing",
+            "Windows artifact sources",
+        );
+        let filter = kdft_case::windows_artifacts::WindowsArtifactFilter {
+            lnk_jump_lists: processor_selection.lnk_jump_lists,
+            prefetch: processor_selection.prefetch,
+            windows_event_logs: processor_selection.windows_event_logs,
+            scheduled_tasks: processor_selection.scheduled_tasks,
+        };
+        extras.insert(
+            "windows_artifact_parsing".to_string(),
+            run_optional_processing_pass(
+                case_path,
+                request.evidence_id,
+                "Windows artifact and event-log parsing",
+                tracker,
+                || {
+                    if let Some(context) = bitlocker_context {
+                        kdft_case::windows_artifacts::parse_windows_artifacts_with_bitlocker_and_filter(
+                            case_path,
+                            request.evidence_id,
+                            context,
+                            filter,
+                        )
+                    } else {
+                        kdft_case::windows_artifacts::parse_windows_artifacts_with_filter(
+                            case_path,
+                            request.evidence_id,
+                            filter,
+                        )
+                    }
+                },
+            )?,
+        );
+    }
+    if tracker.is_cancellation_requested() {
+        return Ok(OptionalPassesOutcome::Cancelled);
+    }
+    if processor_selection.email {
         begin_processing_stage(
             tracker,
             stage_index,
@@ -3900,7 +4010,7 @@ fn append_optional_processing_passes(
     if tracker.is_cancellation_requested() {
         return Ok(OptionalPassesOutcome::Cancelled);
     }
-    if request.parse_browsers.unwrap_or(true) {
+    if processor_selection.browser_activity {
         // ext volumes auto-import during the walk itself; this post-index pass
         // covers NTFS/FAT images and local folder evidence.
         begin_processing_stage(
@@ -3931,7 +4041,7 @@ fn append_optional_processing_passes(
     if tracker.is_cancellation_requested() {
         return Ok(OptionalPassesOutcome::Cancelled);
     }
-    if request.parse_identities.unwrap_or(true) {
+    if processor_selection.accounts_identity {
         begin_processing_stage(
             tracker,
             stage_index,
@@ -5972,10 +6082,11 @@ mod tests {
         browser_disclosure_was_persisted, browser_profile_disclosure_matches,
         cached_indexed_directory, external_preview_extension, external_preview_output_path,
         inline_script_json, normalize_request_path, normalized_browser_profile_identity,
-        observed_browser_profile_count, parse_archives_enabled, parse_documents_enabled,
-        parse_windows_artifacts_enabled, process_stage_count, run_optional_processing_pass,
-        safe_external_preview_name, trim_balanced_path_quotes, validate_bitlocker_raster_preview,
-        ProcessEvidenceRequest, ServerArgs, ServerConfig, StreamingDiagnosticLog, INDEX_HTML,
+        observed_browser_profile_count, process_stage_count, registry_processing_enabled,
+        resolved_processor_selection, run_optional_processing_pass, safe_external_preview_name,
+        trim_balanced_path_quotes, validate_bitlocker_raster_preview,
+        windows_artifact_processing_enabled, ProcessEvidenceRequest, ServerArgs, ServerConfig,
+        StreamingDiagnosticLog, INDEX_HTML,
     };
     use super::{DeepSearchRequest, ProgressRegistry, RawSearchRequest};
     use kdft_case::progress::{JobProgressState, JobProgressTracker};
@@ -6160,6 +6271,8 @@ mod tests {
             max_entries: Some(0),
             progress_id: None,
             reindex_filesystem: Some(true),
+            processing_preset: None,
+            processor_selection: None,
             capture_content: Some(true),
             parse_emails: Some(true),
             parse_browsers: Some(false),
@@ -6223,6 +6336,8 @@ mod tests {
             max_entries: Some(0),
             progress_id: None,
             reindex_filesystem: Some(true),
+            processing_preset: None,
+            processor_selection: None,
             capture_content: Some(false),
             parse_emails: Some(false),
             parse_browsers: Some(false),
@@ -6274,6 +6389,8 @@ mod tests {
             max_entries: Some(0),
             progress_id: None,
             reindex_filesystem: Some(false),
+            processing_preset: None,
+            processor_selection: None,
             capture_content: Some(true),
             parse_emails: Some(false),
             parse_browsers: Some(false),
@@ -6360,6 +6477,8 @@ mod tests {
             max_entries: Some(0),
             progress_id: None,
             reindex_filesystem: Some(false),
+            processing_preset: None,
+            processor_selection: None,
             capture_content: Some(capture_content),
             parse_emails: Some(false),
             parse_browsers: Some(false),
@@ -6454,25 +6573,90 @@ mod tests {
     #[test]
     fn artifact_processors_are_selectable_independently_of_content_capture() {
         let selected = processing_request(false, Some(true), Some(true), Some(true));
-        assert!(parse_archives_enabled(&selected));
-        assert!(parse_documents_enabled(&selected));
-        assert!(parse_windows_artifacts_enabled(&selected));
-        assert_eq!(process_stage_count(&selected), 6);
+        let selected_groups = resolved_processor_selection(&selected).unwrap();
+        assert!(selected_groups.archives_containers);
+        assert!(selected_groups.office_documents);
+        assert!(windows_artifact_processing_enabled(&selected_groups));
+        assert!(registry_processing_enabled(&selected_groups));
+        assert_eq!(process_stage_count(&selected, &selected_groups), 6);
 
         let skipped = processing_request(true, Some(false), Some(false), Some(false));
-        assert!(!parse_archives_enabled(&skipped));
-        assert!(!parse_documents_enabled(&skipped));
-        assert!(!parse_windows_artifacts_enabled(&skipped));
-        assert_eq!(process_stage_count(&skipped), 2);
+        let skipped_groups = resolved_processor_selection(&skipped).unwrap();
+        assert!(!skipped_groups.archives_containers);
+        assert!(!skipped_groups.office_documents);
+        assert!(!windows_artifact_processing_enabled(&skipped_groups));
+        assert!(!registry_processing_enabled(&skipped_groups));
+        assert_eq!(process_stage_count(&skipped, &skipped_groups), 2);
     }
 
     #[test]
     fn legacy_processing_requests_keep_their_previous_parser_defaults() {
         let metadata_only = processing_request(false, None, None, None);
-        assert_eq!(process_stage_count(&metadata_only), 2);
+        let metadata_groups = resolved_processor_selection(&metadata_only).unwrap();
+        assert_eq!(process_stage_count(&metadata_only, &metadata_groups), 2);
 
         let content_enabled = processing_request(true, None, None, None);
-        assert_eq!(process_stage_count(&content_enabled), 6);
+        let content_groups = resolved_processor_selection(&content_enabled).unwrap();
+        assert_eq!(process_stage_count(&content_enabled, &content_groups), 6);
+    }
+
+    #[test]
+    fn shared_ir_preset_matches_desktop_processor_contract() {
+        let mut request = processing_request(false, None, None, None);
+        request.processing_preset = Some("ir_triage".to_string());
+        request.capture_content = None;
+        request.parse_emails = None;
+        request.parse_browsers = None;
+        request.parse_identities = None;
+        request.parse_archives = None;
+        request.parse_documents = None;
+        request.parse_windows_artifacts = None;
+
+        let groups = resolved_processor_selection(&request).unwrap();
+        assert!(groups.filesystem_metadata);
+        assert!(groups.deleted_recovery_metadata);
+        assert!(groups.windows_registry);
+        assert!(!groups.registry_full_tree);
+        assert!(groups.windows_event_logs);
+        assert!(groups.lnk_jump_lists);
+        assert!(groups.prefetch);
+        assert!(groups.scheduled_tasks);
+        assert!(groups.srum_network);
+        assert!(groups.browser_activity);
+        assert!(groups.accounts_identity);
+        assert!(!groups.email);
+        assert!(!groups.archives_containers);
+        assert!(!groups.office_documents);
+        assert!(!groups.hashing_content_capture);
+    }
+
+    #[test]
+    fn explicit_shared_groups_do_not_force_unselected_windows_processors() {
+        let mut request = processing_request(true, Some(true), Some(true), Some(true));
+        request.processing_preset = Some("custom".to_string());
+        let groups = kdft_desktop_core::processing::ProcessorGroupSelection {
+            windows_registry: false,
+            registry_full_tree: false,
+            windows_event_logs: true,
+            lnk_jump_lists: false,
+            prefetch: false,
+            scheduled_tasks: false,
+            srum_network: false,
+            browser_activity: false,
+            email: false,
+            accounts_identity: false,
+            archives_containers: false,
+            office_documents: false,
+            hashing_content_capture: false,
+            ..Default::default()
+        };
+        request.processor_selection = Some(groups.clone());
+
+        let resolved = resolved_processor_selection(&request).unwrap();
+        assert_eq!(resolved, groups);
+        assert!(windows_artifact_processing_enabled(&resolved));
+        assert!(!registry_processing_enabled(&resolved));
+        assert_eq!(process_stage_count(&request, &resolved), 3);
     }
 
     #[test]
@@ -6481,6 +6665,13 @@ mod tests {
             "optParseArchives",
             "optParseDocuments",
             "optParseWindowsArtifacts",
+            "optParseRegistry",
+            "optParseEventLogs",
+            "optParseLnkJumpLists",
+            "optParsePrefetch",
+            "optParseScheduledTasks",
+            "optParseSrum",
+            "optProcessingPreset",
             "optParseIdentities",
         ] {
             assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")));
@@ -8025,6 +8216,8 @@ mod tests {
             max_entries: Some(0),
             progress_id: None,
             reindex_filesystem: Some(false),
+            processing_preset: None,
+            processor_selection: None,
             capture_content: Some(true),
             parse_emails: Some(false),
             parse_browsers: Some(true),
@@ -8041,11 +8234,13 @@ mod tests {
         };
         let mut response = serde_json::to_value(index_result)?;
         let tracker = JobProgressTracker::new("removed-follow-ups", "process", None);
-        let stage_count = super::process_stage_count(&request);
+        let processor_selection = super::resolved_processor_selection(&request)?;
+        let stage_count = super::process_stage_count(&request, &processor_selection);
         let mut stage_index = 1;
         append_optional_processing_passes(
             &case_path,
             &request,
+            &processor_selection,
             &mut response,
             &tracker,
             &mut stage_index,
@@ -8062,10 +8257,13 @@ mod tests {
             ("signature_analysis", "signature analysis"),
             ("carve", "carve"),
             ("file_hash", "file hashing"),
-            ("windows_artifact_parsing", "Windows artifact parsing"),
+            (
+                "windows_artifact_parsing",
+                "Windows artifact and event-log parsing",
+            ),
             (
                 "windows_registry_artifact_parsing",
-                "Windows Registry artifact parsing",
+                "Windows Registry and SRUM parsing",
             ),
             ("browser_parsing", "browser parsing"),
             ("identity_parsing", "identity parsing"),
@@ -8763,6 +8961,8 @@ mod tests {
             max_entries: Some(0),
             progress_id: None,
             reindex_filesystem: Some(true),
+            processing_preset: None,
+            processor_selection: None,
             capture_content: Some(true),
             parse_emails: Some(true),
             parse_browsers: Some(true),
@@ -8843,6 +9043,8 @@ mod tests {
             max_entries: Some(0),
             progress_id: None,
             reindex_filesystem: Some(true),
+            processing_preset: None,
+            processor_selection: None,
             capture_content: Some(true),
             parse_emails: Some(false),
             parse_browsers: Some(false),
@@ -8875,6 +9077,8 @@ mod tests {
             max_entries: Some(0),
             progress_id: None,
             reindex_filesystem: Some(false),
+            processing_preset: None,
+            processor_selection: None,
             capture_content: Some(true),
             parse_emails: Some(true),
             parse_browsers: Some(true),
@@ -8948,6 +9152,8 @@ mod tests {
             max_entries: Some(0),
             progress_id: None,
             reindex_filesystem: Some(true),
+            processing_preset: None,
+            processor_selection: None,
             capture_content: Some(true),
             parse_emails: Some(false),
             parse_browsers: Some(false),
@@ -8980,6 +9186,8 @@ mod tests {
             max_entries: Some(0),
             progress_id: None,
             reindex_filesystem: Some(false),
+            processing_preset: None,
+            processor_selection: None,
             capture_content: Some(true),
             parse_emails: Some(false),
             parse_browsers: Some(false),
@@ -12628,6 +12836,7 @@ const INDEX_HTML: &str = r###"<!doctype html>
               <details id="processingOptions" class="processing-options" title="Processors can be rerun additively. Legacy OLE, structured Unix syslog, and picture-content analysis do not yet have dedicated decoders; Deep Search already uses captured content and extracted parser text.">
                 <summary class="muted tiny">Processors</summary>
                 <div class="processing-options-grid">
+                  <label title="Uses the same processor-group definitions as KDFT Desktop. Choose Custom to alter individual modules.">Processing preset<select id="optProcessingPreset"><option value="full_forensic">Full forensic analysis</option><option value="ir_triage">Incident-response triage</option><option value="filesystem_metadata_only">Filesystem metadata only</option><option value="custom">Custom</option></select></label>
                   <label class="check-option" title="Re-read the evidence file system and replace the existing indexed snapshot before running the selected processors. Leave this OFF to add or rerun processors without deleting previously indexed files or other processor results."><input type="checkbox" id="optReindexFilesystem"> Re-index filesystem (rebuild snapshot)</label>
                   <label class="check-option" title="Read each file's leading bytes into the case for Deep Search content matching. Turning this OFF gives a much faster metadata-only index (names, paths, timestamps, sizes, offsets) - content search then reports 'not indexed' for this evidence until re-processed with content on."><input type="checkbox" id="optCaptureContent" checked> Capture file content for search</label>
                   <label class="check-option" title="Stream every indexed .eml / RFC-822 candidate without a file-size cap and parse PFF-compatible PST/OST/NST mailboxes. The native reader supports ANSI v14/v15 and classic Unicode v23. Unicode v36 (4K) and v37 (WIP-capable; protection not determined) are recognized and reported as unsupported, never decoded as classic. MIME body/attachment decoding remains separately disclosed."><input type="checkbox" id="optParseEmails" checked> Email messages</label>
@@ -12639,7 +12848,14 @@ const INDEX_HTML: &str = r###"<!doctype html>
                   <label class="check-option" title="Extract local accounts, SID-to-profile mappings, browser accounts, host/network configuration, IP/DNS/gateway values, and Wi-Fi profiles; recognize known credential stores and sensitive values only at exact structured fields. Ordinary metadata stores the source locator, material state, byte length, and SHA-256 while withholding the value. Protected material is never presented as plaintext."><input type="checkbox" id="optParseIdentities" checked> Identities, accounts, networks and secrets</label>
                   <label class="check-option" title="Recover each indexed ZIP candidate and parse its members into provenance-linked records. Exact package names, CRC, sizes, compression, and complete textual-member segments are retained."><input type="checkbox" id="optParseArchives" checked> ZIP archive members</label>
                   <label class="check-option" title="Identify Office Open XML packages from their internal content declarations, regardless of filename extension, then extract Word document text and spreadsheet cells/formulas into searchable segments and previews."><input type="checkbox" id="optParseDocuments" checked> Office documents and spreadsheets</label>
-                  <label class="check-option" title="Recover and parse supported Windows artifact sources: LNK shortcuts, automatic/custom Jump Lists, Prefetch, EVTX event records, NTFS USN Journal streams, scheduled-task XML, Amcache, UserAssist, ShellBags, and exact Run/RunOnce Registry values. Unsupported Shimcache/SRUM decoding remains explicitly disclosed."><input type="checkbox" id="optParseWindowsArtifacts" checked> Windows artifacts (activity, execution, Registry)</label>
+                  <label class="check-option" title="Master switch for all supported Windows processor groups below."><input type="checkbox" id="optParseWindowsArtifacts" checked> All Windows artifacts</label>
+                  <label class="check-option" title="Decode examiner-useful Registry artifacts such as Amcache, UserAssist, ShellBags, RecentDocs, RunMRU, TypedPaths, Run/RunOnce, services, network profiles, USB, and account/profile mappings."><input type="checkbox" id="optParseRegistry" checked> Windows Registry artifacts</label>
+                  <label class="check-option" title="Also materialize every allocated Registry key and value. This is much slower and is not needed for normal IR triage."><input type="checkbox" id="optRegistryFullTree"> Registry full tree (slow)</label>
+                  <label class="check-option" title="Parse EVTX records into normalized event columns and timeline rows."><input type="checkbox" id="optParseEventLogs" checked> Windows EVTX event logs</label>
+                  <label class="check-option" title="Parse LNK shortcuts plus automatic and custom Jump Lists."><input type="checkbox" id="optParseLnkJumpLists" checked> LNK and Jump Lists</label>
+                  <label class="check-option" title="Parse Windows Prefetch execution artifacts."><input type="checkbox" id="optParsePrefetch" checked> Prefetch</label>
+                  <label class="check-option" title="Parse scheduled-task XML definitions."><input type="checkbox" id="optParseScheduledTasks" checked> Scheduled tasks</label>
+                  <label class="check-option" title="Parse supported SRUM application and network-usage records; unsupported table variants remain explicitly disclosed."><input type="checkbox" id="optParseSrum" checked> SRUM network and application usage</label>
                 </div>
                 <p class="muted tiny">Scope note: generic legacy OLE documents, structured Unix syslog records, and picture-content analysis do not yet have dedicated parsers. Deep Search already uses captured file content and extracted parser text, so a second misleading “keyword index” switch is not needed.</p>
               </details>
@@ -15096,18 +15312,96 @@ const INDEX_HTML: &str = r###"<!doctype html>
     // Examiner-selected processing options (professional-suite style), sent
     // with every Process / Analyze run. Checkbox state persists in
     // localStorage so a chosen profile sticks across sessions.
-    const PROCESSING_OPTION_CHECKBOXES = ["optReindexFilesystem", "optCaptureContent", "optParseEmails", "optRunHash", "optRunFileHash", "optRunSignatures", "optRunCarve", "optRunBrowserParse", "optParseIdentities", "optParseArchives", "optParseDocuments", "optParseWindowsArtifacts"];
+    const WINDOWS_PROCESSOR_CHECKBOXES = ["optParseRegistry", "optParseEventLogs", "optParseLnkJumpLists", "optParsePrefetch", "optParseScheduledTasks", "optParseSrum"];
+    const PRESET_PROCESSOR_CHECKBOXES = ["optCaptureContent", "optParseEmails", "optRunBrowserParse", "optParseIdentities", "optParseArchives", "optParseDocuments", ...WINDOWS_PROCESSOR_CHECKBOXES, "optRegistryFullTree"];
+    const PROCESSING_OPTION_CHECKBOXES = ["optReindexFilesystem", ...PRESET_PROCESSOR_CHECKBOXES, "optParseWindowsArtifacts", "optRunHash", "optRunFileHash", "optRunSignatures", "optRunCarve"];
+
+    const PROCESSING_PRESETS = {
+      full_forensic: {
+        optCaptureContent: true, optParseEmails: true, optRunBrowserParse: true,
+        optParseIdentities: true, optParseArchives: true, optParseDocuments: true,
+        optParseRegistry: true, optRegistryFullTree: false, optParseEventLogs: true,
+        optParseLnkJumpLists: true, optParsePrefetch: true,
+        optParseScheduledTasks: true, optParseSrum: true
+      },
+      ir_triage: {
+        optCaptureContent: false, optParseEmails: false, optRunBrowserParse: true,
+        optParseIdentities: true, optParseArchives: false, optParseDocuments: false,
+        optParseRegistry: true, optRegistryFullTree: false, optParseEventLogs: true,
+        optParseLnkJumpLists: true, optParsePrefetch: true,
+        optParseScheduledTasks: true, optParseSrum: true
+      },
+      filesystem_metadata_only: {
+        optCaptureContent: false, optParseEmails: false, optRunBrowserParse: false,
+        optParseIdentities: false, optParseArchives: false, optParseDocuments: false,
+        optParseRegistry: false, optRegistryFullTree: false, optParseEventLogs: false,
+        optParseLnkJumpLists: false, optParsePrefetch: false,
+        optParseScheduledTasks: false, optParseSrum: false
+      }
+    };
+
+    function synchronizeWindowsProcessorMaster() {
+      const master = $("optParseWindowsArtifacts");
+      const enabled = WINDOWS_PROCESSOR_CHECKBOXES.filter((id) => $(id).checked).length;
+      master.checked = enabled > 0;
+      master.indeterminate = enabled > 0 && enabled < WINDOWS_PROCESSOR_CHECKBOXES.length;
+      $("optRegistryFullTree").disabled = !$("optParseRegistry").checked;
+      if (!$("optParseRegistry").checked) {
+        $("optRegistryFullTree").checked = false;
+      }
+    }
+
+    function persistProcessingCheckboxes() {
+      PROCESSING_OPTION_CHECKBOXES.forEach((id) => {
+        localStorage.setItem("kdft." + id, String($(id).checked));
+      });
+    }
+
+    function applyProcessingPreset(value) {
+      const preset = PROCESSING_PRESETS[value];
+      if (!preset) return;
+      Object.entries(preset).forEach(([id, checked]) => { $(id).checked = checked; });
+      synchronizeWindowsProcessorMaster();
+      persistProcessingCheckboxes();
+    }
+
+    function processorSelectionPayload() {
+      return {
+        filesystem_metadata: true,
+        deleted_recovery_metadata: true,
+        windows_registry: $("optParseRegistry").checked,
+        registry_full_tree: $("optParseRegistry").checked && $("optRegistryFullTree").checked,
+        windows_event_logs: $("optParseEventLogs").checked,
+        browser_activity: $("optRunBrowserParse").checked,
+        email: $("optParseEmails").checked,
+        lnk_jump_lists: $("optParseLnkJumpLists").checked,
+        prefetch: $("optParsePrefetch").checked,
+        scheduled_tasks: $("optParseScheduledTasks").checked,
+        srum_network: $("optParseSrum").checked,
+        accounts_identity: $("optParseIdentities").checked,
+        archives_containers: $("optParseArchives").checked,
+        office_documents: $("optParseDocuments").checked,
+        sqlite_databases: false,
+        pictures_media: false,
+        hashing_content_capture: $("optCaptureContent").checked
+      };
+    }
 
     function processingOptionsPayload(forceReindex = false) {
+      const processorSelection = processorSelectionPayload();
       return {
         reindex_filesystem: forceReindex || $("optReindexFilesystem").checked,
+        processing_preset: $("optProcessingPreset").value,
+        processor_selection: processorSelection,
         capture_content: $("optCaptureContent").checked,
         parse_emails: $("optParseEmails").checked,
         parse_browsers: $("optRunBrowserParse").checked,
         parse_identities: $("optParseIdentities").checked,
         parse_archives: $("optParseArchives").checked,
         parse_documents: $("optParseDocuments").checked,
-        parse_windows_artifacts: $("optParseWindowsArtifacts").checked,
+        // Retained for older local API servers. The explicit shared selection
+        // above is authoritative in current builds.
+        parse_windows_artifacts: WINDOWS_PROCESSOR_CHECKBOXES.some((id) => $(id).checked),
         run_hash: $("optRunHash").checked,
         run_file_hash: $("optRunFileHash").checked,
         run_signature_analysis: $("optRunSignatures").checked,
@@ -29646,9 +29940,43 @@ const INDEX_HTML: &str = r###"<!doctype html>
       if (stored !== null) {
         $(id).checked = stored === "true";
       }
+    });
+    const legacyWindowsMaster = localStorage.getItem("kdft.optParseWindowsArtifacts");
+    const hasFineWindowsPreference = WINDOWS_PROCESSOR_CHECKBOXES.some((id) => localStorage.getItem("kdft." + id) !== null);
+    if (legacyWindowsMaster !== null && !hasFineWindowsPreference) {
+      WINDOWS_PROCESSOR_CHECKBOXES.forEach((id) => { $(id).checked = legacyWindowsMaster === "true"; });
+    }
+    const storedPreset = localStorage.getItem("kdft.optProcessingPreset");
+    const hasStoredProcessorChoice = PRESET_PROCESSOR_CHECKBOXES.some((id) => localStorage.getItem("kdft." + id) !== null)
+      || legacyWindowsMaster !== null;
+    $("optProcessingPreset").value = storedPreset || (hasStoredProcessorChoice ? "custom" : "full_forensic");
+    if ($("optProcessingPreset").value !== "custom") {
+      applyProcessingPreset($("optProcessingPreset").value);
+    } else {
+      synchronizeWindowsProcessorMaster();
+    }
+    PROCESSING_OPTION_CHECKBOXES.forEach((id) => {
       $(id).addEventListener("change", () => {
+        if (id === "optParseWindowsArtifacts") {
+          WINDOWS_PROCESSOR_CHECKBOXES.forEach((childId) => {
+            $(childId).checked = $(id).checked;
+          });
+        }
+        if (WINDOWS_PROCESSOR_CHECKBOXES.includes(id) || id === "optParseWindowsArtifacts") {
+          synchronizeWindowsProcessorMaster();
+        }
+        if (PRESET_PROCESSOR_CHECKBOXES.includes(id) || id === "optParseWindowsArtifacts") {
+          $("optProcessingPreset").value = "custom";
+          localStorage.setItem("kdft.optProcessingPreset", "custom");
+        }
         localStorage.setItem("kdft." + id, String($(id).checked));
+        persistProcessingCheckboxes();
       });
+    });
+    $("optProcessingPreset").addEventListener("change", () => {
+      const value = $("optProcessingPreset").value;
+      localStorage.setItem("kdft.optProcessingPreset", value);
+      applyProcessingPreset(value);
     });
     if (localStorage.getItem("kdft.dataInterpreter.open") === "1") {
       toggleDataInterpreter(true);
