@@ -132,6 +132,7 @@ pub struct KDFTDesktopApp {
     pub inspector_origin: Option<TopLevelTab>,
     pub search_state: SearchViewState,
     pub search_pending: Option<Receiver<SearchWorkerResult>>,
+    pub search_cancel: Option<Arc<AtomicBool>>,
     pub timeline_state: TimelineViewState,
     pub timeline_pending: Option<Receiver<TimelineWorkerResult>>,
     pub report_state: ReportViewState,
@@ -153,6 +154,7 @@ pub struct KDFTDesktopApp {
     pub folder_hash_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub pending_intake_verification: Option<kdft_desktop_core::EvidenceIntegrityRequest>,
     pub hex_viewer_origin_tab: Option<TopLevelTab>,
+    pub non_browse_hex_expanded: bool,
     startup_window_restore_frames: u8,
 }
 
@@ -269,6 +271,7 @@ impl KDFTDesktopApp {
             inspector_origin: None,
             search_state: SearchViewState::default(),
             search_pending: None,
+            search_cancel: None,
             timeline_state: TimelineViewState::default(),
             timeline_pending: None,
             report_state: ReportViewState::default(),
@@ -290,6 +293,7 @@ impl KDFTDesktopApp {
             folder_hash_cancel: None,
             pending_intake_verification: None,
             hex_viewer_origin_tab: None,
+            non_browse_hex_expanded: false,
             startup_window_restore_frames: 4,
         };
 
@@ -342,6 +346,7 @@ impl KDFTDesktopApp {
         self.hex_request_id = self.hex_request_id.wrapping_add(1);
         self.hex_pending = None;
         self.hex_viewer_origin_tab = None;
+        self.non_browse_hex_expanded = false;
         self.hex_viewer_state = HexViewerState::default();
     }
 
@@ -1711,10 +1716,23 @@ impl KDFTDesktopApp {
     }
 
     pub fn begin_search(&mut self, context: egui::Context, query: NativeSearchQuery) {
+        if let Some(previous) = self.search_cancel.take() {
+            previous.store(true, Ordering::Relaxed);
+        }
         self.search_state.loading = true;
+        let needs_projection = query.query.trim().chars().count() >= 3
+            && !NativeSearchService::search_projection_ready(&query.case_path);
+        self.search_state.loading_message = Some(if needs_projection {
+            "Preparing the one-time indexed Deep Search projection for this legacy case..."
+                .to_string()
+        } else {
+            "Searching across indexed case records...".to_string()
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            match NativeSearchService::search_page(&query) {
+            match NativeSearchService::search_page_with_cancel(&query, &worker_cancel) {
                 Ok(page) => {
                     let count = page.results.len();
                     let _ = sender.send(SearchWorkerResult {
@@ -1738,6 +1756,14 @@ impl KDFTDesktopApp {
             context.request_repaint();
         });
         self.search_pending = Some(receiver);
+        self.search_cancel = Some(cancel);
+    }
+
+    pub fn cancel_search(&mut self) {
+        if let Some(cancel) = &self.search_cancel {
+            cancel.store(true, Ordering::Relaxed);
+            self.status = "Cancelling Deep Search at the next bounded checkpoint...".to_string();
+        }
     }
 
     pub fn begin_timeline(&mut self, context: egui::Context, query: TimelineQuery) {
@@ -3189,7 +3215,9 @@ impl KDFTDesktopApp {
                 coverage_statement,
             }) => {
                 self.search_pending = None;
+                self.search_cancel = None;
                 self.search_state.loading = false;
+                self.search_state.loading_message = None;
                 match results {
                     Ok(r) => {
                         self.search_state.results = r;
@@ -3200,14 +3228,21 @@ impl KDFTDesktopApp {
                         self.search_state.error = None;
                     }
                     Err(e) => {
-                        self.search_state.error = Some(e);
+                        if e.contains("Deep Search cancelled by examiner") {
+                            self.search_state.error = None;
+                            self.status = "Deep Search cancelled.".to_string();
+                        } else {
+                            self.search_state.error = Some(e);
+                        }
                     }
                 }
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.search_pending = None;
+                self.search_cancel = None;
                 self.search_state.loading = false;
+                self.search_state.loading_message = None;
             }
         }
     }
@@ -3938,6 +3973,74 @@ impl KDFTDesktopApp {
         );
     }
 
+    fn begin_non_browse_hex_page(&mut self, ctx: &egui::Context, offset: u64) {
+        let Some(case_path) = self.opened_path.clone() else {
+            return;
+        };
+        self.hex_viewer_state.current_offset = offset;
+        self.hex_viewer_state.selected_byte_offset = None;
+        self.hex_viewer_state.selected_byte_length = None;
+        let logical_path = if self.hex_viewer_state.logical_path.is_empty() {
+            None
+        } else {
+            Some(self.hex_viewer_state.logical_path.clone())
+        };
+        self.begin_hex_read(
+            ctx.clone(),
+            BoundedByteRequest::simple(
+                case_path,
+                self.hex_viewer_state.evidence_id.unwrap_or(0),
+                self.hex_viewer_state.volume_index,
+                logical_path,
+                self.hex_viewer_state.entry_id,
+                self.hex_viewer_state.source_namespace,
+                offset,
+                512,
+                self.hex_viewer_state.source_namespace == ByteSourceNamespace::AbsoluteDecodedMedia,
+            ),
+        );
+    }
+
+    fn show_non_browse_hex_panel(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.weak("Drag this panel's upper border to resize it.");
+            let label = if self.non_browse_hex_expanded {
+                "Compact pane"
+            } else {
+                "Expand pane"
+            };
+            if ui.button(label).clicked() {
+                self.non_browse_hex_expanded = !self.non_browse_hex_expanded;
+            }
+        });
+        let action = hex_viewer::show(
+            ui,
+            &mut self.hex_viewer_state,
+            &mut self.data_interpreter_state,
+        );
+        match action {
+            hex_viewer::HexViewerAction::NavigateOffset(offset) => {
+                self.begin_non_browse_hex_page(ctx, offset);
+            }
+            hex_viewer::HexViewerAction::PrevPage => {
+                if let Some(offset) = hex_viewer::previous_page_offset(&self.hex_viewer_state) {
+                    self.begin_non_browse_hex_page(ctx, offset);
+                }
+            }
+            hex_viewer::HexViewerAction::NextPage => {
+                if let Some(offset) = hex_viewer::next_page_offset(&self.hex_viewer_state) {
+                    self.begin_non_browse_hex_page(ctx, offset);
+                }
+            }
+            hex_viewer::HexViewerAction::ToggleDataInterpreter => {
+                self.layout.data_interpreter_window_open =
+                    !self.layout.data_interpreter_window_open;
+            }
+            hex_viewer::HexViewerAction::Close => self.clear_hex_viewer(),
+            hex_viewer::HexViewerAction::None => {}
+        }
+    }
+
     fn show_artifact_inspector_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.weak("Drag this panel's upper border to resize it.");
@@ -4126,6 +4229,29 @@ impl eframe::App for KDFTDesktopApp {
                 });
             });
         });
+
+        // Search, Artifacts, Timeline, Bookmarks, and Reports share one
+        // dedicated resizable Hex & ASCII pane.  Rendering the viewer after a
+        // tab's scroll area left only the few pixels that happened to remain at
+        // the bottom of the central layout, hiding the byte grid and controls.
+        // A real bottom panel reserves its own viewport and keeps the evidence
+        // bytes readable without covering the inspector.
+        if self.hex_viewer_state.active
+            && self.active_tab != TopLevelTab::Browse
+            && self.hex_viewer_origin_tab == Some(self.active_tab)
+        {
+            let (panel_id, default_height) = if self.non_browse_hex_expanded {
+                ("non_browse_hex_viewer_panel_expanded", 560.0)
+            } else {
+                ("non_browse_hex_viewer_panel_compact", 320.0)
+            };
+            egui::Panel::bottom(panel_id)
+                .resizable(true)
+                .default_size(default_height)
+                .min_size(180.0)
+                .max_size(700.0)
+                .show(ui, |ui| self.show_non_browse_hex_panel(&ctx, ui));
+        }
 
         // Artifact details live in a dedicated resizable panel so long records
         // remain readable on Search and Timeline instead of extending below the
@@ -5258,6 +5384,9 @@ impl eframe::App for KDFTDesktopApp {
                                 );
                             }
                         }
+                        search::SearchViewAction::CancelSearch => {
+                            self.cancel_search();
+                        }
                         search::SearchViewAction::InspectEntry { entry_id } => {
                             self.clear_hex_viewer();
                             let gen = self.summary.as_ref().map(|s| s.generation).unwrap_or(0);
@@ -5826,117 +5955,6 @@ impl eframe::App for KDFTDesktopApp {
                         }
                         reports::ReportsViewAction::None => {}
                     }
-                }
-            }
-
-            // If Hex Viewer is Active and not already embedded in Browse tab, render in bottom panel
-            // only when on the tab where hex viewing was explicitly requested.
-            if self.hex_viewer_state.active
-                && self.active_tab != TopLevelTab::Browse
-                && self.hex_viewer_origin_tab == Some(self.active_tab)
-            {
-                ui.add_space(8.0);
-                let hex_act = hex_viewer::show(
-                    ui,
-                    &mut self.hex_viewer_state,
-                    &mut self.data_interpreter_state,
-                );
-                match hex_act {
-                    hex_viewer::HexViewerAction::NavigateOffset(off) => {
-                        if let Some(case_path) = self.opened_path.clone() {
-                            self.hex_viewer_state.current_offset = off;
-                            self.hex_viewer_state.selected_byte_offset = None;
-                            self.hex_viewer_state.selected_byte_length = None;
-                            let p = if self.hex_viewer_state.logical_path.is_empty() {
-                                None
-                            } else {
-                                Some(self.hex_viewer_state.logical_path.clone())
-                            };
-                            self.begin_hex_read(
-                                ctx.clone(),
-                                BoundedByteRequest::simple(
-                                    case_path,
-                                    self.hex_viewer_state.evidence_id.unwrap_or(0),
-                                    self.hex_viewer_state.volume_index,
-                                    p,
-                                    self.hex_viewer_state.entry_id,
-                                    self.hex_viewer_state.source_namespace,
-                                    off,
-                                    512,
-                                    self.hex_viewer_state.source_namespace
-                                        == ByteSourceNamespace::AbsoluteDecodedMedia,
-                                ),
-                            );
-                        }
-                    }
-                    hex_viewer::HexViewerAction::PrevPage => {
-                        if let (Some(off), Some(case_path)) = (
-                            hex_viewer::previous_page_offset(&self.hex_viewer_state),
-                            self.opened_path.clone(),
-                        ) {
-                            self.hex_viewer_state.current_offset = off;
-                            self.hex_viewer_state.selected_byte_offset = None;
-                            self.hex_viewer_state.selected_byte_length = None;
-                            let p = if self.hex_viewer_state.logical_path.is_empty() {
-                                None
-                            } else {
-                                Some(self.hex_viewer_state.logical_path.clone())
-                            };
-                            self.begin_hex_read(
-                                ctx.clone(),
-                                BoundedByteRequest::simple(
-                                    case_path,
-                                    self.hex_viewer_state.evidence_id.unwrap_or(0),
-                                    self.hex_viewer_state.volume_index,
-                                    p,
-                                    self.hex_viewer_state.entry_id,
-                                    self.hex_viewer_state.source_namespace,
-                                    off,
-                                    512,
-                                    self.hex_viewer_state.source_namespace
-                                        == ByteSourceNamespace::AbsoluteDecodedMedia,
-                                ),
-                            );
-                        }
-                    }
-                    hex_viewer::HexViewerAction::NextPage => {
-                        if let (Some(off), Some(case_path)) = (
-                            hex_viewer::next_page_offset(&self.hex_viewer_state),
-                            self.opened_path.clone(),
-                        ) {
-                            self.hex_viewer_state.current_offset = off;
-                            self.hex_viewer_state.selected_byte_offset = None;
-                            self.hex_viewer_state.selected_byte_length = None;
-                            let p = if self.hex_viewer_state.logical_path.is_empty() {
-                                None
-                            } else {
-                                Some(self.hex_viewer_state.logical_path.clone())
-                            };
-                            self.begin_hex_read(
-                                ctx.clone(),
-                                BoundedByteRequest::simple(
-                                    case_path,
-                                    self.hex_viewer_state.evidence_id.unwrap_or(0),
-                                    self.hex_viewer_state.volume_index,
-                                    p,
-                                    self.hex_viewer_state.entry_id,
-                                    self.hex_viewer_state.source_namespace,
-                                    off,
-                                    512,
-                                    self.hex_viewer_state.source_namespace
-                                        == ByteSourceNamespace::AbsoluteDecodedMedia,
-                                ),
-                            );
-                        }
-                    }
-                    hex_viewer::HexViewerAction::ToggleDataInterpreter => {
-                        self.layout.data_interpreter_window_open =
-                            !self.layout.data_interpreter_window_open;
-                    }
-                    hex_viewer::HexViewerAction::Close => {
-                        self.clear_hex_viewer();
-                    }
-                    hex_viewer::HexViewerAction::None => {}
                 }
             }
 

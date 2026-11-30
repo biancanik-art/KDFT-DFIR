@@ -500,6 +500,7 @@ pub struct SearchViewState {
     pub total_matches: Option<usize>,
     pub coverage_statement: Option<String>,
     pub loading: bool,
+    pub loading_message: Option<String>,
     pub error: Option<String>,
 }
 

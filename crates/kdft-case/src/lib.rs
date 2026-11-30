@@ -316,6 +316,8 @@ fn test_maybe_request_cancellation_before_finalization() {
 // separate on-demand read against the image (see raw_disk_search).
 pub const CONTENT_INDEX_BYTES: usize = 4_096;
 pub const SEARCH_RESPONSE_PAGE_MAX: usize = 1_000;
+const DEEP_SEARCH_PROJECTION_VERSION: i64 = 1;
+const DEEP_SEARCH_PROJECTION_BUILD_CHUNK: i64 = 10_000;
 const BITLOCKER_LOCKED_FILESYSTEM: &str = "BitLocker (locked)";
 const BITLOCKER_LOCKED_STATUS: &str =
     "BitLocker volume detected via FVE signature; locked encrypted volume is not decrypted";
@@ -692,6 +694,7 @@ fn set_processing_profile(profile: ProcessingProfile) -> ProcessingProfileGuard 
 }
 
 const IMAGE_INVENTORY_SEEN_TABLE: &str = "kdft_image_inventory_seen";
+const IMAGE_INVENTORY_NTFS_IDENTITY_TABLE: &str = "kdft_image_inventory_ntfs_identity";
 
 struct ImageInventoryScopeGuard {
     previous_evidence_id: Option<i64>,
@@ -718,6 +721,14 @@ fn begin_image_inventory_scope(
          DROP TABLE IF EXISTS temp.{IMAGE_INVENTORY_SEEN_TABLE};
          CREATE TEMP TABLE {IMAGE_INVENTORY_SEEN_TABLE} (
              logical_path TEXT PRIMARY KEY
+         ) WITHOUT ROWID;
+         DROP TABLE IF EXISTS temp.{IMAGE_INVENTORY_NTFS_IDENTITY_TABLE};
+         CREATE TEMP TABLE {IMAGE_INVENTORY_NTFS_IDENTITY_TABLE} (
+             record_number INTEGER NOT NULL,
+             base_path TEXT NOT NULL,
+             stream_name TEXT NOT NULL,
+             logical_path TEXT NOT NULL UNIQUE,
+             PRIMARY KEY(record_number, base_path, stream_name)
          ) WITHOUT ROWID;"
     ))
     .context("starting bounded image-inventory seen set")?;
@@ -751,6 +762,54 @@ fn record_image_inventory_path(
     )
     .with_context(|| format!("recording image-inventory path {logical_path}"))?;
     Ok(true)
+}
+
+fn record_image_inventory_ntfs_identity(
+    conn: &Connection,
+    evidence_id: i64,
+    logical_path: &str,
+    metadata: &serde_json::Value,
+) -> Result<bool> {
+    if !image_inventory_scope_matches(evidence_id) {
+        return Ok(false);
+    }
+    let Some(record_number) = metadata
+        .get("ntfs_file_record_number")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| i64::try_from(value).ok())
+    else {
+        return Ok(false);
+    };
+    let stream_name = metadata
+        .get("ntfs_data_stream_name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let base_path_key = if stream_name.is_empty() {
+        "ntfs_path"
+    } else {
+        "ntfs_base_path"
+    };
+    let Some(base_path) = metadata
+        .get(base_path_key)
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(false);
+    };
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO temp.{IMAGE_INVENTORY_NTFS_IDENTITY_TABLE}(
+                 record_number, base_path, stream_name, logical_path
+             ) VALUES (?1, ?2, ?3, ?4)"
+        ),
+        params![record_number, base_path, stream_name, logical_path],
+    )
+    .with_context(|| format!("recording current-run NTFS identity for {logical_path}"))?;
+    Ok(true)
+}
+
+fn deleted_ntfs_deep_enrichment_enabled(profile: ProcessingProfile) -> bool {
+    profile.capture_content || profile.parse_emails
 }
 
 #[derive(Debug, Serialize)]
@@ -14689,6 +14748,21 @@ pub fn deep_search_page(
     cursor: Option<DeepSearchCursor>,
     page_size: usize,
 ) -> Result<DeepSearchPage> {
+    deep_search_page_with_cancel(case_path, options, cursor, page_size, &|| false)
+}
+
+/// Cancellable form of [`deep_search_page`]. The callback is polled between
+/// bounded database/result chunks and during a legacy projection backfill, so
+/// an examiner cancellation rolls back unpublished projection state and does
+/// not leave a worker scanning the case in the background.
+pub fn deep_search_page_with_cancel(
+    case_path: &Path,
+    options: DeepSearchOptions,
+    cursor: Option<DeepSearchCursor>,
+    page_size: usize,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<DeepSearchPage> {
+    check_deep_search_cancellation(is_cancelled)?;
     let (resolved_query, match_mode) =
         resolve_search_query_and_match_mode(&options.query, options.match_mode);
     let query = resolved_query.trim();
@@ -14713,6 +14787,11 @@ pub fn deep_search_page(
         .map(parse_hex_pattern)
         .transpose()?;
     let hex_mode = hex_needle.is_some();
+    let path_projection_ready = if hex_mode {
+        false
+    } else {
+        prepare_deep_search_projection(case_path, query, is_cancelled)?
+    };
 
     let (mut phase, mut after) = if let Some(cursor) = cursor.as_ref() {
         if cursor.scope_token != scope_token {
@@ -14747,6 +14826,7 @@ pub fn deep_search_page(
     let mut results = Vec::new();
 
     loop {
+        check_deep_search_cancellation(is_cancelled)?;
         let remaining = page_size.saturating_sub(results.len());
         if remaining == 0 {
             return Ok(DeepSearchPage {
@@ -14771,6 +14851,8 @@ pub fn deep_search_page(
                 &scope,
                 after.as_ref(),
                 phase_limit,
+                path_projection_ready,
+                is_cancelled,
             )?,
             DeepSearchPhase::ParsedContent => parsed_text_search_page_results(
                 &conn,
@@ -14782,6 +14864,7 @@ pub fn deep_search_page(
                 &scope,
                 after.as_ref(),
                 phase_limit,
+                is_cancelled,
             )?,
             DeepSearchPhase::Content => content_search_page_results(
                 &conn,
@@ -14793,6 +14876,7 @@ pub fn deep_search_page(
                 &scope,
                 after.as_ref(),
                 phase_limit,
+                is_cancelled,
             )?,
             DeepSearchPhase::HexContent => content_hex_search_page_results(
                 &conn,
@@ -14805,6 +14889,7 @@ pub fn deep_search_page(
                 &scope,
                 after.as_ref(),
                 phase_limit,
+                is_cancelled,
             )?,
         };
 
@@ -14837,8 +14922,13 @@ pub fn deep_search_page(
             // Do one bounded lookahead at a phase boundary. Without this, an
             // exact-size final path page could claim "more available" merely
             // because content phases exist, then yield an empty last page.
-            let probe =
-                deep_search_page(case_path, options.clone(), Some(continuation.clone()), 1)?;
+            let probe = deep_search_page_with_cancel(
+                case_path,
+                options.clone(),
+                Some(continuation.clone()),
+                1,
+                is_cancelled,
+            )?;
             if probe.complete && probe.results.is_empty() {
                 return Ok(DeepSearchPage {
                     results,
@@ -14870,6 +14960,253 @@ fn page_cursor_parts(after: Option<&DeepSearchKey>) -> (Option<i64>, Option<&str
     }
 }
 
+/// Returns whether a query can use the FTS5 trigram projection. FTS5 cannot
+/// derive a trigram from shorter input, so those deliberately retain the
+/// legacy bounded scan rather than silently returning incomplete results.
+fn deep_search_projection_query_eligible(query: &str) -> bool {
+    query.chars().count() >= 3
+}
+
+fn check_deep_search_cancellation(is_cancelled: &dyn Fn() -> bool) -> Result<()> {
+    if is_cancelled() || progress::is_cancellation_requested_active() {
+        bail!("Deep Search cancelled by examiner");
+    }
+    Ok(())
+}
+
+fn deep_search_projection_is_current(conn: &Connection) -> Result<bool> {
+    if !sqlite_table_exists(conn, "deep_search_projection_state")?
+        || !sqlite_table_exists(conn, "deep_search_entry_search")?
+    {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT projection_version
+           FROM deep_search_projection_state
+          WHERE singleton = 1",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .optional()
+    .map(|version| version == Some(DEEP_SEARCH_PROJECTION_VERSION))
+    .context("checking Deep Search projection version")
+}
+
+/// Bounded readiness probe used by UIs to disclose a one-time legacy-case
+/// projection build before starting the search worker.
+pub fn deep_search_projection_ready(case_path: &Path) -> bool {
+    open_case_read_only(case_path)
+        .and_then(|conn| deep_search_projection_is_current(&conn))
+        .unwrap_or(false)
+}
+
+/// Creates the reproducible Deep Search projection without scanning existing
+/// entries. New empty cases are marked current immediately, after which the
+/// triggers maintain the projection as processing inserts rows. Legacy cases
+/// remain explicitly incomplete until the first eligible search performs the
+/// bounded transactional backfill below.
+fn ensure_deep_search_projection_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS deep_search_entry_search
+             USING fts5(
+                 logical_path,
+                 name,
+                 metadata_json,
+                 content='filesystem_entries',
+                 content_rowid='id',
+                 tokenize='trigram'
+             );
+         CREATE TABLE IF NOT EXISTS deep_search_projection_state (
+             singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+             projection_version INTEGER NOT NULL,
+             completed_at TEXT NOT NULL
+         );",
+    )
+    .context("ensuring Deep Search projection schema")?;
+
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER IF NOT EXISTS kdft_deep_search_entry_insert_v1
+             AFTER INSERT ON filesystem_entries
+             WHEN EXISTS(
+                 SELECT 1 FROM deep_search_projection_state
+                  WHERE singleton = 1
+                    AND projection_version = {DEEP_SEARCH_PROJECTION_VERSION}
+             )
+         BEGIN
+             INSERT INTO deep_search_entry_search(
+                 rowid, logical_path, name, metadata_json
+             ) VALUES(NEW.id, NEW.logical_path, NEW.name, NEW.metadata_json);
+         END;
+         CREATE TRIGGER IF NOT EXISTS kdft_deep_search_entry_update_v1
+             AFTER UPDATE OF logical_path, name, metadata_json ON filesystem_entries
+             WHEN EXISTS(
+                 SELECT 1 FROM deep_search_projection_state
+                  WHERE singleton = 1
+                    AND projection_version = {DEEP_SEARCH_PROJECTION_VERSION}
+             )
+         BEGIN
+             INSERT INTO deep_search_entry_search(
+                 deep_search_entry_search, rowid, logical_path, name, metadata_json
+             ) VALUES(
+                 'delete', OLD.id, OLD.logical_path, OLD.name, OLD.metadata_json
+             );
+             INSERT INTO deep_search_entry_search(
+                 rowid, logical_path, name, metadata_json
+             ) VALUES(NEW.id, NEW.logical_path, NEW.name, NEW.metadata_json);
+         END;
+         CREATE TRIGGER IF NOT EXISTS kdft_deep_search_entry_delete_v1
+             AFTER DELETE ON filesystem_entries
+             WHEN EXISTS(
+                 SELECT 1 FROM deep_search_projection_state
+                  WHERE singleton = 1
+                    AND projection_version = {DEEP_SEARCH_PROJECTION_VERSION}
+             )
+         BEGIN
+             INSERT INTO deep_search_entry_search(
+                 deep_search_entry_search, rowid, logical_path, name, metadata_json
+             ) VALUES(
+                 'delete', OLD.id, OLD.logical_path, OLD.name, OLD.metadata_json
+             );
+         END;"
+    ))
+    .context("ensuring Deep Search projection maintenance")?;
+
+    let entry_count: i64 =
+        conn.query_row("SELECT COUNT(*) FROM filesystem_entries", [], |row| {
+            row.get(0)
+        })?;
+    if entry_count == 0 {
+        conn.execute(
+            "INSERT OR IGNORE INTO deep_search_projection_state(
+                 singleton, projection_version, completed_at
+             ) VALUES(1, ?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+            [DEEP_SEARCH_PROJECTION_VERSION],
+        )?;
+    }
+    Ok(())
+}
+
+fn ensure_deep_search_projection_with_cancel<F>(
+    conn: &mut Connection,
+    build_chunk: i64,
+    mut check_cancelled: F,
+) -> Result<()>
+where
+    F: FnMut() -> Result<()>,
+{
+    if build_chunk <= 0 {
+        bail!("Deep Search projection build chunk must be positive");
+    }
+    ensure_deep_search_projection_schema(conn)?;
+    if deep_search_projection_is_current(conn)? {
+        return Ok(());
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .context("starting Deep Search projection rebuild")?;
+    check_cancelled()?;
+    tx.execute(
+        "INSERT INTO deep_search_entry_search(deep_search_entry_search)
+         VALUES('delete-all')",
+        [],
+    )
+    .context("clearing incomplete Deep Search projection")?;
+
+    let mut after_id = 0_i64;
+    loop {
+        check_cancelled()?;
+        let upper_id = tx
+            .query_row(
+                "SELECT MAX(id)
+                   FROM (
+                       SELECT id
+                         FROM filesystem_entries
+                        WHERE id > ?1
+                        ORDER BY id
+                        LIMIT ?2
+                   )",
+                params![after_id, build_chunk],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .context("selecting bounded Deep Search projection build window")?;
+        let Some(upper_id) = upper_id else {
+            break;
+        };
+        tx.execute(
+            "INSERT INTO deep_search_entry_search(
+                 rowid, logical_path, name, metadata_json
+             )
+             SELECT id, logical_path, name, metadata_json
+               FROM filesystem_entries
+              WHERE id > ?1 AND id <= ?2
+              ORDER BY id",
+            params![after_id, upper_id],
+        )
+        .with_context(|| {
+            format!("building Deep Search projection through filesystem entry {upper_id}")
+        })?;
+        after_id = upper_id;
+        check_cancelled()?;
+    }
+
+    tx.execute(
+        "INSERT OR REPLACE INTO deep_search_projection_state(
+             singleton, projection_version, completed_at
+         ) VALUES(1, ?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        [DEEP_SEARCH_PROJECTION_VERSION],
+    )?;
+    tx.commit()
+        .context("committing complete Deep Search projection")?;
+    Ok(())
+}
+
+fn prepare_deep_search_projection(
+    case_path: &Path,
+    query: &str,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<bool> {
+    if !deep_search_projection_query_eligible(query) {
+        return Ok(false);
+    }
+
+    let read_conn = open_case_read_only(case_path)?;
+    if deep_search_projection_is_current(&read_conn)? {
+        return Ok(true);
+    }
+    drop(read_conn);
+
+    let mut write_conn = open_existing_case(case_path)?;
+    ensure_deep_search_projection_with_cancel(
+        &mut write_conn,
+        DEEP_SEARCH_PROJECTION_BUILD_CHUNK,
+        || check_deep_search_cancellation(is_cancelled),
+    )?;
+    Ok(true)
+}
+
+fn deep_search_fts_phrase(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+fn deep_search_fts_query(query_lower: &str) -> String {
+    let mut variants = vec![query_lower.to_string()];
+    let normalized = query_lower.replace('\\', "/");
+    if normalized != query_lower {
+        variants.push(normalized);
+    }
+    if query_lower.contains('\\') {
+        variants.push(query_lower.replace('\\', "\\\\"));
+    }
+    variants.sort();
+    variants.dedup();
+    variants
+        .into_iter()
+        .map(|value| deep_search_fts_phrase(&value))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn path_search_page_results(
     conn: &Connection,
@@ -14881,6 +15218,8 @@ fn path_search_page_results(
     scope: &SearchScope,
     after: Option<&DeepSearchKey>,
     limit: usize,
+    use_projection: bool,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<DeepSearchPhaseBatch> {
     let mut results = Vec::new();
     let chunk_size = limit.clamp(128, 512);
@@ -14897,27 +15236,53 @@ fn path_search_page_results(
     } else {
         String::new()
     };
-    let sql = format!(
-        "SELECT fe.id, fe.evidence_id, fe.logical_path, fe.name, fe.entry_kind, fe.metadata_json
-         FROM filesystem_entries fe
-         WHERE fe.case_id = ?1
-           AND (?2 IS NULL OR fe.evidence_id = ?2)
-           AND (instr(lower(fe.logical_path), ?3) > 0
-                OR instr(lower(fe.logical_path), ?8) > 0
-                OR instr(lower(fe.name), ?3) > 0
-                OR instr(lower(fe.name), ?8) > 0
-                OR instr(lower(fe.metadata_json), ?3) > 0
-                OR instr(lower(fe.metadata_json), ?8) > 0
-                OR (?9 != '' AND instr(lower(fe.metadata_json), ?9) > 0))
-           AND (?4 IS NULL OR fe.evidence_id > ?4
-                OR (fe.evidence_id = ?4 AND fe.logical_path > ?5)
-                OR (fe.evidence_id = ?4 AND fe.logical_path = ?5 AND fe.id > ?6)){}
-         ORDER BY fe.evidence_id, fe.logical_path, fe.id
-         LIMIT ?7",
-        scope.sql_clause
-    );
+    let fts_query = use_projection.then(|| deep_search_fts_query(query_lower));
+    let sql = if use_projection {
+        // FTS5 can consume an ascending rowid bound and emit matches in rowid
+        // order without materializing and sorting the complete match set.  An
+        // ORDER BY on filesystem path forced SQLite to sort every matching
+        // row again for each continuation page; common terms in million-row
+        // cases consequently made page two almost as expensive as a legacy
+        // table scan.  The rowid is stable for an indexed case entry and is
+        // already carried by the opaque continuation key, so it provides a
+        // deterministic, lossless projection cursor.
+        format!(
+            "SELECT fe.id, fe.evidence_id, fe.logical_path, fe.name, fe.entry_kind, fe.metadata_json
+               FROM deep_search_entry_search
+               JOIN filesystem_entries fe ON fe.id = deep_search_entry_search.rowid
+              WHERE deep_search_entry_search MATCH ?10
+                AND fe.case_id = ?1
+                AND (?2 IS NULL OR fe.evidence_id = ?2)
+                AND (?6 IS NULL OR deep_search_entry_search.rowid > ?6){}
+              ORDER BY deep_search_entry_search.rowid
+              LIMIT ?7",
+            scope.sql_clause
+        )
+    } else {
+        format!(
+            "SELECT fe.id, fe.evidence_id, fe.logical_path, fe.name, fe.entry_kind, fe.metadata_json
+             FROM filesystem_entries fe
+             WHERE fe.case_id = ?1
+               AND (?2 IS NULL OR fe.evidence_id = ?2)
+               AND (instr(lower(fe.logical_path), ?3) > 0
+                    OR instr(lower(fe.logical_path), ?8) > 0
+                    OR instr(lower(fe.name), ?3) > 0
+                    OR instr(lower(fe.name), ?8) > 0
+                    OR instr(lower(fe.metadata_json), ?3) > 0
+                    OR instr(lower(fe.metadata_json), ?8) > 0
+                    OR (?9 != '' AND instr(lower(fe.metadata_json), ?9) > 0))
+               AND ?10 IS ?10
+               AND (?4 IS NULL OR fe.evidence_id > ?4
+                    OR (fe.evidence_id = ?4 AND fe.logical_path > ?5)
+                    OR (fe.evidence_id = ?4 AND fe.logical_path = ?5 AND fe.id > ?6)){}
+             ORDER BY fe.evidence_id, fe.logical_path, fe.id
+             LIMIT ?7",
+            scope.sql_clause
+        )
+    };
 
     loop {
+        check_deep_search_cancellation(is_cancelled)?;
         let chunk: Vec<(i64, i64, String, String, String, String)> = {
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(
@@ -14931,6 +15296,7 @@ fn path_search_page_results(
                     chunk_size as i64,
                     query_norm,
                     query_json_escaped,
+                    fts_query.as_deref(),
                 ],
                 |row| {
                     Ok((
@@ -14962,6 +15328,7 @@ fn path_search_page_results(
         }
 
         for (entry_id, evidence_id, logical_path, name, entry_kind, metadata_json) in chunk {
+            check_deep_search_cancellation(is_cancelled)?;
             let metadata = serde_json::from_str::<serde_json::Value>(&metadata_json).ok();
             let source_path_exact = metadata.as_ref().and_then(source_path_exact_from_metadata);
             let record_context = metadata.as_ref().and_then(deep_search_record_context);
@@ -15068,6 +15435,7 @@ fn parsed_text_search_page_results(
     scope: &SearchScope,
     after: Option<&DeepSearchKey>,
     limit: usize,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<DeepSearchPhaseBatch> {
     let mut results = Vec::new();
     let chunk_size = limit.clamp(128, 512);
@@ -15102,6 +15470,7 @@ fn parsed_text_search_page_results(
     let query_lower = query.to_ascii_lowercase();
 
     loop {
+        check_deep_search_cancellation(is_cancelled)?;
         let chunk: Vec<(i64, i64, String, String, String, String)> = {
             let mut stmt = conn.prepare(&candidate_sql)?;
             let rows = stmt.query_map(
@@ -15145,6 +15514,7 @@ fn parsed_text_search_page_results(
 
         for (entry_id, evidence_id, logical_path, display_name, entry_kind, metadata_json) in chunk
         {
+            check_deep_search_cancellation(is_cancelled)?;
             let metadata = serde_json::from_str::<serde_json::Value>(&metadata_json).ok();
             let source_path_exact = metadata.as_ref().and_then(source_path_exact_from_metadata);
 
@@ -15196,6 +15566,7 @@ fn parsed_text_search_page_results(
             for (parser_name, part_name, segment_kind, segment_provenance, segment_content) in
                 segments
             {
+                check_deep_search_cancellation(is_cancelled)?;
                 let mut searchable =
                     Vec::with_capacity(previous_tail.len().saturating_add(segment_content.len()));
                 if previous_parser == parser_name
@@ -15266,6 +15637,7 @@ fn content_search_page_results(
     scope: &SearchScope,
     after: Option<&DeepSearchKey>,
     limit: usize,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<DeepSearchPhaseBatch> {
     let query_lower = query.to_ascii_lowercase();
     let mut results = Vec::new();
@@ -15300,6 +15672,7 @@ fn content_search_page_results(
     );
 
     loop {
+        check_deep_search_cancellation(is_cancelled)?;
         let chunk: Vec<PagedContentCandidateRow> = {
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(
@@ -15359,6 +15732,7 @@ fn content_search_page_results(
             metadata_json,
         ) in chunk
         {
+            check_deep_search_cancellation(is_cancelled)?;
             let metadata = serde_json::from_str::<serde_json::Value>(&metadata_json).ok();
             let source_path_exact = metadata.as_ref().and_then(source_path_exact_from_metadata);
 
@@ -15468,6 +15842,7 @@ fn content_hex_search_page_results(
     scope: &SearchScope,
     after: Option<&DeepSearchKey>,
     limit: usize,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<DeepSearchPhaseBatch> {
     let mut results = Vec::new();
     let chunk_size = limit.clamp(128, 512);
@@ -15491,6 +15866,7 @@ fn content_hex_search_page_results(
     );
 
     loop {
+        check_deep_search_cancellation(is_cancelled)?;
         let chunk: Vec<PagedContentCandidateRow> = {
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(
@@ -15535,6 +15911,7 @@ fn content_hex_search_page_results(
         for (entry_id, evidence_id, logical_path, display_name, entry_kind, content, metadata) in
             chunk
         {
+            check_deep_search_cancellation(is_cancelled)?;
             let read_len = usize::try_from(max_file_bytes)
                 .unwrap_or(usize::MAX)
                 .min(content.len());
@@ -44883,7 +45260,8 @@ fn walk_ntfs_volume<T: Read + Seek>(
                 file_data_logical_offset,
             );
 
-            if !child.is_directory
+            if deleted_ntfs_deep_enrichment_enabled(processing_profile())
+                && !child.is_directory
                 && child.file_attribute_flags
                     & (NTFS_FILE_ATTRIBUTE_SPARSE_FILE | NTFS_FILE_ATTRIBUTE_REPARSE_POINT)
                     != 0
@@ -44986,27 +45364,36 @@ fn walk_ntfs_volume<T: Read + Seek>(
                             }
                         }
                     } else if ext == "msg" {
-                        match annotate_ntfs_file_record_msg_candidate(
-                            &mut metadata,
-                            ntfs,
-                            fs,
-                            child.file_record_number,
-                            child.size_bytes,
-                        ) {
-                            Ok(true) => {
-                                truncated = true;
-                                progress::progress_truncated(format!(
-                                    "NTFS MSG candidate {logical_path} has an inconclusive bounded CFB signature probe"
-                                ));
-                            }
-                            Ok(false) => {}
-                            Err(error) => {
-                                mark_msg_candidate_read_error(
-                                    &mut metadata,
-                                    &format!("could not read NTFS MSG candidate: {error}"),
-                                );
-                                truncated = true;
-                                progress::progress_error(Some(logical_path.clone()));
+                        if !processing_profile().parse_emails {
+                            mark_email_parse_skipped(
+                                &mut metadata,
+                                "msg",
+                                EMAIL_PARSE_DISABLED_NOTE,
+                            );
+                            progress::progress_skip(Some(logical_path.clone()));
+                        } else {
+                            match annotate_ntfs_file_record_msg_candidate(
+                                &mut metadata,
+                                ntfs,
+                                fs,
+                                child.file_record_number,
+                                child.size_bytes,
+                            ) {
+                                Ok(true) => {
+                                    truncated = true;
+                                    progress::progress_truncated(format!(
+                                        "NTFS MSG candidate {logical_path} has an inconclusive bounded CFB signature probe"
+                                    ));
+                                }
+                                Ok(false) => {}
+                                Err(error) => {
+                                    mark_msg_candidate_read_error(
+                                        &mut metadata,
+                                        &format!("could not read NTFS MSG candidate: {error}"),
+                                    );
+                                    truncated = true;
+                                    progress::progress_error(Some(logical_path.clone()));
+                                }
                             }
                         }
                     } else if is_email_store_extension(&ext) {
@@ -45924,6 +46311,7 @@ fn process_deleted_ntfs_mft_records<T: Read + Seek>(
         return Ok(true);
     }
     let mut diagnostics = NtfsDeletedScanDiagnostics::default();
+    let deep_enrichment = deleted_ntfs_deep_enrichment_enabled(processing_profile());
     let inventory = match ntfs_mft_record_inventory(ntfs, fs) {
         Ok(inventory) => inventory,
         Err(error) => {
@@ -46028,6 +46416,12 @@ fn process_deleted_ntfs_mft_records<T: Read + Seek>(
             used_logical_paths,
         );
         let logical_path = path_selection.logical_path.clone();
+        // Publish the record being examined before any optional stream work so
+        // a slow/corrupt record never leaves the monitor pointing at the prior
+        // object for hours. The terminal counter still advances only after the
+        // entry is durably upserted below.
+        progress::progress_current(logical_path.clone());
+        progress::check_cancellation()?;
         let standard_info = match file.info() {
             Ok(info) => Some(info),
             Err(error) => {
@@ -46035,7 +46429,7 @@ fn process_deleted_ntfs_mft_records<T: Read + Seek>(
                 None
             }
         };
-        let data_location = if is_directory {
+        let data_location = if is_directory || !deep_enrichment {
             None
         } else {
             match ntfs_data_stream_location_checked(&file, fs, "") {
@@ -46046,12 +46440,14 @@ fn process_deleted_ntfs_mft_records<T: Read + Seek>(
                 }
             }
         };
-        let resolved_stream_size = (!is_directory)
+        let resolved_stream_size = (deep_enrichment && !is_directory)
             .then(|| ntfs_default_data_size(&file, fs))
             .flatten();
         let file_data_logical_offset = data_location.map(|location| location.filesystem_offset);
         let mft_record_logical_offset = file.position().value().map(|position| position.get());
-        let recovery_status = if is_directory {
+        let recovery_status = if !deep_enrichment {
+            "metadata-only triage; deleted stream mapping and content were not probed"
+        } else if is_directory {
             "metadata only"
         } else if resolved_stream_size.is_some() {
             "deleted NTFS logical stream resolved; byte coverage and original-content integrity require verification"
@@ -46108,24 +46504,35 @@ fn process_deleted_ntfs_mft_records<T: Read + Seek>(
             "ntfs_standard_access_time_utc": standard_info.as_ref().and_then(|info| ntfs_time_to_rfc3339(info.access_time())),
             "ntfs_standard_mft_record_modification_time_raw": standard_info.as_ref().map(|info| info.mft_record_modification_time().nt_timestamp()),
             "ntfs_standard_mft_record_modification_time_utc": standard_info.as_ref().and_then(|info| ntfs_time_to_rfc3339(info.mft_record_modification_time())),
+            "deleted_recovery_enrichment_mode": if deep_enrichment { "deep" } else { "metadata_only" },
+            "deleted_recovery_omission_note": if deep_enrichment {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!("IR Triage records deleted FILE metadata and validated paths without resolving data runs, probing compressed content, parsing messages, or reading file bytes; use Full Forensic processing for those operations")
+            },
         });
         provenance.apply_entry_metadata(
             &mut metadata,
             mft_record_logical_offset,
             file_data_logical_offset,
         );
-        let native_attribute_summary = ntfs_native_attribute_summary(&file, fs);
-        merge_native_ntfs_attribute_summary(&mut metadata, &native_attribute_summary);
-        if !is_directory {
-            annotate_deleted_ntfs_recovery_metadata(
-                &mut metadata,
-                name.data_size,
-                resolved_stream_size,
-                data_location,
-                &native_attribute_summary,
-            );
+        let native_attribute_summary =
+            deep_enrichment.then(|| ntfs_native_attribute_summary(&file, fs));
+        if let Some(native_attribute_summary) = native_attribute_summary.as_ref() {
+            merge_native_ntfs_attribute_summary(&mut metadata, native_attribute_summary);
+            if !is_directory {
+                annotate_deleted_ntfs_recovery_metadata(
+                    &mut metadata,
+                    name.data_size,
+                    resolved_stream_size,
+                    data_location,
+                    native_attribute_summary,
+                );
+            }
         }
-        if entry_kind == "file"
+        progress::check_cancellation()?;
+        if deep_enrichment
+            && entry_kind == "file"
             && name.file_attribute_flags
                 & (NTFS_FILE_ATTRIBUTE_SPARSE_FILE | NTFS_FILE_ATTRIBUTE_REPARSE_POINT)
                 != 0
@@ -46224,27 +46631,32 @@ fn process_deleted_ntfs_mft_records<T: Read + Seek>(
                         }
                     }
                 } else if ext == "msg" {
-                    match annotate_ntfs_file_record_msg_candidate(
-                        &mut metadata,
-                        ntfs,
-                        fs,
-                        record_number,
-                        name.data_size,
-                    ) {
-                        Ok(true) => {
-                            truncated = true;
-                            progress::progress_truncated(format!(
-                                "deleted NTFS MSG candidate {logical_path} has an inconclusive bounded CFB signature probe"
-                            ));
-                        }
-                        Ok(false) => {}
-                        Err(error) => {
-                            mark_msg_candidate_read_error(
-                                &mut metadata,
-                                &format!("could not read deleted NTFS MSG candidate: {error}"),
-                            );
-                            truncated = true;
-                            progress::progress_error(Some(logical_path.clone()));
+                    if !processing_profile().parse_emails {
+                        mark_email_parse_skipped(&mut metadata, "msg", EMAIL_PARSE_DISABLED_NOTE);
+                        progress::progress_skip(Some(logical_path.clone()));
+                    } else {
+                        match annotate_ntfs_file_record_msg_candidate(
+                            &mut metadata,
+                            ntfs,
+                            fs,
+                            record_number,
+                            name.data_size,
+                        ) {
+                            Ok(true) => {
+                                truncated = true;
+                                progress::progress_truncated(format!(
+                                    "deleted NTFS MSG candidate {logical_path} has an inconclusive bounded CFB signature probe"
+                                ));
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                mark_msg_candidate_read_error(
+                                    &mut metadata,
+                                    &format!("could not read deleted NTFS MSG candidate: {error}"),
+                                );
+                                truncated = true;
+                                progress::progress_error(Some(logical_path.clone()));
+                            }
                         }
                     }
                 } else if is_email_store_extension(&ext) {
@@ -46283,7 +46695,7 @@ fn process_deleted_ntfs_mft_records<T: Read + Seek>(
         } else {
             None
         };
-        if !is_directory {
+        if deep_enrichment && !is_directory {
             finalize_deleted_recovery_probe(
                 &mut metadata,
                 name.data_size,
@@ -46292,6 +46704,20 @@ fn process_deleted_ntfs_mft_records<T: Read + Seek>(
                     .map_or(0_u64, |bytes| bytes.len() as u64),
                 content_head.as_deref(),
             );
+        } else if !is_directory {
+            if let Some(object) = metadata.as_object_mut() {
+                object.insert("recovery_complete".to_string(), serde_json::json!(false));
+                object.insert("recovery_partial".to_string(), serde_json::json!(true));
+                object.insert("recovered_bytes".to_string(), serde_json::json!(0));
+                object.insert(
+                    "recovery_verified_readable_bytes".to_string(),
+                    serde_json::json!(0),
+                );
+                object.insert(
+                    "recovery_byte_coverage_status".to_string(),
+                    serde_json::json!("not_probed_by_metadata_only_profile"),
+                );
+            }
         }
         upsert_deleted_filesystem_entry_with_content(
             conn,
@@ -47680,128 +48106,150 @@ fn enrich_ntfs_entries_with_shared_mft_parser<T: Read + Seek>(
             guard.path.display()
         )
     })?;
-    let mut statement = conn.prepare(
-        "SELECT id, logical_path, entry_kind, metadata_json
-         FROM filesystem_entries
-         WHERE evidence_id = ?1",
-    )?;
-    let rows = statement
-        .query_map(params![evidence_id], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(statement);
-
-    let mut used_logical_paths = rows
-        .iter()
-        .map(|(_, logical_path, _, _)| logical_path.clone())
-        .collect::<HashSet<_>>();
+    // Reconciliation must be scoped to this inventory attempt. Reading every
+    // durable row for the evidence pulled old derived generations into RAM and
+    // rewrote hundreds of thousands of already-normalized rows on every run.
+    // The processing connection maintains this compact, FILE-backed identity
+    // projection as entries are walked, so only current-run NTFS identities are
+    // loaded and no durable metadata JSON needs to be reparsed or rewritten.
+    let mut used_logical_paths = HashSet::new();
     let mut existing_base_paths = HashSet::<(u64, String)>::new();
     let mut existing_base_records = HashSet::<u64>::new();
     let mut existing_streams = HashSet::<(u64, String, String)>::new();
     let mut summaries = HashMap::<u64, std::result::Result<serde_json::Value, String>>::new();
-    let mut native_attribute_summaries =
-        HashMap::<u64, std::result::Result<serde_json::Value, String>>::new();
-
-    for (entry_id, _logical_path, entry_kind, metadata_text) in &rows {
-        let mut metadata: serde_json::Value = serde_json::from_str(metadata_text)?;
-        let Some(record_number) = metadata["ntfs_file_record_number"].as_u64() else {
+    let mut statement = conn.prepare(&format!(
+        "SELECT record_number, base_path, stream_name, logical_path
+           FROM temp.{IMAGE_INVENTORY_NTFS_IDENTITY_TABLE}"
+    ))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let record_number_i64 = row.get::<_, i64>(0)?;
+        let Ok(record_number) = u64::try_from(record_number_i64) else {
             continue;
         };
-        let stream_name = metadata["ntfs_data_stream_name"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
-        let base_path = if stream_name.is_empty() {
-            metadata["ntfs_path"].as_str().unwrap_or("")
+        let base_path = row.get::<_, String>(1)?;
+        let stream_name = row.get::<_, String>(2)?;
+        let logical_path = row.get::<_, String>(3)?;
+        used_logical_paths.insert(logical_path);
+        if stream_name.is_empty() {
+            existing_base_records.insert(record_number);
+            existing_base_paths.insert((record_number, base_path));
         } else {
-            metadata["ntfs_base_path"].as_str().unwrap_or("")
+            existing_streams.insert((record_number, base_path, stream_name));
         }
-        .to_string();
-        if !base_path.is_empty() {
-            if stream_name.is_empty() {
-                existing_base_records.insert(record_number);
-                existing_base_paths.insert((record_number, base_path.clone()));
-            } else {
-                existing_streams.insert((record_number, base_path.clone(), stream_name.clone()));
-            }
-        }
+    }
+    drop(rows);
+    drop(statement);
 
-        summaries.entry(record_number).or_insert_with(|| {
-            parser
-                .get_entry(record_number)
-                .map(|entry| mft_crate_record_summary(&entry))
-                .map_err(|error| error.to_string())
-        });
-        match summaries.get(&record_number) {
-            Some(Ok(summary)) => {
-                merge_mft_summary_into_ntfs_metadata(&mut metadata, summary);
-                let normalized_size = if entry_kind == "file" {
-                    mft_summary_data_size(summary, &stream_name)
-                        .and_then(|value| i64::try_from(value).ok())
-                } else {
-                    None
-                };
-                conn.execute(
-                    "UPDATE filesystem_entries
-                     SET metadata_json = ?1,
-                         size_bytes = CASE WHEN ?2 IS NULL THEN size_bytes ELSE ?2 END
-                     WHERE id = ?3",
-                    params![metadata.to_string(), normalized_size, entry_id],
-                )?;
-            }
-            Some(Err(error)) => {
-                if let Some(object) = metadata.as_object_mut() {
-                    object.insert(
-                        "mft_metadata_parser".to_string(),
-                        serde_json::json!("mft crate 0.7.0"),
-                    );
-                    object.insert("mft_parser_error".to_string(), serde_json::json!(error));
+    if deleted_ntfs_deep_enrichment_enabled(processing_profile()) {
+        let mut identity_statement = conn.prepare(&format!(
+            "SELECT record_number, stream_name, logical_path
+               FROM temp.{IMAGE_INVENTORY_NTFS_IDENTITY_TABLE}"
+        ))?;
+        let mut identity_rows = identity_statement.query([])?;
+        let mut entry_statement = conn.prepare(
+            "SELECT id, entry_kind, metadata_json
+               FROM filesystem_entries
+              WHERE evidence_id = ?1 AND logical_path = ?2",
+        )?;
+        let mut update_statement = conn.prepare(
+            "UPDATE filesystem_entries
+                SET metadata_json = ?1,
+                    size_bytes = CASE WHEN ?2 IS NULL THEN size_bytes ELSE ?2 END
+              WHERE id = ?3",
+        )?;
+        let mut native_attribute_summaries =
+            HashMap::<u64, std::result::Result<serde_json::Value, String>>::new();
+
+        while let Some(row) = identity_rows.next()? {
+            progress::check_cancellation()?;
+            let record_number_i64 = row.get::<_, i64>(0)?;
+            let Ok(record_number) = u64::try_from(record_number_i64) else {
+                continue;
+            };
+            let stream_name = row.get::<_, String>(1)?;
+            let logical_path = row.get::<_, String>(2)?;
+            progress::progress_current(logical_path.clone());
+            let Some((entry_id, entry_kind, metadata_text)) = entry_statement
+                .query_row(params![evidence_id, logical_path], |entry_row| {
+                    Ok((
+                        entry_row.get::<_, i64>(0)?,
+                        entry_row.get::<_, String>(1)?,
+                        entry_row.get::<_, String>(2)?,
+                    ))
+                })
+                .optional()?
+            else {
+                continue;
+            };
+            let mut metadata: serde_json::Value = serde_json::from_str(&metadata_text)?;
+            summaries.entry(record_number).or_insert_with(|| {
+                parser
+                    .get_entry(record_number)
+                    .map(|entry| mft_crate_record_summary(&entry))
+                    .map_err(|error| error.to_string())
+            });
+            match summaries.get(&record_number) {
+                Some(Ok(summary)) => {
+                    merge_mft_summary_into_ntfs_metadata(&mut metadata, summary);
+                    let normalized_size = if entry_kind == "file" {
+                        mft_summary_data_size(summary, &stream_name)
+                            .and_then(|value| i64::try_from(value).ok())
+                    } else {
+                        None
+                    };
+                    update_statement.execute(params![
+                        metadata.to_string(),
+                        normalized_size,
+                        entry_id
+                    ])?;
                 }
-                conn.execute(
-                    "UPDATE filesystem_entries SET metadata_json = ?1 WHERE id = ?2",
-                    params![metadata.to_string(), entry_id],
-                )?;
-            }
-            None => {}
-        }
-
-        let needs_native_attribute_resolution = match summaries.get(&record_number) {
-            Some(Ok(summary)) => summary["attribute_list_present"].as_bool() == Some(true),
-            Some(Err(_)) => true,
-            None => false,
-        };
-        if needs_native_attribute_resolution {
-            native_attribute_summaries
-                .entry(record_number)
-                .or_insert_with(|| {
-                    let parsed = ntfs
-                        .file(fs, record_number)
-                        .map(|file| ntfs_native_attribute_summary(&file, fs))
-                        .map_err(|error| error.to_string());
-                    parsed
-                });
-            match native_attribute_summaries.get(&record_number) {
-                Some(Ok(summary)) => merge_native_ntfs_attribute_summary(&mut metadata, summary),
                 Some(Err(error)) => {
                     if let Some(object) = metadata.as_object_mut() {
                         object.insert(
-                            "ntfs_native_attribute_error".to_string(),
-                            serde_json::json!(error),
+                            "mft_metadata_parser".to_string(),
+                            serde_json::json!("mft crate 0.7.0"),
                         );
+                        object.insert("mft_parser_error".to_string(), serde_json::json!(error));
                     }
+                    update_statement.execute(params![
+                        metadata.to_string(),
+                        None::<i64>,
+                        entry_id
+                    ])?;
                 }
                 None => {}
             }
-            conn.execute(
-                "UPDATE filesystem_entries SET metadata_json = ?1 WHERE id = ?2",
-                params![metadata.to_string(), entry_id],
-            )?;
+
+            let needs_native_attribute_resolution = match summaries.get(&record_number) {
+                Some(Ok(summary)) => summary["attribute_list_present"].as_bool() == Some(true),
+                Some(Err(_)) => true,
+                None => false,
+            };
+            if needs_native_attribute_resolution {
+                native_attribute_summaries
+                    .entry(record_number)
+                    .or_insert_with(|| {
+                        ntfs.file(fs, record_number)
+                            .map(|file| ntfs_native_attribute_summary(&file, fs))
+                            .map_err(|error| error.to_string())
+                    });
+                match native_attribute_summaries.get(&record_number) {
+                    Some(Ok(summary)) => {
+                        merge_native_ntfs_attribute_summary(&mut metadata, summary)
+                    }
+                    Some(Err(error)) => {
+                        if let Some(object) = metadata.as_object_mut() {
+                            object.insert(
+                                "ntfs_native_attribute_error".to_string(),
+                                serde_json::json!(error),
+                            );
+                        }
+                    }
+                    None => {}
+                }
+                update_statement.execute(params![metadata.to_string(), None::<i64>, entry_id])?;
+            }
         }
     }
 
@@ -48069,7 +48517,8 @@ fn enrich_ntfs_entries_with_shared_mft_parser<T: Read + Seek>(
             if let Some(native_summary) = native_attribute_summary.as_ref() {
                 merge_native_ntfs_attribute_summary(&mut metadata, native_summary);
             }
-            if !is_directory
+            if deleted_ntfs_deep_enrichment_enabled(processing_profile())
+                && !is_directory
                 && best_name.flags.bits()
                     & (NTFS_FILE_ATTRIBUTE_SPARSE_FILE | NTFS_FILE_ATTRIBUTE_REPARSE_POINT)
                     != 0
@@ -48085,29 +48534,38 @@ fn enrich_ntfs_entries_with_shared_mft_parser<T: Read + Seek>(
                     extension_lower(&best_name.name).or_else(|| extension_lower(&logical_path))
                 {
                     if ext == "msg" {
-                        match annotate_ntfs_file_record_msg_candidate(
-                            &mut metadata,
-                            ntfs,
-                            fs,
-                            record_number,
-                            data_size,
-                        ) {
-                            Ok(true) => {
-                                truncated = true;
-                                progress::progress_truncated(format!(
-                                    "reconciled NTFS MSG candidate {logical_path} has an inconclusive bounded CFB signature probe"
-                                ));
-                            }
-                            Ok(false) => {}
-                            Err(error) => {
-                                mark_msg_candidate_read_error(
-                                    &mut metadata,
-                                    &format!(
-                                        "could not read reconciled NTFS MSG candidate: {error}"
-                                    ),
-                                );
-                                truncated = true;
-                                progress::progress_error(Some(logical_path.clone()));
+                        if !processing_profile().parse_emails {
+                            mark_email_parse_skipped(
+                                &mut metadata,
+                                "msg",
+                                EMAIL_PARSE_DISABLED_NOTE,
+                            );
+                            progress::progress_skip(Some(logical_path.clone()));
+                        } else {
+                            match annotate_ntfs_file_record_msg_candidate(
+                                &mut metadata,
+                                ntfs,
+                                fs,
+                                record_number,
+                                data_size,
+                            ) {
+                                Ok(true) => {
+                                    truncated = true;
+                                    progress::progress_truncated(format!(
+                                        "reconciled NTFS MSG candidate {logical_path} has an inconclusive bounded CFB signature probe"
+                                    ));
+                                }
+                                Ok(false) => {}
+                                Err(error) => {
+                                    mark_msg_candidate_read_error(
+                                        &mut metadata,
+                                        &format!(
+                                            "could not read reconciled NTFS MSG candidate: {error}"
+                                        ),
+                                    );
+                                    truncated = true;
+                                    progress::progress_error(Some(logical_path.clone()));
+                                }
                             }
                         }
                     } else if is_email_store_extension(&ext) {
@@ -50807,6 +51265,7 @@ fn upsert_filesystem_entry_with_deleted(
             apply_rfc822_attempt_metadata(&mut metadata_value, &attempt_metadata, true, false);
         }
     }
+    record_image_inventory_ntfs_identity(conn, evidence_id, logical_path, &metadata_value)?;
     let metadata_json =
         metadata_json_with_path_identity(logical_path, &metadata_value.to_string())?;
 
@@ -53108,6 +53567,7 @@ fn apply_schema_migrations(conn: &Connection) -> Result<()> {
     ensure_evidence_hash_columns(conn)?;
     ensure_installed_resources_config_column(conn)?;
     ensure_filesystem_entries_indexes(conn)?;
+    ensure_deep_search_projection_schema(conn)?;
     ensure_evidence_jobs_checkpoint_columns(conn)?;
     ensure_processing_pipeline_tables(conn)?;
     semantic_artifacts::ensure_schema(conn)
@@ -56967,12 +57427,39 @@ mod tests {
             "large inventory seen sets must not live in RAM"
         );
         record_image_inventory_path(&conn, 71, "/Windows/System32/example.dll")?;
+        record_image_inventory_ntfs_identity(
+            &conn,
+            71,
+            "/Image Analysis/Volumes/000-ntfs/Windows/System32/example.dll",
+            &serde_json::json!({
+                "ntfs_file_record_number": 4242,
+                "ntfs_path": "Windows/System32/example.dll",
+            }),
+        )?;
+        record_image_inventory_ntfs_identity(
+            &conn,
+            72,
+            "/Image Analysis/Volumes/000-ntfs/stale.dll",
+            &serde_json::json!({
+                "ntfs_file_record_number": 9999,
+                "ntfs_path": "stale.dll",
+            }),
+        )?;
         let seen: i64 = conn.query_row(
             &format!("SELECT COUNT(*) FROM temp.{IMAGE_INVENTORY_SEEN_TABLE}"),
             [],
             |row| row.get(0),
         )?;
         assert_eq!(seen, 1);
+        let ntfs_identities: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM temp.{IMAGE_INVENTORY_NTFS_IDENTITY_TABLE}"),
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            ntfs_identities, 1,
+            "only identities from the active inventory generation belong in reconciliation"
+        );
 
         let independent = Connection::open_in_memory()?;
         let visible_elsewhere: i64 = independent.query_row(
@@ -56986,7 +57473,33 @@ mod tests {
             visible_elsewhere, 0,
             "TEMP inventory must remain connection-local"
         );
+        let identity_visible_elsewhere: i64 = independent.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM sqlite_temp_master WHERE name = '{IMAGE_INVENTORY_NTFS_IDENTITY_TABLE}'"
+            ),
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(identity_visible_elsewhere, 0);
         Ok(())
+    }
+
+    #[test]
+    fn ir_triage_deleted_ntfs_inventory_is_metadata_only() {
+        let triage = ProcessingProfile {
+            capture_content: false,
+            parse_emails: false,
+            parse_browsers: true,
+        };
+        assert!(!deleted_ntfs_deep_enrichment_enabled(triage));
+        assert!(deleted_ntfs_deep_enrichment_enabled(
+            ProcessingProfile::default()
+        ));
+        assert!(deleted_ntfs_deep_enrichment_enabled(ProcessingProfile {
+            capture_content: false,
+            parse_emails: true,
+            parse_browsers: false,
+        }));
     }
 
     #[test]
@@ -72249,6 +72762,279 @@ mod tests {
             .find(|hit| hit.logical_path.ends_with("/zzz_target.txt"))
             .expect("target sorted beyond the old 1000-candidate cap should be content-scanned");
         assert_eq!(target_hit.match_kind, "content");
+
+        cleanup_case_path(&case_path);
+        let _ = fs::remove_dir_all(evidence_dir);
+        Ok(())
+    }
+
+    fn deep_search_projection_match_count(conn: &Connection, query: &str) -> Result<i64> {
+        conn.query_row(
+            "SELECT COUNT(*)
+               FROM deep_search_entry_search
+              WHERE deep_search_entry_search MATCH ?1",
+            [deep_search_fts_query(query)],
+            |row| row.get(0),
+        )
+        .context("counting Deep Search projection matches")
+    }
+
+    #[test]
+    fn deep_search_projection_matches_legacy_path_name_and_metadata_semantics() -> Result<()> {
+        let case_path = unique_case_path("deep-search-projection-equivalence");
+        create_test_case(&case_path)?;
+        let evidence_dir = unique_temp_dir("deep-search-projection-equivalence-source");
+        fs::write(evidence_dir.join("placeholder.bin"), b"placeholder")?;
+        let evidence_id = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: evidence_dir.clone(),
+                kind: EvidenceKind::Auto,
+                read_file_system_requested: false,
+                notes: None,
+            },
+        )?;
+        let conn = open_existing_case(&case_path)?;
+        let case_id = active_case_id(&conn)?;
+        let mut inserted_ids = Vec::new();
+        for (logical_path, name, metadata) in [
+            (
+                "/Windows/System32/BackgroundTransfer.dll",
+                "BackgroundTransfer.dll",
+                serde_json::json!({
+                    "category_main": "Operating System",
+                    "file_name": "BackgroundTransfer.dll"
+                }),
+            ),
+            (
+                "/Users/Alice/transfer-note.txt",
+                "transfer-note.txt",
+                serde_json::json!({
+                    "category_main": "Documents and Office",
+                    "file_name": "transfer-note.txt"
+                }),
+            ),
+            (
+                "/Parsed/Registry/value.record",
+                "value.record",
+                serde_json::json!({
+                    "category_main": "Operating System",
+                    "registry_key_path": "Software\\Policies\\Microsoft\\Windows\\Transfer"
+                }),
+            ),
+            (
+                "/Users/Alice/notransferable.txt",
+                "notransferable.txt",
+                serde_json::json!({"category_main": "Documents and Office"}),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO filesystem_entries(
+                     case_id, evidence_id, logical_path, name, entry_kind, metadata_json
+                 ) VALUES(?1, ?2, ?3, ?4, 'file', ?5)",
+                params![
+                    case_id,
+                    evidence_id,
+                    logical_path,
+                    name,
+                    metadata.to_string()
+                ],
+            )?;
+            inserted_ids.push(conn.last_insert_rowid());
+        }
+        assert!(deep_search_projection_is_current(&conn)?);
+        let scope = SearchScope::new(None, None)?;
+        for (query, mode) in [
+            ("transfer", SearchMatchMode::Contains),
+            ("transfer", SearchMatchMode::WholeWord),
+            ("transfer-note.txt", SearchMatchMode::Exact),
+            ("Policies\\Microsoft\\Windows", SearchMatchMode::Contains),
+        ] {
+            let query_lower = query.to_ascii_lowercase();
+            let scan = path_search_page_results(
+                &conn,
+                case_id,
+                Some(evidence_id),
+                query,
+                &query_lower,
+                mode,
+                &scope,
+                None,
+                100,
+                false,
+                &|| false,
+            )?;
+            let indexed = path_search_page_results(
+                &conn,
+                case_id,
+                Some(evidence_id),
+                query,
+                &query_lower,
+                mode,
+                &scope,
+                None,
+                100,
+                true,
+                &|| false,
+            )?;
+            let summarize = |batch: DeepSearchPhaseBatch| {
+                let mut summary = batch
+                    .results
+                    .into_iter()
+                    .map(|hit| (hit.entry_id, hit.match_kind))
+                    .collect::<Vec<_>>();
+                summary.sort();
+                summary
+            };
+            assert_eq!(summarize(indexed), summarize(scan), "query {query:?}");
+        }
+
+        let mut after = None;
+        let mut paged_ids = Vec::new();
+        loop {
+            let batch = path_search_page_results(
+                &conn,
+                case_id,
+                Some(evidence_id),
+                "transfer",
+                "transfer",
+                SearchMatchMode::Contains,
+                &scope,
+                after.as_ref(),
+                2,
+                true,
+                &|| false,
+            )?;
+            let next = batch.results.last().map(DeepSearchKey::from_result);
+            paged_ids.extend(batch.results.into_iter().map(|hit| hit.entry_id));
+            if batch.exhausted {
+                break;
+            }
+            after = next;
+        }
+        assert_eq!(paged_ids, inserted_ids);
+
+        drop(conn);
+        cleanup_case_path(&case_path);
+        let _ = fs::remove_dir_all(evidence_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn deep_search_projection_triggers_and_cancelled_rebuild_are_transactional() -> Result<()> {
+        let case_path = unique_case_path("deep-search-projection-maintenance");
+        create_test_case(&case_path)?;
+        let evidence_dir = unique_temp_dir("deep-search-projection-maintenance-source");
+        fs::write(evidence_dir.join("placeholder.bin"), b"placeholder")?;
+        let evidence_id = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: evidence_dir.clone(),
+                kind: EvidenceKind::Auto,
+                read_file_system_requested: false,
+                notes: None,
+            },
+        )?;
+        let mut conn = open_existing_case(&case_path)?;
+        let case_id = active_case_id(&conn)?;
+        conn.execute(
+            "INSERT INTO filesystem_entries(
+                 case_id, evidence_id, logical_path, name, entry_kind, metadata_json
+             ) VALUES(?1, ?2, '/alpha.txt', 'alpha.txt', 'file', '{}')",
+            params![case_id, evidence_id],
+        )?;
+        let entry_id = conn.last_insert_rowid();
+        assert_eq!(deep_search_projection_match_count(&conn, "alpha")?, 1);
+
+        conn.execute(
+            "UPDATE filesystem_entries
+                SET logical_path = '/beta.txt', name = 'beta.txt',
+                    metadata_json = '{\"note\":\"beta metadata\"}'
+              WHERE id = ?1",
+            [entry_id],
+        )?;
+        assert_eq!(deep_search_projection_match_count(&conn, "alpha")?, 0);
+        assert_eq!(deep_search_projection_match_count(&conn, "beta")?, 1);
+
+        conn.execute("DELETE FROM deep_search_projection_state", [])?;
+        let mut checks = 0_u32;
+        let cancelled = ensure_deep_search_projection_with_cancel(&mut conn, 1, || {
+            checks += 1;
+            if checks >= 3 {
+                bail!("synthetic Deep Search projection cancellation");
+            }
+            Ok(())
+        })
+        .expect_err("cancelled projection rebuild must fail");
+        assert!(cancelled.to_string().contains("cancellation"));
+        assert!(!deep_search_projection_is_current(&conn)?);
+
+        ensure_deep_search_projection_with_cancel(&mut conn, 1, || Ok(()))?;
+        assert!(deep_search_projection_is_current(&conn)?);
+        assert_eq!(deep_search_projection_match_count(&conn, "beta")?, 1);
+
+        conn.execute("DELETE FROM filesystem_entries WHERE id = ?1", [entry_id])?;
+        assert_eq!(deep_search_projection_match_count(&conn, "beta")?, 0);
+
+        drop(conn);
+        cleanup_case_path(&case_path);
+        let _ = fs::remove_dir_all(evidence_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn deep_search_page_cooperatively_cancels_a_legacy_scan() -> Result<()> {
+        let case_path = unique_case_path("deep-search-cooperative-cancel");
+        create_test_case(&case_path)?;
+        let evidence_dir = unique_temp_dir("deep-search-cooperative-cancel-source");
+        fs::write(evidence_dir.join("placeholder.bin"), b"placeholder")?;
+        let evidence_id = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: evidence_dir.clone(),
+                kind: EvidenceKind::Auto,
+                read_file_system_requested: false,
+                notes: None,
+            },
+        )?;
+        let conn = open_existing_case(&case_path)?;
+        let case_id = active_case_id(&conn)?;
+        for index in 0..16 {
+            conn.execute(
+                "INSERT INTO filesystem_entries(
+                     case_id, evidence_id, logical_path, name, entry_kind, metadata_json
+                 ) VALUES(?1, ?2, ?3, ?4, 'file', '{}')",
+                params![
+                    case_id,
+                    evidence_id,
+                    format!("/zz-cancel-{index:02}.txt"),
+                    format!("zz-cancel-{index:02}.txt")
+                ],
+            )?;
+        }
+        drop(conn);
+
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let cancelled = deep_search_page_with_cancel(
+            &case_path,
+            DeepSearchOptions {
+                category: None,
+                file_types: None,
+                query: "zz".to_string(),
+                evidence_id: Some(evidence_id),
+                include_content: false,
+                max_results: 100,
+                max_file_bytes: 4096,
+                match_mode: Some(SearchMatchMode::Contains),
+            },
+            None,
+            100,
+            &|| polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 3,
+        )
+        .expect_err("the bounded path scan should observe cancellation");
+        assert!(cancelled
+            .to_string()
+            .contains("Deep Search cancelled by examiner"));
 
         cleanup_case_path(&case_path);
         let _ = fs::remove_dir_all(evidence_dir);

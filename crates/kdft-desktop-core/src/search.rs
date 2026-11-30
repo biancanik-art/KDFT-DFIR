@@ -7,11 +7,12 @@
 
 use anyhow::{bail, Result};
 use kdft_case::{
-    deep_search_page, DeepSearchCursor, DeepSearchOptions, DeepSearchPage, SearchMatchMode,
+    deep_search_page_with_cancel, deep_search_projection_ready, DeepSearchCursor,
+    DeepSearchOptions, DeepSearchPage, SearchMatchMode,
 };
-use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const DEFAULT_SEARCH_PAGE_SIZE: usize = 100;
 pub const MAX_SEARCH_PAGE_SIZE: usize = 1_000;
@@ -89,8 +90,22 @@ impl DeepSearchResultSummary {
 pub struct NativeSearchService;
 
 impl NativeSearchService {
+    pub fn search_projection_ready(case_path: &std::path::Path) -> bool {
+        deep_search_projection_ready(case_path)
+    }
+
     /// Executes one paginated Deep Search pass.
     pub fn search_page(query: &NativeSearchQuery) -> Result<NativeSearchResponse> {
+        let cancel = AtomicBool::new(false);
+        Self::search_page_with_cancel(query, &cancel)
+    }
+
+    /// Executes one paginated Deep Search pass and cooperatively stops at the
+    /// next bounded database/result chunk when `cancel` is requested.
+    pub fn search_page_with_cancel(
+        query: &NativeSearchQuery,
+        cancel: &AtomicBool,
+    ) -> Result<NativeSearchResponse> {
         let trimmed = query.query.trim();
         if trimmed.is_empty() {
             bail!("Search query cannot be empty");
@@ -109,30 +124,23 @@ impl NativeSearchService {
             match_mode: Some(query.match_mode.into()),
         };
 
-        let page: DeepSearchPage =
-            deep_search_page(&query.case_path, options, query.cursor.clone(), page_size)?;
+        let page: DeepSearchPage = deep_search_page_with_cancel(
+            &query.case_path,
+            options,
+            query.cursor.clone(),
+            page_size,
+            &|| cancel.load(Ordering::Relaxed),
+        )?;
 
         let has_more = page.next_cursor.is_some();
         let results = page.results.into_iter().map(summarize_result).collect();
 
-        let (entry_count, content_head_count, parsed_segment_count) =
-            content_coverage_counts(&query.case_path, query.evidence_id)?;
-        let coverage = if query.include_content
-            && content_head_count == 0
-            && parsed_segment_count == 0
-        {
-            format!(
-                "Indexed filenames and paths only for this scope ({entry_count} entries): no captured file content or parsed text is present. Reprocess with content capture enabled to search file contents. Raw-byte disk sectors are not searched."
-            )
-        } else if query.include_content {
-            format!(
-                "Indexed filenames and paths across {entry_count} entries, {content_head_count} captured content heads (up to 64 KB each), and {parsed_segment_count} parsed text segments. Unindexed raw-byte disk sectors are not searched."
-            )
-        } else {
-            format!(
-                "Indexed filenames and directory paths only across {entry_count} entries. Content search disabled."
-            )
-        };
+        // Coverage is a property of the configured search phases, not of this
+        // result page.  Recounting every filesystem row, content BLOB, and
+        // parsed segment after each bounded FTS page made a sub-second indexed
+        // lookup take minutes on large cases.  Keep the disclosure exact about
+        // what is searched without performing an unrelated whole-case scan.
+        let coverage = search_coverage_statement(query.include_content).to_string();
 
         Ok(NativeSearchResponse {
             results,
@@ -164,27 +172,12 @@ fn summarize_result(r: kdft_case::DeepSearchResult) -> DeepSearchResultSummary {
     }
 }
 
-fn content_coverage_counts(
-    case_path: &std::path::Path,
-    evidence_id: Option<i64>,
-) -> Result<(i64, i64, i64)> {
-    let conn = Connection::open_with_flags(case_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let (entry_count, content_head_count) = conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN content_head IS NOT NULL THEN 1 ELSE 0 END), 0)
-           FROM filesystem_entries
-          WHERE (?1 IS NULL OR evidence_id = ?1)",
-        [evidence_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let parsed_segment_count = conn.query_row(
-        "SELECT COUNT(*)
-           FROM filesystem_entry_text_segments s
-           JOIN filesystem_entries e ON e.id = s.entry_id
-          WHERE (?1 IS NULL OR e.evidence_id = ?1)",
-        [evidence_id],
-        |row| row.get(0),
-    )?;
-    Ok((entry_count, content_head_count, parsed_segment_count))
+fn search_coverage_statement(include_content: bool) -> &'static str {
+    if include_content {
+        "Indexed filenames and logical paths, captured content heads when present (up to 64 KB per file), and parser-derived text segments. Unindexed raw-byte disk sectors are not searched."
+    } else {
+        "Indexed filenames and directory paths. Content search is disabled."
+    }
 }
 
 #[cfg(test)]
@@ -245,5 +238,17 @@ mod tests {
         assert_eq!(summary.byte_offset, None);
         assert_eq!(summary.byte_length, None);
         assert!(!summary.has_file_byte_match());
+    }
+
+    #[test]
+    fn coverage_disclosure_does_not_require_a_whole_case_recount() {
+        let with_content = search_coverage_statement(true);
+        assert!(with_content.contains("captured content heads when present"));
+        assert!(with_content.contains("parser-derived text segments"));
+        assert!(with_content.contains("Unindexed raw-byte disk sectors are not searched"));
+
+        let metadata_only = search_coverage_statement(false);
+        assert!(metadata_only.contains("Indexed filenames and directory paths"));
+        assert!(metadata_only.contains("Content search is disabled"));
     }
 }

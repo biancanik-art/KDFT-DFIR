@@ -12,6 +12,7 @@ use kdft_desktop_core::search::NativeMatchMode;
 pub enum SearchViewAction {
     None,
     ExecuteSearch,
+    CancelSearch,
     PrevPage,
     NextPage,
     InspectEntry {
@@ -118,7 +119,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut SearchViewState, has_case: bool) -> S
 
                 if state.loading {
                     ui.spinner();
-                    ui.weak("Searching across indexed case records...");
+                    ui.weak(
+                        state
+                            .loading_message
+                            .as_deref()
+                            .unwrap_or("Searching across indexed case records..."),
+                    );
+                    if ui.button("Cancel Search").clicked() {
+                        action = SearchViewAction::CancelSearch;
+                    }
                 }
             });
         });

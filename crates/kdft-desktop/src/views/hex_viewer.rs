@@ -195,7 +195,6 @@ pub fn show(
         ui.horizontal(|ui| {
             ui.heading("Hex & ASCII Viewer");
             ui.label(format!("[{:?}]", state.source_namespace));
-            ui.monospace(&state.logical_path);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Close").clicked() {
@@ -231,6 +230,10 @@ pub fn show(
                 });
             });
         });
+        ui.add(
+            egui::Label::new(RichText::new(&state.logical_path).monospace()).truncate(),
+        )
+        .on_hover_text(&state.logical_path);
 
         ui.separator();
 
