@@ -9484,6 +9484,29 @@ fn carve_candidate_inspection_limit(sig: &CarveSignature, default_limit: u64) ->
     }
 }
 
+fn validate_carve_candidate(
+    sig: &CarveSignature,
+    bytes: &[u8],
+    available_len: u64,
+    limit_hit: bool,
+) -> CarvedLength {
+    match sig.extension {
+        "jpg" => validate_jpeg_candidate(bytes, limit_hit),
+        "png" => validate_png_candidate(bytes, limit_hit),
+        "gif" => validate_gif_candidate(bytes, limit_hit),
+        "pdf" => validate_pdf_candidate(bytes, limit_hit),
+        "bmp" => validate_bmp_candidate(bytes, available_len),
+        "zip" => validate_zip_candidate(bytes, limit_hit),
+        "gz" => validate_gzip_candidate(bytes, limit_hit),
+        "rar" => validate_rar_candidate(bytes),
+        _ => CarvedLength::rejected("unknown carve signature descriptor"),
+    }
+}
+
+fn carve_candidate_uses_progressive_inspection(sig: &CarveSignature) -> bool {
+    matches!(sig.extension, "jpg" | "png" | "gif" | "pdf" | "zip")
+}
+
 fn carve_length_with_protective_limit(
     reader: &mut dyn disk_forensic::container::ReadSeek,
     start: u64,
@@ -9494,25 +9517,55 @@ fn carve_length_with_protective_limit(
     if available_len == 0 {
         return Ok(CarvedLength::rejected("no data available at carve offset"));
     }
-    let bytes = read_bounded_carve_candidate(
-        reader,
-        start,
-        available_len,
-        carve_candidate_inspection_limit(sig, inspection_limit),
-        sig.header.len(),
-    )?;
-    let limit_hit = (bytes.len() as u64) < available_len;
-    Ok(match sig.extension {
-        "jpg" => validate_jpeg_candidate(&bytes, limit_hit),
-        "png" => validate_png_candidate(&bytes, limit_hit),
-        "gif" => validate_gif_candidate(&bytes, limit_hit),
-        "pdf" => validate_pdf_candidate(&bytes, limit_hit),
-        "bmp" => validate_bmp_candidate(&bytes, available_len),
-        "zip" => validate_zip_candidate(&bytes, limit_hit),
-        "gz" => validate_gzip_candidate(&bytes, limit_hit),
-        "rar" => validate_rar_candidate(&bytes),
-        _ => CarvedLength::rejected("unknown carve signature descriptor"),
-    })
+    let bounded_limit = carve_candidate_inspection_limit(sig, inspection_limit);
+    let effective_limit = available_len
+        .min(bounded_limit.max(sig.header.len() as u64))
+        .min(usize::MAX as u64);
+    if !carve_candidate_uses_progressive_inspection(sig) {
+        let bytes = read_bounded_carve_candidate(
+            reader,
+            start,
+            available_len,
+            bounded_limit,
+            sig.header.len(),
+        )?;
+        let limit_hit = (bytes.len() as u64) < available_len;
+        return Ok(validate_carve_candidate(
+            sig,
+            &bytes,
+            available_len,
+            limit_hit,
+        ));
+    }
+
+    reader.seek(SeekFrom::Start(start))?;
+    let initial_limit = u64::try_from(CARVE_LENGTH_CHUNK_BYTES)
+        .unwrap_or(u64::MAX)
+        .max(sig.header.len() as u64)
+        .min(effective_limit);
+    let mut bytes = vec![0_u8; usize::try_from(initial_limit)?];
+    reader
+        .read_exact(&mut bytes)
+        .with_context(|| format!("reading progressive carve-candidate bytes at {start}"))?;
+    loop {
+        let limit_hit = (bytes.len() as u64) < available_len;
+        let outcome = validate_carve_candidate(sig, &bytes, available_len, limit_hit);
+        if outcome.status != CarveValidationStatus::Partial || bytes.len() as u64 >= effective_limit
+        {
+            return Ok(outcome);
+        }
+
+        let current = bytes.len() as u64;
+        let next = current.saturating_mul(2).min(effective_limit);
+        if next <= current {
+            return Ok(outcome);
+        }
+        let old_len = bytes.len();
+        bytes.resize(usize::try_from(next)?, 0);
+        reader
+            .read_exact(&mut bytes[old_len..])
+            .with_context(|| format!("extending progressive carve-candidate bytes at {start}"))?;
+    }
 }
 
 fn validate_jpeg_candidate(bytes: &[u8], limit_hit: bool) -> CarvedLength {
@@ -68747,7 +68800,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_header_carve_validators_do_not_read_the_candidate_tail() -> Result<()> {
+    fn carve_validators_bound_fixed_headers_and_stop_after_small_valid_files() -> Result<()> {
         struct CountingReader {
             inner: std::io::Cursor<Vec<u8>>,
             bytes_read: usize,
@@ -68811,6 +68864,42 @@ mod tests {
             CarveValidationStatus::RecognizedUnsupported
         );
         assert_eq!(rar_reader.bytes_read, 8);
+
+        for (extension, candidate) in [
+            ("jpg", minimal_valid_jpeg()),
+            ("png", minimal_valid_png()),
+            ("gif", minimal_valid_gif()),
+            ("pdf", minimal_valid_pdf()),
+            ("zip", minimal_valid_zip()?),
+        ] {
+            let mut source = vec![0_u8; 4 * 1024 * 1024];
+            source[..candidate.len()].copy_from_slice(&candidate);
+            let mut reader = CountingReader {
+                inner: std::io::Cursor::new(source),
+                bytes_read: 0,
+            };
+            let signature = CARVE_SIGNATURES
+                .iter()
+                .find(|signature| signature.extension == extension)
+                .expect("progressive carve signature");
+            let outcome = carve_length_with_protective_limit(
+                &mut reader,
+                0,
+                signature,
+                4 * 1024 * 1024,
+                CARVE_UNKNOWN_LENGTH_MAX_BYTES,
+            )?;
+            assert_eq!(
+                outcome.status,
+                CarveValidationStatus::Validated,
+                "{extension}"
+            );
+            assert_eq!(outcome.length, candidate.len() as u64, "{extension}");
+            assert_eq!(
+                reader.bytes_read, CARVE_LENGTH_CHUNK_BYTES,
+                "{extension} should stop after its first bounded inspection window"
+            );
+        }
         Ok(())
     }
 
