@@ -8870,8 +8870,8 @@ fn carve_evidence_with_protective_limit(
         let mut min_next_offset = 0_u64;
         let mut buffer = vec![0_u8; CARVE_CHUNK_BYTES];
 
+        opened.reader.seek(SeekFrom::Start(scan_cursor))?;
         'scan: while scan_cursor < scan_limit {
-            opened.reader.seek(SeekFrom::Start(scan_cursor))?;
             let want = ((scan_limit - scan_cursor) as usize).min(CARVE_CHUNK_BYTES);
             let read = opened.reader.read(&mut buffer[..want])?;
             if read == 0 {
@@ -8891,6 +8891,7 @@ fn carve_evidence_with_protective_limit(
             } else {
                 window.len().saturating_sub(overlap)
             };
+            let mut candidate_validation_moved_reader = false;
             for signature_match in signature_matcher.find_overlapping_iter(&window) {
                 let index = signature_match.start();
                 if index >= searchable {
@@ -8909,8 +8910,8 @@ fn carve_evidence_with_protective_limit(
                     available_len,
                     unknown_length_limit,
                 )?;
+                candidate_validation_moved_reader = true;
                 let length = carved_length.length;
-                opened.reader.seek(SeekFrom::Start(scan_cursor))?;
                 if carved_length.status == CarveValidationStatus::Rejected {
                     rejected_header_candidates = rejected_header_candidates.saturating_add(1);
                     continue;
@@ -9073,6 +9074,12 @@ fn carve_evidence_with_protective_limit(
                     progress::progress_set_processed(bytes_scanned, Some(source_path.clone()));
                     break 'scan;
                 }
+            }
+            // The main scan is sequential. Candidate validation performs its
+            // own random seeks, so restore the end of this chunk once rather
+            // than seeking before every chunk and again after every match.
+            if candidate_validation_moved_reader {
+                opened.reader.seek(SeekFrom::Start(bytes_scanned))?;
             }
             // Preserve the trailing overlap so a boundary-spanning header survives.
             let keep = window.len().min(overlap);
@@ -69030,6 +69037,65 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("not an E01 segment/container-file physical offset"));
+
+        cleanup_case_path(&case_path);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn carve_scan_remains_sequential_after_candidate_validation_seeks() -> Result<()> {
+        let case_path = unique_case_path("carve-sequential-reader");
+        create_test_case(&case_path)?;
+        let dir = unique_temp_dir("carve-sequential-reader-source");
+        let image_path = dir.join("carve-sequential.img");
+        let jpeg = minimal_valid_jpeg();
+        let png = minimal_valid_png();
+        let first_jpeg_offset = 64_usize;
+        let boundary_png_offset = CARVE_CHUNK_BYTES - 4;
+        let second_jpeg_offset = CARVE_CHUNK_BYTES + 1024 * 1024;
+        let mut image = vec![0_u8; CARVE_CHUNK_BYTES * 2 + 1024];
+        image[first_jpeg_offset..first_jpeg_offset + jpeg.len()].copy_from_slice(&jpeg);
+        image[boundary_png_offset..boundary_png_offset + png.len()].copy_from_slice(&png);
+        image[second_jpeg_offset..second_jpeg_offset + jpeg.len()].copy_from_slice(&jpeg);
+        fs::write(&image_path, image)?;
+
+        let evidence_id = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: image_path,
+                kind: EvidenceKind::Image,
+                read_file_system_requested: false,
+                notes: None,
+            },
+        )?;
+        let result = carve_evidence(
+            &case_path,
+            evidence_id,
+            CarveOptions {
+                max_scan_bytes: 0,
+                max_files: 0,
+            },
+        )?;
+        assert_eq!(result.status, "completed");
+        assert_eq!(result.carved_files, 3);
+        assert_eq!(result.bytes_scanned, (CARVE_CHUNK_BYTES * 2 + 1024) as u64);
+
+        let entries = list_filesystem_entries(&case_path, Some(evidence_id))?;
+        let mut offsets = entries
+            .iter()
+            .filter(|entry| entry.metadata_json["artifact_kind"].as_str() == Some("carved_file"))
+            .filter_map(|entry| entry.metadata_json["file_data_decoded_media_offset"].as_u64())
+            .collect::<Vec<_>>();
+        offsets.sort_unstable();
+        assert_eq!(
+            offsets,
+            vec![
+                first_jpeg_offset as u64,
+                boundary_png_offset as u64,
+                second_jpeg_offset as u64,
+            ]
+        );
 
         cleanup_case_path(&case_path);
         let _ = fs::remove_dir_all(&dir);
