@@ -9471,6 +9471,19 @@ fn read_bounded_carve_candidate(
     Ok(bytes)
 }
 
+fn carve_candidate_inspection_limit(sig: &CarveSignature, default_limit: u64) -> u64 {
+    match sig.extension {
+        // BMP extent validation is deliberately header-only. The supported
+        // file/DIB fields used below all fit in the first 54 bytes; retain a
+        // small margin without rereading a potentially multi-gigabyte tail.
+        "bmp" => default_limit.min(64),
+        // RAR is retained as a recognized, metadata-only candidate. Version
+        // discrimination needs at most the eight-byte RAR 5 signature.
+        "rar" => default_limit.min(8),
+        _ => default_limit,
+    }
+}
+
 fn carve_length_with_protective_limit(
     reader: &mut dyn disk_forensic::container::ReadSeek,
     start: u64,
@@ -9485,7 +9498,7 @@ fn carve_length_with_protective_limit(
         reader,
         start,
         available_len,
-        inspection_limit,
+        carve_candidate_inspection_limit(sig, inspection_limit),
         sig.header.len(),
     )?;
     let limit_hit = (bytes.len() as u64) < available_len;
@@ -68730,6 +68743,74 @@ mod tests {
             validate_rar_candidate(b"Rar!\x1A\x07\x7F").status,
             CarveValidationStatus::Rejected
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_header_carve_validators_do_not_read_the_candidate_tail() -> Result<()> {
+        struct CountingReader {
+            inner: std::io::Cursor<Vec<u8>>,
+            bytes_read: usize,
+        }
+
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let read = self.inner.read(buf)?;
+                self.bytes_read = self.bytes_read.saturating_add(read);
+                Ok(read)
+            }
+        }
+
+        impl Seek for CountingReader {
+            fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+                self.inner.seek(position)
+            }
+        }
+
+        let bmp = minimal_valid_bmp();
+        let mut bmp_source = vec![0_u8; 4 * 1024 * 1024];
+        bmp_source[..bmp.len()].copy_from_slice(&bmp);
+        let mut bmp_reader = CountingReader {
+            inner: std::io::Cursor::new(bmp_source),
+            bytes_read: 0,
+        };
+        let bmp_signature = CARVE_SIGNATURES
+            .iter()
+            .find(|signature| signature.extension == "bmp")
+            .expect("BMP carve signature");
+        let bmp_outcome = carve_length_with_protective_limit(
+            &mut bmp_reader,
+            0,
+            bmp_signature,
+            4 * 1024 * 1024,
+            CARVE_UNKNOWN_LENGTH_MAX_BYTES,
+        )?;
+        assert_eq!(bmp_outcome.status, CarveValidationStatus::Validated);
+        assert_eq!(bmp_outcome.length, bmp.len() as u64);
+        assert_eq!(bmp_reader.bytes_read, 64);
+
+        let mut rar_source = vec![0_u8; 4 * 1024 * 1024];
+        rar_source[..8].copy_from_slice(b"Rar!\x1A\x07\x01\x00");
+        let mut rar_reader = CountingReader {
+            inner: std::io::Cursor::new(rar_source),
+            bytes_read: 0,
+        };
+        let rar_signature = CARVE_SIGNATURES
+            .iter()
+            .find(|signature| signature.extension == "rar")
+            .expect("RAR carve signature");
+        let rar_outcome = carve_length_with_protective_limit(
+            &mut rar_reader,
+            0,
+            rar_signature,
+            4 * 1024 * 1024,
+            CARVE_UNKNOWN_LENGTH_MAX_BYTES,
+        )?;
+        assert_eq!(
+            rar_outcome.status,
+            CarveValidationStatus::RecognizedUnsupported
+        );
+        assert_eq!(rar_reader.bytes_read, 8);
         Ok(())
     }
 
