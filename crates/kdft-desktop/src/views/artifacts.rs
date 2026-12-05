@@ -235,6 +235,8 @@ pub fn show(
         let is_registry = state.selected_category.as_deref() == Some("Windows Registry");
         let is_browser_visits = state.selected_category.as_deref() == Some("Web Activity")
             && state.selected_sub_category.as_deref() == Some("Visits");
+        let is_browser_cache = state.selected_category.as_deref() == Some("Web Activity")
+            && state.selected_sub_category.as_deref() == Some("Cache");
         let is_evtx = selected_is_evtx;
 
         // Paginated Records Table (No permanent Action buttons on rows)
@@ -264,6 +266,13 @@ pub fn show(
                                 ui.strong("URL");
                                 ui.strong("Origin signal");
                                 ui.strong("Browser profile / Sync client");
+                            } else if is_browser_cache {
+                                ui.strong("ID");
+                                ui.strong("Cached (UTC)");
+                                ui.strong("URL / Cache key");
+                                ui.strong("HTTP / State");
+                                ui.strong("Content / Body size");
+                                ui.strong("Profile / Provenance");
                             } else if is_evtx {
                                 ui.strong("ID");
                                 ui.strong("Time (UTC)");
@@ -381,6 +390,69 @@ pub fn show(
                                     let r5 = ui
                                         .selectable_label(selected, profile_sync)
                                         .on_hover_text(sync_tooltip);
+                                    (r1, r2, r3, r4, r5)
+                                } else if is_browser_cache {
+                                    let http_state = match (
+                                        row.cache_http_status_code.as_deref(),
+                                        row.cache_entry_state.as_deref(),
+                                    ) {
+                                        (Some(status), Some(state)) => {
+                                            format!("HTTP {status} / {state}")
+                                        }
+                                        (Some(status), None) => format!("HTTP {status}"),
+                                        (None, Some(state)) => state.to_string(),
+                                        (None, None) => "Not recorded".to_string(),
+                                    };
+                                    let content = match (
+                                        row.cache_content_type.as_deref(),
+                                        row.cache_body_size_bytes,
+                                    ) {
+                                        (Some(content_type), Some(size)) => {
+                                            format!("{content_type} / {}", format_bytes(Some(size)))
+                                        }
+                                        (Some(content_type), None) => content_type.to_string(),
+                                        (None, Some(size)) => format_bytes(Some(size)),
+                                        (None, None) => "Not recorded".to_string(),
+                                    };
+                                    let profile_provenance = match (
+                                        row.browser_profile.as_deref(),
+                                        row.cache_presence.as_deref(),
+                                    ) {
+                                        (Some(profile), Some(presence)) => {
+                                            format!("{profile} / {presence}")
+                                        }
+                                        (Some(profile), None) => profile.to_string(),
+                                        (None, Some(presence)) => presence.to_string(),
+                                        (None, None) => "Profile not resolved".to_string(),
+                                    };
+                                    let provenance_tooltip = format!(
+                                        "Device origin: {}\n{}",
+                                        row.cache_device_origin.as_deref().unwrap_or("unresolved"),
+                                        row.cache_provenance_note.as_deref().unwrap_or(
+                                            "Cache presence alone does not establish which physical device fetched the content."
+                                        )
+                                    );
+
+                                    let r1 = ui.selectable_label(
+                                        selected,
+                                        row.cache_created_utc
+                                            .as_deref()
+                                            .unwrap_or("Not recorded"),
+                                    );
+                                    let r2 = ui.selectable_label(
+                                        selected,
+                                        RichText::new(
+                                            row.browser_url
+                                                .as_deref()
+                                                .unwrap_or(&row.display_name),
+                                        )
+                                        .monospace(),
+                                    );
+                                    let r3 = ui.selectable_label(selected, http_state);
+                                    let r4 = ui.selectable_label(selected, content);
+                                    let r5 = ui
+                                        .selectable_label(selected, profile_provenance)
+                                        .on_hover_text(provenance_tooltip);
                                     (r1, r2, r3, r4, r5)
                                 } else if is_evtx {
                                     let event = match (

@@ -18214,6 +18214,9 @@ pub fn filesystem_entry_disk_location(
             Ok(Some(location)) => {
                 let storage = match location.storage {
                     ext4::DataLocationStorage::Extent => "ext first allocated extent",
+                    ext4::DataLocationStorage::LegacyBlock => {
+                        "ext legacy direct/indirect block mapping"
+                    }
                     ext4::DataLocationStorage::InlineSymlink => {
                         "ext inline symlink target in inode record"
                     }
@@ -18259,7 +18262,11 @@ pub fn filesystem_entry_disk_location(
                     exact_start: true,
                     direct_logical_mapping: true,
                     basis: storage.to_string(),
-                    warning: (location.storage == ext4::DataLocationStorage::Extent).then(|| {
+                    warning: matches!(
+                        location.storage,
+                        ext4::DataLocationStorage::Extent
+                            | ext4::DataLocationStorage::LegacyBlock
+                    ).then(|| {
                         "The start is exact. Bytes beyond the reported contiguous range are raw adjacent media, not reconstructed file fragments."
                             .to_string()
                     }),
@@ -32937,6 +32944,35 @@ fn has_chromium_blockfile_cache_layout(path: &Path) -> bool {
         && (0..=3).any(|index| path.join(format!("data_{index}")).is_file())
 }
 
+fn chromium_cache_provenance_note() -> &'static str {
+    "The cache record was present in the acquired browser profile at collection time. Cache presence does not prove which physical device fetched the content because a profile or its cache can be copied, restored, or synchronized."
+}
+
+fn add_chromium_cache_provenance(metadata: &mut serde_json::Value, source_path: &Path) {
+    let Some(object) = metadata.as_object_mut() else {
+        return;
+    };
+    object.insert(
+        "cache_presence".to_string(),
+        serde_json::json!("present_in_acquired_profile_cache"),
+    );
+    object.insert(
+        "cache_device_origin".to_string(),
+        serde_json::json!("unresolved"),
+    );
+    object.insert(
+        "cache_provenance_note".to_string(),
+        serde_json::json!(chromium_cache_provenance_note()),
+    );
+    object.insert(
+        "browser_brand".to_string(),
+        serde_json::json!(chromium_browser_brand(&source_path.to_string_lossy())),
+    );
+    if let Some(profile) = chromium_profile_label(source_path) {
+        object.insert("browser_profile".to_string(), serde_json::json!(profile));
+    }
+}
+
 fn process_chromium_blockfile_cache_evidence(
     conn: &Connection,
     case_id: i64,
@@ -32991,6 +33027,7 @@ fn persist_unsupported_chromium_blockfile_cache_status(
         "source_artifact": "Chrome Cache",
         "source_artifact_path": evidence.source_path,
     });
+    add_chromium_cache_provenance(&mut metadata, Path::new(&evidence.source_path));
     add_entry_category(
         &mut metadata,
         &logical_path,
@@ -33199,6 +33236,7 @@ impl ChromeCacheImportCollector {
             "source_artifact": "Chrome Cache",
             "source_artifact_path": self.source_path.as_str(),
         });
+        add_chromium_cache_provenance(&mut metadata, Path::new(&self.source_path));
         add_entry_category(
             &mut metadata,
             &self.root_logical_path,
@@ -33283,6 +33321,7 @@ impl ChromeCacheImportCollector {
             "source_artifact_path": self.source_path.as_str(),
             "search_text": search_text,
         });
+        add_chromium_cache_provenance(&mut metadata, Path::new(&self.source_path));
         if !parsed.stream_errors.is_empty() {
             if let Some(object) = metadata.as_object_mut() {
                 object.insert(
@@ -36720,6 +36759,9 @@ pub fn list_ext_directory_page(
             file_data_contiguous_bytes: data_location.map(|loc| loc.contiguous_bytes),
             physical_offset_basis: data_location.map(|loc| match loc.storage {
                 ext4::DataLocationStorage::Extent => "ext first allocated extent".to_string(),
+                ext4::DataLocationStorage::LegacyBlock => {
+                    "ext legacy direct/indirect block mapping".to_string()
+                }
                 ext4::DataLocationStorage::InlineSymlink => {
                     "ext inline symlink target in inode record".to_string()
                 }
@@ -41792,6 +41834,17 @@ fn apply_browser_derived_provenance(
             "browser_brand".to_string(),
             serde_json::json!(chromium_browser_brand(context.source_profile_path)),
         );
+        // Parsing happens from a private staging directory, so the initial
+        // record cannot reliably name the acquired browser profile. Rebind
+        // the label from the exact profile path on the evidence after
+        // provenance is attached. This is a profile-location fact only; it
+        // must not be presented as proof that the physical device generated
+        // the visit.
+        if let Some(profile) =
+            chromium_profile_label(&Path::new(context.source_profile_path).join("History"))
+        {
+            object.insert("browser_profile".to_string(), serde_json::json!(profile));
+        }
     }
     object.insert(
         "browser_derivation_key".to_string(),
@@ -42916,6 +42969,7 @@ fn process_ext_partition_entries(
                 "file_data_contiguous_bytes": data_location.map(|location| location.contiguous_bytes),
                 "physical_offset_basis": data_location.map(|location| match location.storage {
                     ext4::DataLocationStorage::Extent => "ext first allocated extent",
+                    ext4::DataLocationStorage::LegacyBlock => "ext legacy direct/indirect block mapping",
                     ext4::DataLocationStorage::InlineSymlink => "ext inline symlink target in inode record",
                 }),
                 "file_data_direct_logical_mapping": data_location.map(|_| true),
@@ -48847,7 +48901,7 @@ fn ntfs_attribute_data_location<T: Read + Seek>(
                     format!("decoding NTFS data run while locating {logical_path}")
                 })?;
                 let run_length = run.allocated_size();
-                if let Some(position) = run.data_position().value() {
+                if let Some(position) = run.data_position().raw_value() {
                     let remaining = data_size.saturating_sub(file_offset);
                     if remaining == 0 {
                         return Ok(None);
@@ -48863,7 +48917,7 @@ fn ntfs_attribute_data_location<T: Read + Seek>(
                         "NTFS first allocated $DATA run"
                     };
                     return Ok(Some(NtfsDataLocation {
-                        filesystem_offset: position.get(),
+                        filesystem_offset: position,
                         file_offset,
                         contiguous_bytes: direct_logical_mapping
                             .then_some(run_length.min(remaining)),
@@ -48878,8 +48932,8 @@ fn ntfs_attribute_data_location<T: Read + Seek>(
             Ok(None)
         }
         ntfs::attribute_value::NtfsAttributeValue::AttributeListNonResident(value) => {
-            Ok(value.data_position().value().map(|position| NtfsDataLocation {
-                filesystem_offset: position.get(),
+            Ok(value.data_position().raw_value().map(|position| NtfsDataLocation {
+                filesystem_offset: position,
                 file_offset: 0,
                 contiguous_bytes: None,
                 basis: "NTFS attribute-list-resolved $DATA allocation (contiguous mapping unavailable)",
@@ -49155,8 +49209,7 @@ fn inspect_ntfs_wof_file<T: Read + Seek>(
             let value = attribute
                 .value(fs)
                 .context("opening WofCompressedData stream metadata")?;
-            backing_first_data_logical_offset =
-                value.data_position().value().map(|position| position.get());
+            backing_first_data_logical_offset = value.data_position().raw_value();
             backing_length = Some(value.len());
             backing_flags = Some(attribute.flags());
         }
@@ -63397,6 +63450,62 @@ mod tests {
     }
 
     #[test]
+    fn chrome_cache_rows_preserve_profile_presence_without_claiming_device_origin() -> Result<()> {
+        let source_path = r"C:\Users\Alice\AppData\Local\Google\Chrome\User Data\Default\Cache";
+        let mut collector = ChromeCacheImportCollector {
+            entries: Vec::new(),
+            cache_entries_indexed: 0,
+            cache_entries_seen: 1,
+            parser_errors: Vec::new(),
+            truncated: false,
+            max_entries: 10,
+            root_logical_path: "/Browser Cache/Cache".to_string(),
+            source_path: source_path.to_string(),
+            cache_display_name: "Cache".to_string(),
+            used_paths: HashSet::new(),
+        };
+
+        collector.push_cache_root()?;
+        collector.push_cache_entry(ChromeCacheParsedEntry {
+            entry_index: 7,
+            cache_key: "https://example.test/asset.js".to_string(),
+            hash: 0xDEAD_BEEF,
+            state: "normal".to_string(),
+            reuse_count: 2,
+            refetch_count: 0,
+            creation_time_utc: Some("2026-10-24T18:00:00+00:00".to_string()),
+            stream_sizes: [20, 42, 0, 0],
+            header_bytes: b"HTTP/1.1 200 OK\0Content-Type: application/javascript\0\0".to_vec(),
+            body_stream_index: Some(1),
+            body_size: Some(42),
+            body_head: Some(b"console.log('cached');".to_vec()),
+            stream_errors: Vec::new(),
+        })?;
+
+        assert_eq!(collector.entries.len(), 2);
+        for entry in &collector.entries {
+            assert_eq!(
+                entry.metadata["cache_presence"].as_str(),
+                Some("present_in_acquired_profile_cache")
+            );
+            assert_eq!(
+                entry.metadata["cache_device_origin"].as_str(),
+                Some("unresolved")
+            );
+            assert_eq!(entry.metadata["browser_brand"].as_str(), Some("chrome"));
+            assert_eq!(entry.metadata["browser_profile"].as_str(), Some("Default"));
+            assert!(entry.metadata["cache_provenance_note"]
+                .as_str()
+                .is_some_and(|note| note.contains("does not prove which physical device")));
+        }
+        assert_eq!(
+            collector.entries[1].metadata["content_type"].as_str(),
+            Some("application/javascript")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn process_chromium_blockfile_cache_evidence_reports_corrupt_index_gracefully() -> Result<()> {
         // A directory with the right FILE NAMES (index + data_0) but no valid blockfile content -
         // the chrome-cache-parser crate must fail to open it, and this must fall back to the same
@@ -67598,6 +67707,89 @@ mod tests {
         img
     }
 
+    /// Builds the same image using the classic ext2/3 direct-block inode
+    /// mapping. Modern ext4 normally uses extents, but valid Ubuntu evidence
+    /// can contain legacy inodes (and ext2/3 volumes use them throughout).
+    fn build_minimal_legacy_ext_image(payload: &[u8]) -> Vec<u8> {
+        const BS: usize = 1024;
+        let mut img = build_minimal_ext2_image(payload);
+        let root = 5 * BS + 128;
+        let hello = 5 * BS + 10 * 128;
+        for (inode, data_block) in [(root, 7u32), (hello, 8u32)] {
+            img[inode + 32..inode + 36].fill(0); // clear EXTENTS i_flags
+            img[inode + 40..inode + 100].fill(0); // clear extent tree / i_block
+            img[inode + 40..inode + 44].copy_from_slice(&data_block.to_le_bytes());
+        }
+        img
+    }
+
+    /// Wraps a logical disk in a small monolithic-sparse VMDK. Every grain is
+    /// allocated so the expected decoded bytes are unambiguous and the test
+    /// exercises the same VmdkChainReader path used for examiner evidence.
+    fn build_monolithic_sparse_vmdk(logical_disk: &[u8]) -> Vec<u8> {
+        const SECTOR_SIZE: usize = 512;
+        const GRAIN_SECTORS: u64 = 8;
+        const GRAIN_BYTES: usize = GRAIN_SECTORS as usize * SECTOR_SIZE;
+        const DESCRIPTOR_OFFSET: u64 = 1;
+        const DESCRIPTOR_SECTORS: u64 = 20;
+        const GD_SECTOR: u64 = DESCRIPTOR_OFFSET + DESCRIPTOR_SECTORS;
+        const RGD_SECTOR: u64 = GD_SECTOR + 1;
+        const GT_SECTOR: u64 = RGD_SECTOR + 1;
+        const GT_SECTORS: u64 = 4;
+        const FIRST_GRAIN_SECTOR: u64 = GT_SECTOR + GT_SECTORS;
+
+        let grain_count = logical_disk.len().div_ceil(GRAIN_BYTES).max(1);
+        assert!(grain_count <= 512, "test VMDK fits one grain table");
+        let capacity_sectors = u64::try_from(grain_count * GRAIN_BYTES / SECTOR_SIZE).unwrap();
+
+        let mut header = vec![0u8; SECTOR_SIZE];
+        header[0..4].copy_from_slice(&0x564D_444Bu32.to_le_bytes());
+        header[4..8].copy_from_slice(&1u32.to_le_bytes());
+        header[12..20].copy_from_slice(&capacity_sectors.to_le_bytes());
+        header[20..28].copy_from_slice(&GRAIN_SECTORS.to_le_bytes());
+        header[28..36].copy_from_slice(&DESCRIPTOR_OFFSET.to_le_bytes());
+        header[36..44].copy_from_slice(&DESCRIPTOR_SECTORS.to_le_bytes());
+        header[44..48].copy_from_slice(&512u32.to_le_bytes());
+        header[48..56].copy_from_slice(&RGD_SECTOR.to_le_bytes());
+        header[56..64].copy_from_slice(&GD_SECTOR.to_le_bytes());
+        header[64..72].copy_from_slice(&FIRST_GRAIN_SECTOR.to_le_bytes());
+        header[73] = b'\n';
+        header[74] = b' ';
+        header[75] = b'\r';
+        header[76] = b'\n';
+
+        let mut descriptor = vec![0u8; DESCRIPTOR_SECTORS as usize * SECTOR_SIZE];
+        let descriptor_text = concat!(
+            "# Disk DescriptorFile\n",
+            "version=1\n",
+            "CID=fffffffe\n",
+            "parentCID=ffffffff\n",
+            "createType=\"monolithicSparse\"\n"
+        );
+        descriptor[..descriptor_text.len()].copy_from_slice(descriptor_text.as_bytes());
+
+        let mut gd = vec![0u8; SECTOR_SIZE];
+        gd[0..4].copy_from_slice(&(GT_SECTOR as u32).to_le_bytes());
+        let rgd = gd.clone();
+        let mut gt = vec![0u8; GT_SECTORS as usize * SECTOR_SIZE];
+        for grain in 0..grain_count {
+            let sector = FIRST_GRAIN_SECTOR + u64::try_from(grain).unwrap() * GRAIN_SECTORS;
+            gt[grain * 4..grain * 4 + 4]
+                .copy_from_slice(&u32::try_from(sector).unwrap().to_le_bytes());
+        }
+
+        let mut grains = vec![0u8; grain_count * GRAIN_BYTES];
+        grains[..logical_disk.len()].copy_from_slice(logical_disk);
+        let mut output = Vec::new();
+        output.extend_from_slice(&header);
+        output.extend_from_slice(&descriptor);
+        output.extend_from_slice(&gd);
+        output.extend_from_slice(&rgd);
+        output.extend_from_slice(&gt);
+        output.extend_from_slice(&grains);
+        output
+    }
+
     /// Builds a raw image carrying a btrfs primary superblock (magic + a few
     /// metadata fields) at the standard 64 KiB offset.
     fn build_btrfs_superblock_image(label: &str, total_bytes: u64) -> Vec<u8> {
@@ -67671,6 +67863,92 @@ mod tests {
 
         // No case database is touched by live browsing.
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_ext_inode_mapping_is_browsable_and_has_exact_coordinates() -> Result<()> {
+        let dir = unique_temp_dir("legacy-ext-live-browse");
+        let ext_image = dir.join("legacy-ext.img");
+        let payload = b"legacy ext direct block payload";
+        fs::write(&ext_image, build_minimal_legacy_ext_image(payload))?;
+
+        let volumes = list_image_volumes(&ext_image)?;
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].filesystem, "EXT");
+        let root = list_image_directory(&ext_image, 0, "/")?;
+        let hello = root
+            .iter()
+            .find(|entry| entry.name == "hello.txt")
+            .expect("legacy-mapped file should be listed");
+        assert_eq!(hello.file_data_logical_offset, Some(8 * 1024));
+        assert_eq!(
+            hello.physical_offset_basis.as_deref(),
+            Some("ext legacy direct/indirect block mapping")
+        );
+        let (bytes, total) = read_image_directory_bytes(&ext_image, 0, "hello.txt", 0, 128)?;
+        assert_eq!(bytes, payload);
+        assert_eq!(total, payload.len() as u64);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn vmdk_legacy_ext_processing_uses_decoded_disk_and_finishes_truthfully() -> Result<()> {
+        let case_path = unique_case_path("vmdk-legacy-ext-process");
+        create_test_case(&case_path)?;
+        let evidence_dir = unique_temp_dir("vmdk-legacy-ext-source");
+        let image_path = evidence_dir.join("ubuntu.vmdk");
+        let payload = b"decoded VMDK legacy EXT payload";
+        let logical_disk = build_minimal_legacy_ext_image(payload);
+        fs::write(&image_path, build_monolithic_sparse_vmdk(&logical_disk))?;
+
+        let mut opened = open_disk_image(&image_path)?;
+        assert_eq!(opened.decoded_size, logical_disk.len() as u64);
+        let mut decoded = Vec::new();
+        opened.reader.read_to_end(&mut decoded)?;
+        assert_eq!(decoded, logical_disk, "VMDK must expose logical disk bytes");
+
+        let evidence_id = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: image_path,
+                kind: EvidenceKind::Image,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )?;
+        let processed = process_evidence(
+            &case_path,
+            ProcessEvidenceOptions {
+                evidence_id,
+                max_entries: 200,
+            },
+        )?;
+        assert_eq!(processed.status, "completed");
+        assert!(!processed.partial_artifact_coverage);
+
+        let entries = list_filesystem_entries(&case_path, Some(evidence_id))?;
+        assert!(!entries.iter().any(|entry| {
+            entry.metadata_json["artifact_kind"].as_str() == Some("filesystem_parser_error")
+        }));
+        let hello = entries
+            .iter()
+            .find(|entry| entry.name == "hello.txt")
+            .expect("decoded VMDK EXT file should be indexed");
+        let bytes = read_filesystem_entry_bytes(
+            &case_path,
+            ReadEntryBytesOptions {
+                entry_id: hello.id,
+                offset: 0,
+                length: 128,
+            },
+        )?;
+        assert_eq!(bytes.bytes, payload);
+
+        cleanup_case_path(&case_path);
+        let _ = fs::remove_dir_all(evidence_dir);
         Ok(())
     }
 
@@ -76486,6 +76764,7 @@ mod tests {
             shortcut["source_profile_path_exact"].as_str(),
             Some(source_profile)
         );
+        assert_eq!(shortcut["browser_profile"].as_str(), Some("Default"));
         assert_eq!(shortcut["volume_index_zero_based"].as_u64(), Some(0));
         for key in [
             "created_utc",

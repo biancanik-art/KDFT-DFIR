@@ -1589,6 +1589,37 @@ mod tests {
         );
     }
 
+    /// Manual, read-only regression for the NTFS runlist edge case where
+    /// $Boot's first real data run begins at LCN 0.  Upstream ntfs 0.4.0
+    /// previously treated the zero-valued encoded delta as a sparse run and
+    /// returned fabricated zero bytes.
+    #[test]
+    #[ignore = "requires KDFT_FORENSIC_TEST_IMAGE to name a local NTFS image"]
+    fn manual_real_ntfs_boot_stream_at_lcn_zero_is_not_sparse() -> Result<()> {
+        let image_path = std::env::var_os("KDFT_FORENSIC_TEST_IMAGE")
+            .map(PathBuf::from)
+            .context("KDFT_FORENSIC_TEST_IMAGE is not set")?;
+        let volumes = list_image_volumes(&image_path)?;
+        let (volume_index, volume) = volumes
+            .iter()
+            .enumerate()
+            .find(|(_, volume)| volume.filesystem == "NTFS")
+            .context("the image has no NTFS volume")?;
+
+        let mut opened = open_disk_image(&image_path)?;
+        let mut slice =
+            crate::PartitionSlice::new(&mut *opened.reader, volume.start_offset, volume.size_bytes);
+        let ntfs = ntfs::Ntfs::new(&mut slice)
+            .with_context(|| format!("opening NTFS volume {volume_index}"))?;
+        let bytes = crate::read_ntfs_file_record_bytes(&ntfs, &mut slice, 7, 512)
+            .context("reading the NTFS $Boot stream")?;
+
+        assert_eq!(bytes.len(), 512);
+        assert_eq!(&bytes[3..11], b"NTFS    ");
+        assert!(bytes.iter().any(|byte| *byte != 0));
+        Ok(())
+    }
+
     /// Manual, read-only validation against a real examiner image. The test is
     /// ignored in ordinary CI because the evidence path is supplied locally.
     #[test]

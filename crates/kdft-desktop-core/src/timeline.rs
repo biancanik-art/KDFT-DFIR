@@ -14,7 +14,11 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_TIMELINE_PAGE_SIZE: usize = 100;
 pub const MAX_TIMELINE_PAGE_SIZE: usize = 1_000;
-const TIMELINE_PROJECTION_VERSION: i64 = 1;
+// Version 2 reads the canonical timestamp fields emitted by the current
+// browser and EVTX parsers. Version 1 only recognized the legacy
+// `visit_time`/`time_created` keys, so a fully parsed case could display only
+// raw filesystem timestamps and omit every decoded EVTX event.
+const TIMELINE_PROJECTION_VERSION: i64 = 2;
 const TIMELINE_SEARCH_PROJECTION_VERSION: i64 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -567,8 +571,16 @@ fn ensure_timeline_projection_schema(conn: &Connection) -> Result<()> {
     )
     .context("ensuring normalized Timeline projection schema")?;
 
+    // Projection v1 triggers have the old timestamp expressions baked into
+    // their bodies. SQLite's `CREATE TRIGGER IF NOT EXISTS` does not replace
+    // them, so merely bumping the projection-state version would backfill the
+    // current rows correctly but leave every later EVTX/browser insert broken.
+    // Remove the obsolete trigger set once, then install the versioned v2 set.
     let trigger_sql = format!(
-        "CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_insert_v1
+        "DROP TRIGGER IF EXISTS kdft_timeline_entry_insert_v1;
+         DROP TRIGGER IF EXISTS kdft_timeline_entry_update_v1;
+         DROP TRIGGER IF EXISTS kdft_timeline_entry_delete_v1;
+         CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_insert_v2
              AFTER INSERT ON filesystem_entries
              WHEN EXISTS(
                  SELECT 1 FROM timeline_projection_state
@@ -577,7 +589,7 @@ fn ensure_timeline_projection_schema(conn: &Connection) -> Result<()> {
          BEGIN
              {insert}
          END;
-         CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_update_v1
+         CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_update_v2
              AFTER UPDATE OF evidence_id, metadata_json ON filesystem_entries
              WHEN EXISTS(
                  SELECT 1 FROM timeline_projection_state
@@ -587,7 +599,7 @@ fn ensure_timeline_projection_schema(conn: &Connection) -> Result<()> {
              DELETE FROM timeline_events WHERE entry_id = NEW.id;
              {insert}
          END;
-         CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_delete_v1
+         CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_delete_v2
              AFTER DELETE ON filesystem_entries
          BEGIN
              DELETE FROM timeline_events WHERE entry_id = OLD.id;
@@ -612,8 +624,12 @@ fn timeline_projection_trigger_inserts() -> String {
     let modified = format!(
         "COALESCE(json_extract({metadata}, '$.modified_at'), json_extract({metadata}, '$.ntfs_modification_time_utc'), json_extract({metadata}, '$.fat_modified'), json_extract({metadata}, '$.file_modified'))"
     );
-    let visit = format!("json_extract({metadata}, '$.visit_time')");
-    let event = format!("json_extract({metadata}, '$.time_created')");
+    let visit = format!(
+        "COALESCE(json_extract({metadata}, '$.visit_time_utc'), json_extract({metadata}, '$.last_visit_time_utc'), json_extract({metadata}, '$.visit_time'))"
+    );
+    let event = format!(
+        "COALESCE(json_extract({metadata}, '$.evtx_logged_utc'), json_extract({metadata}, '$.time_created'))"
+    );
     let registry = format!("json_extract({metadata}, '$.registry_key_last_write_utc')");
 
     [
@@ -722,8 +738,13 @@ fn timeline_projection_backfill_sql() -> &'static str {
                         json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.ntfs_modification_time_utc'),
                         json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.fat_modified'),
                         json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.file_modified'))
-                    WHEN 3 THEN json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.visit_time')
-                    WHEN 4 THEN json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.time_created')
+                     WHEN 3 THEN COALESCE(
+                         json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.visit_time_utc'),
+                         json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.last_visit_time_utc'),
+                         json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.visit_time'))
+                     WHEN 4 THEN COALESCE(
+                         json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.evtx_logged_utc'),
+                         json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.time_created'))
                     WHEN 5 THEN json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.registry_key_last_write_utc')
                   END AS timestamp_utc,
                   event_types.timestamp_type, event_types.basis, event_types.event_origin,
@@ -1102,6 +1123,189 @@ mod tests {
         assert_eq!(page.events[0].event_origin, "Parsed Registry artifact");
         assert_eq!(page.events[0].artifact_kind, "registry_key");
         assert_eq!(page.events[0].timestamp_type, "Registry Last Write");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn canonical_evtx_timestamp_populates_backfill_and_live_projection() {
+        let path = timeline_test_db();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO filesystem_entries VALUES(4, 7, '/Windows Artifacts/evtx/1.record', 'Event 813', 0, ?1)",
+            [serde_json::json!({
+                "artifact_kind": "evtx_event_record",
+                "category_main": "Operating System",
+                "evtx_logged_utc": "2026-07-29T04:28:11.544579Z",
+                "evtx_event_id": 813
+            })
+            .to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let query = TimelineQuery {
+            case_path: path.clone(),
+            evidence_id: Some(7),
+            from_utc: Some("2026-07-29T04:28:11Z".to_string()),
+            to_utc: Some("2026-07-29T04:28:12Z".to_string()),
+            category_filter: Some("Windows Event Logs".to_string()),
+            timestamp_type_filter: Some("Event Log".to_string()),
+            text_filter: None,
+            page: 0,
+            page_size: 100,
+        };
+
+        let backfilled = NativeTimelineService::query_timeline(&query).unwrap();
+        assert_eq!(backfilled.total_matching, 1);
+        assert_eq!(
+            backfilled.events[0].timestamp_utc,
+            "2026-07-29T04:28:11.544579Z"
+        );
+        assert_eq!(
+            backfilled.events[0].event_origin,
+            "Parsed event-log artifact"
+        );
+        assert_eq!(backfilled.events[0].artifact_kind, "evtx_event_record");
+
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO filesystem_entries VALUES(5, 7, '/Windows Artifacts/evtx/2.record', 'Event 844', 0, ?1)",
+            [serde_json::json!({
+                "artifact_kind": "evtx_event_record",
+                "category_main": "Operating System",
+                "evtx_logged_utc": "2026-07-29T04:28:11.900000Z",
+                "evtx_event_id": 844
+            })
+            .to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let live = NativeTimelineService::query_timeline(&query).unwrap();
+        assert_eq!(live.total_matching, 2);
+        assert_eq!(live.events.len(), 2);
+        assert!(live
+            .events
+            .iter()
+            .all(|event| event.timestamp_type == "Event Log"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn canonical_browser_timestamp_populates_backfill_and_live_projection() {
+        let path = timeline_test_db();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO filesystem_entries VALUES(4, 7, '/Parsed Artifacts/Browser/visit-1.record', 'example.test', 0, ?1)",
+            [serde_json::json!({
+                "artifact_kind": "browser_history_visit",
+                "category_main": "Internet Activity",
+                "url": "https://example.test/transfer",
+                "visit_time_utc": "2026-07-29T04:28:11.544579Z"
+            })
+            .to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let query = TimelineQuery {
+            case_path: path.clone(),
+            evidence_id: Some(7),
+            from_utc: Some("2026-07-29T04:28:11Z".to_string()),
+            to_utc: Some("2026-07-29T04:28:12Z".to_string()),
+            category_filter: Some("Browser Activity".to_string()),
+            timestamp_type_filter: Some("Browser Visit".to_string()),
+            text_filter: None,
+            page: 0,
+            page_size: 100,
+        };
+
+        let backfilled = NativeTimelineService::query_timeline(&query).unwrap();
+        assert_eq!(backfilled.total_matching, 1);
+        assert_eq!(
+            backfilled.events[0].timestamp_utc,
+            "2026-07-29T04:28:11.544579Z"
+        );
+        assert_eq!(backfilled.events[0].event_origin, "Parsed browser artifact");
+        assert_eq!(backfilled.events[0].artifact_kind, "browser_history_visit");
+
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO filesystem_entries VALUES(5, 7, '/Parsed Artifacts/Browser/url-2.record', 'fallback.test', 0, ?1)",
+            [serde_json::json!({
+                "artifact_kind": "browser_history_url",
+                "category_main": "Internet Activity",
+                "url": "https://fallback.test/",
+                "last_visit_time_utc": "2026-07-29T04:28:11.900000Z"
+            })
+            .to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let live = NativeTimelineService::query_timeline(&query).unwrap();
+        assert_eq!(live.total_matching, 2);
+        assert_eq!(live.events.len(), 2);
+        assert!(live
+            .events
+            .iter()
+            .all(|event| event.timestamp_type == "Browser Visit"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn projection_upgrade_replaces_legacy_v1_trigger_bodies() {
+        let path = timeline_test_db();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE timeline_projection_state(
+                 singleton INTEGER PRIMARY KEY,
+                 projection_version INTEGER NOT NULL,
+                 completed_at TEXT NOT NULL
+             );
+             INSERT INTO timeline_projection_state VALUES(1, 1, '2026-01-01T00:00:00Z');
+             CREATE TRIGGER kdft_timeline_entry_insert_v1
+                 AFTER INSERT ON filesystem_entries
+              BEGIN
+                  SELECT 1;
+              END;",
+        )
+        .unwrap();
+        drop(conn);
+
+        NativeTimelineService::query_timeline(&TimelineQuery {
+            case_path: path.clone(),
+            evidence_id: Some(7),
+            from_utc: None,
+            to_utc: None,
+            category_filter: None,
+            timestamp_type_filter: None,
+            text_filter: None,
+            page: 0,
+            page_size: 100,
+        })
+        .unwrap();
+
+        let conn = Connection::open(&path).unwrap();
+        let v1_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master
+                  WHERE type = 'trigger' AND name LIKE 'kdft_timeline_entry_%_v1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let v2_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master
+                  WHERE type = 'trigger' AND name LIKE 'kdft_timeline_entry_%_v2'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(v1_count, 0);
+        assert_eq!(v2_count, 3);
+        drop(conn);
         std::fs::remove_file(path).unwrap();
     }
 

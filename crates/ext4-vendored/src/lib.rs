@@ -49,7 +49,7 @@ mod extents;
 /// Raw object parsing API. Not versioned / supported.
 pub mod parse;
 
-use crate::extents::TreeReader;
+use crate::extents::{DataMapping, TreeReader};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ParseError {
@@ -226,6 +226,7 @@ pub struct DataLocation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataLocationStorage {
     Extent,
+    LegacyBlock,
     InlineSymlink,
 }
 
@@ -324,13 +325,18 @@ where
             }));
         }
 
-        let reader = inode.reader(&self.inner)?;
+        let mapping = inode.data_mapping()?;
+        let reader = inode.reader_with_mapping(&self.inner, mapping)?;
+        let storage = match mapping {
+            DataMapping::Extents => DataLocationStorage::Extent,
+            DataMapping::LegacyBlockPointers => DataLocationStorage::LegacyBlock,
+        };
         Ok(reader.first_extent_location()?.map(
             |(file_offset, filesystem_offset, contiguous_bytes)| DataLocation {
                 filesystem_offset,
                 file_offset,
                 contiguous_bytes,
-                storage: DataLocationStorage::Extent,
+                storage,
             },
         ))
     }
@@ -499,14 +505,50 @@ impl Inode {
     where
         R: ReadAt,
     {
+        let mapping = self.data_mapping()?;
+        self.reader_with_mapping(inner, mapping)
+    }
+
+    fn reader_with_mapping<R>(&self, inner: R, mapping: DataMapping) -> Result<TreeReader<R>, Error>
+    where
+        R: ReadAt,
+    {
         TreeReader::new(
             inner,
             self.block_size,
             self.stat.size,
             self.core,
             self.checksum_prefix,
+            mapping,
         )
         .with_context(|| anyhow!("opening inode <{}>", self.number))
+    }
+
+    fn data_mapping(&self) -> Result<DataMapping, Error> {
+        let relevant = self.flags
+            & (InodeFlags::COMPR
+                | InodeFlags::DIRTY
+                | InodeFlags::COMPRBLK
+                | InodeFlags::ENCRYPT
+                | InodeFlags::IMAGIC
+                | InodeFlags::NOTAIL
+                | InodeFlags::TOPDIR
+                | InodeFlags::HUGE_FILE
+                | InodeFlags::EXTENTS
+                | InodeFlags::EA_INODE
+                | InodeFlags::EOFBLOCKS
+                | InodeFlags::INLINE_DATA);
+        if relevant == InodeFlags::EXTENTS {
+            Ok(DataMapping::Extents)
+        } else if relevant.is_empty() {
+            Ok(DataMapping::LegacyBlockPointers)
+        } else {
+            Err(unsupported_feature(format!(
+                "inode data mapping has unsupported flags: {0:x} {0:b}",
+                self.flags
+            ))
+            .into())
+        }
     }
 
     fn enhance<R>(&self, inner: R) -> Result<Enhanced, Error>
@@ -532,13 +574,6 @@ impl Inode {
                         .with_context(|| anyhow!("short symlink is invalid utf-8"))?
                         .to_string()
                 } else {
-                    ensure!(
-                        self.only_relevant_flag_is_extents(),
-                        unsupported_feature(format!(
-                            "symbolic links may not have non-extent flags: {:?}",
-                            self.flags
-                        ))
-                    );
                     std::str::from_utf8(&self.load_all(inner)?)
                         .with_context(|| anyhow!("long symlink is invalid utf-8"))?
                         .to_string()
@@ -573,18 +608,7 @@ impl Inode {
     {
         let mut dirs = Vec::with_capacity(40);
 
-        let data = {
-            // if the flags, minus irrelevant flags, isn't just EXTENTS...
-            ensure!(
-                self.only_relevant_flag_is_extents(),
-                unsupported_feature(format!(
-                    "inode with unsupported flags: {0:x} {0:b}",
-                    self.flags
-                ))
-            );
-
-            self.load_all(inner)?
-        };
+        let data = self.load_all(inner)?;
 
         let total_len = data.len();
 
@@ -684,23 +708,6 @@ impl Inode {
         }
 
         Ok(dirs)
-    }
-
-    fn only_relevant_flag_is_extents(&self) -> bool {
-        self.flags
-            & (InodeFlags::COMPR
-                | InodeFlags::DIRTY
-                | InodeFlags::COMPRBLK
-                | InodeFlags::ENCRYPT
-                | InodeFlags::IMAGIC
-                | InodeFlags::NOTAIL
-                | InodeFlags::TOPDIR
-                | InodeFlags::HUGE_FILE
-                | InodeFlags::EXTENTS
-                | InodeFlags::EA_INODE
-                | InodeFlags::EOFBLOCKS
-                | InodeFlags::INLINE_DATA)
-            == InodeFlags::EXTENTS
     }
 }
 

@@ -24,6 +24,58 @@ pub fn selected_byte_range(state: &HexViewerState) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
+fn begin_byte_selection(state: &mut HexViewerState, byte_offset: usize) {
+    state.selection_drag_anchor = Some(byte_offset);
+    state.selected_byte_offset = Some(byte_offset);
+    state.selected_byte_length = Some(1);
+    state.copy_notice = None;
+}
+
+fn extend_byte_selection(state: &mut HexViewerState, byte_offset: usize) {
+    let Some(anchor) = state.selection_drag_anchor else {
+        return;
+    };
+    let range_start = anchor.min(byte_offset);
+    let range_end = anchor.max(byte_offset);
+    state.selected_byte_offset = Some(range_start);
+    state.selected_byte_length = Some(range_end.saturating_sub(range_start).saturating_add(1));
+    state.copy_notice = None;
+}
+
+fn handle_byte_selection_gesture(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    state: &mut HexViewerState,
+    byte_offset: usize,
+) {
+    if response.clicked() || response.drag_started() {
+        begin_byte_selection(state, byte_offset);
+    }
+    let pointer_over_cell = ui.input(|input| {
+        input.pointer.primary_down()
+            && input
+                .pointer
+                .interact_pos()
+                .is_some_and(|position| response.rect.contains(position))
+    });
+    if pointer_over_cell {
+        extend_byte_selection(state, byte_offset);
+    }
+}
+
+fn byte_offset_from_horizontal_position(
+    rect: egui::Rect,
+    pointer_x: f32,
+    row_start: usize,
+    byte_count: usize,
+) -> Option<usize> {
+    if byte_count == 0 || rect.width() <= 0.0 {
+        return None;
+    }
+    let relative = ((pointer_x - rect.left()) / rect.width()).clamp(0.0, 0.999_999);
+    Some(row_start.saturating_add((relative * byte_count as f32).floor() as usize))
+}
+
 fn selected_hex_text(state: &HexViewerState) -> Option<String> {
     let (start, end) = selected_byte_range(state)?;
     Some(
@@ -542,30 +594,7 @@ pub fn show(
                                     egui::Label::new(label)
                                         .sense(egui::Sense::click_and_drag()),
                                 );
-                                if resp.clicked() || resp.drag_started() {
-                                    state.selection_drag_anchor = Some(byte_offset);
-                                    state.selected_byte_offset = Some(byte_offset);
-                                    state.selected_byte_length = Some(1);
-                                    state.copy_notice = None;
-                                }
-                                let pointer_over_cell = ui.input(|input| {
-                                    input.pointer.primary_down()
-                                        && input
-                                            .pointer
-                                            .interact_pos()
-                                            .is_some_and(|position| resp.rect.contains(position))
-                                });
-                                if pointer_over_cell {
-                                    if let Some(anchor) = state.selection_drag_anchor {
-                                        let range_start = anchor.min(byte_offset);
-                                        let range_end = anchor.max(byte_offset);
-                                        state.selected_byte_offset = Some(range_start);
-                                        state.selected_byte_length = Some(
-                                            range_end.saturating_sub(range_start).saturating_add(1),
-                                        );
-                                        state.copy_notice = None;
-                                    }
-                                }
+                                handle_byte_selection_gesture(ui, &resp, state, byte_offset);
 
                                 if col_idx % 8 == 7 && col_idx + 1 < bpr {
                                     ui.add_space(4.0);
@@ -582,16 +611,66 @@ pub fn show(
 
                             ui.separator();
 
-                            // ASCII column
-                            let mut ascii_str = String::with_capacity(row_bytes.len());
-                            for &b in row_bytes {
-                                if (0x20..=0x7E).contains(&b) {
-                                    ascii_str.push(b as char);
+                            // Keep the ASCII text as one accessible row while
+                            // using layout spans for per-byte highlighting.
+                            // Pointer x-position maps back to the exact byte,
+                            // so selection works from Hex or ASCII without
+                            // inserting visual gaps between characters.
+                            let mut ascii_job = egui::text::LayoutJob::default();
+                            let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+                            for (col_idx, &byte) in row_bytes.iter().enumerate() {
+                                let byte_offset = row_start + col_idx;
+                                let is_selected = selected_idx.is_some_and(|start| {
+                                    byte_offset >= start
+                                        && byte_offset < start.saturating_add(selected_len)
+                                });
+                                let character = if (0x20..=0x7E).contains(&byte) {
+                                    char::from(byte)
                                 } else {
-                                    ascii_str.push('.');
+                                    '.'
+                                };
+                                ascii_job.append(
+                                    &character.to_string(),
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: font_id.clone(),
+                                        color: if is_selected {
+                                            Color32::WHITE
+                                        } else {
+                                            ui.visuals().text_color()
+                                        },
+                                        background: if is_selected {
+                                            Color32::from_rgb(0, 105, 150)
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        },
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            let ascii_response = ui.add(
+                                egui::Label::new(ascii_job)
+                                    .sense(egui::Sense::click_and_drag()),
+                            );
+                            let ascii_pointer = ascii_response.interact_pointer_pos().or_else(|| {
+                                ui.input(|input| input.pointer.interact_pos())
+                                    .filter(|position| ascii_response.rect.contains(*position))
+                            });
+                            if let Some(position) = ascii_pointer {
+                                if let Some(byte_offset) = byte_offset_from_horizontal_position(
+                                    ascii_response.rect,
+                                    position.x,
+                                    row_start,
+                                    row_bytes.len(),
+                                ) {
+                                    if ascii_response.clicked() || ascii_response.drag_started() {
+                                        begin_byte_selection(state, byte_offset);
+                                    }
+                                    if ui.input(|input| input.pointer.primary_down()) {
+                                        extend_byte_selection(state, byte_offset);
+                                    }
                                 }
                             }
-                            ui.monospace(ascii_str);
                         });
                     }
                 });
@@ -665,5 +744,40 @@ mod tests {
         let copied = forensic_selection_text(&state).expect("forensic copy");
         assert!(copied.contains("Filesystem-volume range: unavailable"));
         assert!(copied.contains("Decoded-media range: unavailable"));
+    }
+
+    #[test]
+    fn drag_selection_normalizes_forward_and_backward_ranges() {
+        let mut state = HexViewerState {
+            loaded_bytes: vec![0; 32],
+            copy_notice: Some("old notice".to_string()),
+            ..Default::default()
+        };
+
+        begin_byte_selection(&mut state, 12);
+        extend_byte_selection(&mut state, 18);
+        assert_eq!(selected_byte_range(&state), Some((12, 18)));
+        assert_eq!(state.copy_notice, None);
+
+        begin_byte_selection(&mut state, 20);
+        extend_byte_selection(&mut state, 7);
+        assert_eq!(selected_byte_range(&state), Some((7, 20)));
+    }
+
+    #[test]
+    fn ascii_pointer_position_maps_to_exact_row_byte() {
+        let rect = egui::Rect::from_min_max(egui::pos2(100.0, 0.0), egui::pos2(260.0, 20.0));
+        assert_eq!(
+            byte_offset_from_horizontal_position(rect, 100.0, 32, 16),
+            Some(32)
+        );
+        assert_eq!(
+            byte_offset_from_horizontal_position(rect, 179.0, 32, 16),
+            Some(39)
+        );
+        assert_eq!(
+            byte_offset_from_horizontal_position(rect, 260.0, 32, 16),
+            Some(47)
+        );
     }
 }

@@ -4,8 +4,10 @@ members = [
     "crates/bitlocker-decrypt",
     "crates/ext4-vendored",
     "crates/ewf-vendored",
+    "crates/ntfs-vendored",
     "crates/outlook-pst-vendored",
     "crates/vhdx-vendored",
+    "crates/vmdk-vendored",
     "crates/kdft-case",
     "crates/kdft-cli",
     "crates/kdft-ai-broker",
@@ -68,6 +70,11 @@ xpress-huffman = { version = "=0.1.2", features = ["std"] }
 # The vendored EWF reader uses bounded cumulative allocation while supporting
 # acquisition images whose valid chunk counts exceed the upstream guard.
 ewf = { path = "crates/ewf-vendored" }
+# Upstream ntfs 0.4.0 identifies a sparse run by the decoded LCN delta value.
+# That misclassifies a legitimate first run at LCN 0 (notably $Boot) as sparse
+# and returns fabricated zero bytes.  The vendored patch follows the NTFS
+# runlist format and uses a zero-length LCN field as the sparse marker.
+ntfs = { path = "crates/ntfs-vendored" }
 # Upstream 1.2.0 materializes individual MAPI properties and attachment
 # payloads with unbounded read_to_end calls. The vendored patch imposes a
 # documented per-property bound before KDFT receives the value.
@@ -77,3 +84,10 @@ outlook-pst = { path = "crates/outlook-pst-vendored" }
 # memory and fetches payload blocks on demand, so multi-GB VHDX evidence does
 # not terminate the workbench on ordinary examiner hardware.
 vhdx-core = { path = "crates/vhdx-vendored" }
+# vmdk-core 0.7.0 asks the grain table whether every grain is allocated and
+# then resolves the same grain again for the actual read. On a normal
+# single-layer sparse VMDK this creates a needless metadata seek per grain and
+# can reduce sequential forensic scans to HDD seek speed. The vendored patch
+# bypasses the redundant chain lookup for one-layer images and caches grain
+# tables for genuine snapshot-chain allocation checks.
+vmdk-core = { path = "crates/vmdk-vendored" }

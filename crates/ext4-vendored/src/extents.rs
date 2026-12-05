@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::convert::TryFrom;
 use std::io;
 
@@ -8,6 +9,12 @@ use positioned_io::ReadAt;
 use crate::assumption_failed;
 use crate::read_le16;
 use crate::read_le32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DataMapping {
+    Extents,
+    LegacyBlockPointers,
+}
 
 #[derive(Debug)]
 struct Extent {
@@ -30,18 +37,21 @@ impl<R> TreeReader<R>
 where
     R: ReadAt,
 {
-    pub fn new(
+    pub(crate) fn new(
         inner: R,
         block_size: u32,
         size: u64,
         core: [u8; crate::INODE_CORE_SIZE],
         checksum_prefix: Option<u32>,
+        mapping: DataMapping,
     ) -> Result<TreeReader<R>, Error> {
-        let extents = load_extent_tree(
-            &mut |block| crate::load_disc_bytes(&inner, block_size, block),
-            core,
-            checksum_prefix,
-        )?;
+        let mut load_block = |block| crate::load_disc_bytes(&inner, block_size, block);
+        let extents = match mapping {
+            DataMapping::Extents => load_extent_tree(&mut load_block, core, checksum_prefix)?,
+            DataMapping::LegacyBlockPointers => {
+                load_legacy_block_map(&mut load_block, core, block_size, size)?
+            }
+        };
         Ok(TreeReader::create(inner, block_size, size, extents))
     }
 
@@ -84,6 +94,226 @@ where
         }
         Ok(None)
     }
+}
+
+fn push_legacy_data_block(
+    extents: &mut Vec<Extent>,
+    logical_block: u64,
+    physical_block: u32,
+) -> Result<(), Error> {
+    if physical_block == 0 {
+        return Ok(());
+    }
+    let part = u32::try_from(logical_block)
+        .map_err(|_| assumption_failed("legacy inode logical block exceeds u32"))?;
+    if let Some(last) = extents.last_mut() {
+        let last_logical_end = last
+            .part
+            .checked_add(u32::from(last.len))
+            .ok_or_else(|| assumption_failed("legacy logical block range overflow"))?;
+        let last_physical_end = last
+            .start
+            .checked_add(u64::from(last.len))
+            .ok_or_else(|| assumption_failed("legacy physical block range overflow"))?;
+        if last_logical_end == part
+            && last_physical_end == u64::from(physical_block)
+            && last.len < u16::MAX
+        {
+            last.len += 1;
+            return Ok(());
+        }
+    }
+    extents.push(Extent {
+        part,
+        start: u64::from(physical_block),
+        len: 1,
+        initialized: true,
+    });
+    Ok(())
+}
+
+fn legacy_level_capacity(pointers_per_block: u64, level: u8) -> Result<u64, Error> {
+    let mut capacity = 1u64;
+    for _ in 0..level {
+        capacity = capacity
+            .checked_mul(pointers_per_block)
+            .ok_or_else(|| assumption_failed("legacy indirect block capacity overflow"))?;
+    }
+    Ok(capacity)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_legacy_indirect<F>(
+    load_block: &mut F,
+    pointer_block: u32,
+    level: u8,
+    logical_start: u64,
+    logical_count: u64,
+    pointers_per_block: u64,
+    visited_indirect_blocks: &mut HashSet<u32>,
+    extents: &mut Vec<Extent>,
+) -> Result<(), Error>
+where
+    F: FnMut(u64) -> Result<Vec<u8>, Error>,
+{
+    if logical_count == 0 || pointer_block == 0 {
+        return Ok(());
+    }
+    ensure!(
+        (1..=3).contains(&level),
+        assumption_failed("legacy indirect level must be between one and three")
+    );
+    ensure!(
+        visited_indirect_blocks.insert(pointer_block),
+        assumption_failed(format!(
+            "legacy indirect block cycle or alias at block {pointer_block}"
+        ))
+    );
+
+    let data = load_block(u64::from(pointer_block))?;
+    let expected_len = usize::try_from(
+        pointers_per_block
+            .checked_mul(4)
+            .ok_or_else(|| assumption_failed("legacy pointer block size overflow"))?,
+    )?;
+    ensure!(
+        data.len() >= expected_len,
+        assumption_failed(format!(
+            "legacy indirect block is short: {} < {expected_len}",
+            data.len()
+        ))
+    );
+
+    if level == 1 {
+        ensure!(
+            logical_count <= pointers_per_block,
+            assumption_failed("legacy single-indirect request exceeds pointer block")
+        );
+        for index in 0..logical_count {
+            let byte_offset = usize::try_from(index.checked_mul(4).ok_or_else(|| {
+                assumption_failed("legacy indirect pointer byte offset overflow")
+            })?)?;
+            let physical = read_le32(&data[byte_offset..byte_offset + 4]);
+            push_legacy_data_block(extents, logical_start + index, physical)?;
+        }
+        return Ok(());
+    }
+
+    let child_capacity = legacy_level_capacity(pointers_per_block, level - 1)?;
+    let mut remaining = logical_count;
+    let mut child_logical_start = logical_start;
+    for index in 0..pointers_per_block {
+        if remaining == 0 {
+            break;
+        }
+        let byte_offset =
+            usize::try_from(index.checked_mul(4).ok_or_else(|| {
+                assumption_failed("legacy indirect pointer byte offset overflow")
+            })?)?;
+        let child_pointer = read_le32(&data[byte_offset..byte_offset + 4]);
+        let child_count = remaining.min(child_capacity);
+        load_legacy_indirect(
+            load_block,
+            child_pointer,
+            level - 1,
+            child_logical_start,
+            child_count,
+            pointers_per_block,
+            visited_indirect_blocks,
+            extents,
+        )?;
+        child_logical_start = child_logical_start
+            .checked_add(child_count)
+            .ok_or_else(|| assumption_failed("legacy logical block offset overflow"))?;
+        remaining -= child_count;
+    }
+    ensure!(
+        remaining == 0,
+        assumption_failed("legacy indirect tree is too small for inode size")
+    );
+    Ok(())
+}
+
+fn load_legacy_block_map<F>(
+    load_block: &mut F,
+    core: [u8; crate::INODE_CORE_SIZE],
+    block_size: u32,
+    size: u64,
+) -> Result<Vec<Extent>, Error>
+where
+    F: FnMut(u64) -> Result<Vec<u8>, Error>,
+{
+    ensure!(
+        block_size >= 4 && block_size % 4 == 0,
+        assumption_failed(format!(
+            "legacy inode requires a block size divisible by four, got {block_size}"
+        ))
+    );
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    let block_size_u64 = u64::from(block_size);
+    let logical_blocks = size
+        .checked_add(block_size_u64 - 1)
+        .ok_or_else(|| assumption_failed("legacy inode size rounding overflow"))?
+        / block_size_u64;
+    ensure!(
+        logical_blocks <= u64::from(u32::MAX),
+        assumption_failed("legacy inode exceeds the supported logical block range")
+    );
+
+    let mut pointers = [0u32; 15];
+    for (index, pointer) in pointers.iter_mut().enumerate() {
+        let offset = index * 4;
+        *pointer = read_le32(&core[offset..offset + 4]);
+    }
+    let pointers_per_block = block_size_u64 / 4;
+    let total_capacity = 12u64
+        .checked_add(legacy_level_capacity(pointers_per_block, 1)?)
+        .and_then(|value| value.checked_add(legacy_level_capacity(pointers_per_block, 2).ok()?))
+        .and_then(|value| value.checked_add(legacy_level_capacity(pointers_per_block, 3).ok()?))
+        .ok_or_else(|| assumption_failed("legacy inode address capacity overflow"))?;
+    ensure!(
+        logical_blocks <= total_capacity,
+        assumption_failed(format!(
+            "legacy inode size needs {logical_blocks} blocks but its pointer tree addresses at most {total_capacity}"
+        ))
+    );
+
+    let mut extents = Vec::new();
+    let direct_count = logical_blocks.min(12);
+    for logical in 0..direct_count {
+        push_legacy_data_block(&mut extents, logical, pointers[logical as usize])?;
+    }
+    let mut remaining = logical_blocks - direct_count;
+    let mut logical_start = direct_count;
+    let mut visited_indirect_blocks = HashSet::new();
+    for (level, pointer) in [(1u8, pointers[12]), (2, pointers[13]), (3, pointers[14])] {
+        if remaining == 0 {
+            break;
+        }
+        let capacity = legacy_level_capacity(pointers_per_block, level)?;
+        let count = remaining.min(capacity);
+        load_legacy_indirect(
+            load_block,
+            pointer,
+            level,
+            logical_start,
+            count,
+            pointers_per_block,
+            &mut visited_indirect_blocks,
+            &mut extents,
+        )?;
+        logical_start = logical_start
+            .checked_add(count)
+            .ok_or_else(|| assumption_failed("legacy logical block offset overflow"))?;
+        remaining -= count;
+    }
+    ensure!(
+        remaining == 0,
+        assumption_failed("legacy inode pointer tree ended before the declared file size")
+    );
+    Ok(extents)
 }
 
 enum FoundPart<'a> {
@@ -390,8 +620,8 @@ mod tests {
     use std::convert::TryFrom;
     use std::io::{self, Read, Seek};
 
-    use crate::extents::Extent;
     use crate::extents::TreeReader;
+    use crate::extents::{DataMapping, Extent};
 
     #[test]
     fn simple_tree() {
@@ -555,5 +785,102 @@ mod tests {
             }],
         );
         assert_eq!(reader.first_extent_location().unwrap(), None);
+    }
+
+    #[test]
+    fn legacy_direct_blocks_preserve_sparse_holes() {
+        const BLOCK_SIZE: u32 = 16;
+        let mut data = vec![0u8; 16 * 12];
+        data[5 * 16..6 * 16].fill(0x55);
+        data[7 * 16..8 * 16].fill(0x77);
+        let mut core = [0u8; crate::INODE_CORE_SIZE];
+        core[0..4].copy_from_slice(&5u32.to_le_bytes());
+        core[8..12].copy_from_slice(&7u32.to_le_bytes());
+
+        let mut reader = TreeReader::new(
+            data,
+            BLOCK_SIZE,
+            3 * u64::from(BLOCK_SIZE),
+            core,
+            None,
+            DataMapping::LegacyBlockPointers,
+        )
+        .unwrap();
+        let mut result = Vec::new();
+        reader.read_to_end(&mut result).unwrap();
+        assert_eq!(&result[..16], &[0x55; 16]);
+        assert_eq!(&result[16..32], &[0; 16]);
+        assert_eq!(&result[32..48], &[0x77; 16]);
+        assert_eq!(reader.first_extent_location().unwrap(), Some((0, 80, 16)));
+    }
+
+    #[test]
+    fn legacy_single_indirect_block_is_read_after_direct_blocks() {
+        const BLOCK_SIZE: u32 = 64;
+        let mut data = vec![0u8; 64 * 40];
+        let mut core = [0u8; crate::INODE_CORE_SIZE];
+        for logical in 0..12usize {
+            let physical = u32::try_from(logical + 1).unwrap();
+            core[logical * 4..logical * 4 + 4].copy_from_slice(&physical.to_le_bytes());
+            data[(logical + 1) * 64..(logical + 2) * 64].fill(u8::try_from(logical + 1).unwrap());
+        }
+        core[12 * 4..13 * 4].copy_from_slice(&20u32.to_le_bytes());
+        data[20 * 64..20 * 64 + 4].copy_from_slice(&30u32.to_le_bytes());
+        data[30 * 64..31 * 64].fill(0xEE);
+
+        let mut reader = TreeReader::new(
+            data,
+            BLOCK_SIZE,
+            13 * u64::from(BLOCK_SIZE),
+            core,
+            None,
+            DataMapping::LegacyBlockPointers,
+        )
+        .unwrap();
+        let mut result = Vec::new();
+        reader.read_to_end(&mut result).unwrap();
+        assert_eq!(result.len(), 13 * 64);
+        assert_eq!(&result[12 * 64..13 * 64], &[0xEE; 64]);
+    }
+
+    #[test]
+    fn legacy_double_and_triple_indirect_trees_are_bounded_and_readable() {
+        const BLOCK_SIZE: u32 = 4;
+        let mut data = vec![0u8; 4 * 40];
+        let mut core = [0u8; crate::INODE_CORE_SIZE];
+        for logical in 0..12usize {
+            let physical = u32::try_from(logical + 1).unwrap();
+            core[logical * 4..logical * 4 + 4].copy_from_slice(&physical.to_le_bytes());
+            data[(logical + 1) * 4..(logical + 2) * 4].fill(u8::try_from(logical + 1).unwrap());
+        }
+        // With a four-byte test block there is one pointer per indirect block,
+        // which exercises every level without allocating a large fixture.
+        core[12 * 4..13 * 4].copy_from_slice(&20u32.to_le_bytes());
+        data[20 * 4..21 * 4].copy_from_slice(&30u32.to_le_bytes());
+        core[13 * 4..14 * 4].copy_from_slice(&21u32.to_le_bytes());
+        data[21 * 4..22 * 4].copy_from_slice(&22u32.to_le_bytes());
+        data[22 * 4..23 * 4].copy_from_slice(&31u32.to_le_bytes());
+        core[14 * 4..15 * 4].copy_from_slice(&23u32.to_le_bytes());
+        data[23 * 4..24 * 4].copy_from_slice(&24u32.to_le_bytes());
+        data[24 * 4..25 * 4].copy_from_slice(&25u32.to_le_bytes());
+        data[25 * 4..26 * 4].copy_from_slice(&32u32.to_le_bytes());
+        data[30 * 4..31 * 4].fill(0xD1);
+        data[31 * 4..32 * 4].fill(0xD2);
+        data[32 * 4..33 * 4].fill(0xD3);
+
+        let mut reader = TreeReader::new(
+            data,
+            BLOCK_SIZE,
+            15 * u64::from(BLOCK_SIZE),
+            core,
+            None,
+            DataMapping::LegacyBlockPointers,
+        )
+        .unwrap();
+        let mut result = Vec::new();
+        reader.read_to_end(&mut result).unwrap();
+        assert_eq!(&result[12 * 4..13 * 4], &[0xD1; 4]);
+        assert_eq!(&result[13 * 4..14 * 4], &[0xD2; 4]);
+        assert_eq!(&result[14 * 4..15 * 4], &[0xD3; 4]);
     }
 }

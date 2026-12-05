@@ -113,6 +113,50 @@ fn derived_browser_preference_reads_its_original_source_entry() {
 
 #[test]
 #[ignore = "requires the local ali-demo case named by KDFT_ALI_DEMO_CASE"]
+fn ntfs_boot_logical_stream_reads_real_boot_sector_at_lcn_zero() {
+    let case_path = ali_demo_case_path();
+    let conn = Connection::open_with_flags(&case_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open ali-demo read-only for $Boot acceptance");
+    let (entry_id, evidence_id, logical_path, volume_index): (i64, i64, String, i64) = conn
+        .query_row(
+            "SELECT id, evidence_id, logical_path,
+                    COALESCE(json_extract(metadata_json, '$.volume_index'), 0)
+               FROM filesystem_entries
+              WHERE name = '$Boot' AND is_deleted = 0
+              ORDER BY id
+              LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .expect("find the allocated ali-demo NTFS $Boot entry");
+    drop(conn);
+
+    let response = NativeByteService::read_bytes(
+        &BoundedByteRequest::simple(
+            case_path,
+            evidence_id,
+            usize::try_from(volume_index).expect("non-negative volume index"),
+            Some(logical_path),
+            Some(entry_id),
+            ByteSourceNamespace::LogicalFile,
+            0,
+            512,
+            false,
+        ),
+        None,
+    )
+    .expect("read ali-demo NTFS $Boot through the indexed logical-file reader");
+
+    assert_eq!(response.bytes.len(), 512);
+    assert_eq!(&response.bytes[3..11], b"NTFS    ");
+    assert!(response.bytes.iter().any(|byte| *byte != 0));
+    assert_eq!(response.requested_offset, 0);
+    assert_eq!(response.returned_offset, 0);
+    assert!(response.total_logical_size.is_some_and(|size| size >= 512));
+}
+
+#[test]
+#[ignore = "requires the local ali-demo case named by KDFT_ALI_DEMO_CASE"]
 fn prepared_read_only_open_is_bounded_on_ali_demo() {
     let case_path = ali_demo_case_path();
     let total_started = Instant::now();

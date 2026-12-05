@@ -107,6 +107,22 @@ pub struct ArtifactRow {
     pub originator_sync_guid_full: Option<String>,
     pub originator_sync_guid_note: Option<String>,
     #[serde(default)]
+    pub cache_presence: Option<String>,
+    #[serde(default)]
+    pub cache_device_origin: Option<String>,
+    #[serde(default)]
+    pub cache_provenance_note: Option<String>,
+    #[serde(default)]
+    pub cache_created_utc: Option<String>,
+    #[serde(default)]
+    pub cache_http_status_code: Option<String>,
+    #[serde(default)]
+    pub cache_entry_state: Option<String>,
+    #[serde(default)]
+    pub cache_content_type: Option<String>,
+    #[serde(default)]
+    pub cache_body_size_bytes: Option<u64>,
+    #[serde(default)]
     pub evtx_timestamp_utc: Option<String>,
     #[serde(default)]
     pub evtx_event_id: Option<String>,
@@ -618,6 +634,45 @@ impl NativeArtifactService {
                     .get("originator_sync_guid_note")
                     .and_then(|v| v.as_str())
                     .map(String::from);
+                let cache_presence = e
+                    .metadata_json
+                    .get("cache_presence")
+                    .and_then(|value| value.as_str())
+                    .map(String::from);
+                let cache_device_origin = e
+                    .metadata_json
+                    .get("cache_device_origin")
+                    .and_then(|value| value.as_str())
+                    .map(String::from);
+                let cache_provenance_note = e
+                    .metadata_json
+                    .get("cache_provenance_note")
+                    .and_then(|value| value.as_str())
+                    .map(String::from);
+                let cache_created_utc = e
+                    .metadata_json
+                    .get("created_utc")
+                    .or_else(|| e.metadata_json.get("creation_utc"))
+                    .and_then(|value| value.as_str())
+                    .map(String::from);
+                let cache_http_status_code = e
+                    .metadata_json
+                    .get("http_status_code")
+                    .and_then(json_scalar_text);
+                let cache_entry_state = e
+                    .metadata_json
+                    .get("cache_entry_state")
+                    .and_then(|value| value.as_str())
+                    .map(String::from);
+                let cache_content_type = e
+                    .metadata_json
+                    .get("content_type")
+                    .and_then(|value| value.as_str())
+                    .map(String::from);
+                let cache_body_size_bytes = e
+                    .metadata_json
+                    .get("cache_body_size_bytes")
+                    .and_then(|value| value.as_u64());
                 let evtx_timestamp_utc = e
                     .metadata_json
                     .get("evtx_logged_utc")
@@ -700,6 +755,14 @@ impl NativeArtifactService {
                     originator_sync_guid_short,
                     originator_sync_guid_full,
                     originator_sync_guid_note,
+                    cache_presence,
+                    cache_device_origin,
+                    cache_provenance_note,
+                    cache_created_utc,
+                    cache_http_status_code,
+                    cache_entry_state,
+                    cache_content_type,
+                    cache_body_size_bytes,
                     evtx_timestamp_utc,
                     evtx_event_id,
                     evtx_event_title,
@@ -1498,6 +1561,88 @@ mod tests {
             Some("Users/Alice/AppData/Local/Microsoft/Edge/User Data/Default/History")
         );
         assert_eq!(row.source_volume_index, Some(2));
+
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn chromium_cache_provenance_and_http_fields_are_projected_into_bounded_page_rows() {
+        let (path, conn) = fixture_case("browser-cache-page");
+        let metadata = serde_json::json!({
+            "artifact_kind": "browser_cache_entry",
+            "category_main": "Web Activity",
+            "category_sub": "Cache",
+            "browser_family": "chromium",
+            "browser_profile": "Default",
+            "url": "https://example.test/asset.js",
+            "created_utc": "2026-10-24T18:00:00+00:00",
+            "http_status_code": 200,
+            "cache_entry_state": "normal",
+            "content_type": "application/javascript",
+            "cache_body_size_bytes": 42,
+            "cache_presence": "present_in_acquired_profile_cache",
+            "cache_device_origin": "unresolved",
+            "cache_provenance_note": "Cache presence does not prove which physical device fetched the content."
+        });
+        conn.execute(
+            "INSERT INTO filesystem_entries(case_id, evidence_id, parent_id, logical_path, name, entry_kind, metadata_json)
+             VALUES (1, 1, NULL, '/Browser Cache/Cache/example.test/entry.record',
+                     'https://example.test/asset.js', 'record', ?1)",
+            [metadata.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO audit_events(case_id, event_type, actor, object_type, object_id, details_json)
+             VALUES (1, 'populate', 'test', 'case', 1, '{}')",
+            [],
+        )
+        .unwrap();
+
+        let page = NativeArtifactService::query_artifacts_page_snapshot(&ArtifactPageQuery {
+            case_path: path.clone(),
+            evidence_id: Some(1),
+            request_id: 8,
+            category_main: "Web Activity".to_string(),
+            category_sub: Some("Cache".to_string()),
+            name_filter: None,
+            extension_filter: None,
+            entry_type_filter: None,
+            deleted_only: false,
+            date_from_utc: None,
+            date_to_utc: None,
+            cursor: None,
+            limit: 100,
+        })
+        .unwrap();
+
+        assert_eq!(page.rows.len(), 1);
+        let row = &page.rows[0];
+        assert_eq!(
+            row.browser_url.as_deref(),
+            Some("https://example.test/asset.js")
+        );
+        assert_eq!(row.browser_profile.as_deref(), Some("Default"));
+        assert_eq!(
+            row.cache_created_utc.as_deref(),
+            Some("2026-10-24T18:00:00+00:00")
+        );
+        assert_eq!(row.cache_http_status_code.as_deref(), Some("200"));
+        assert_eq!(row.cache_entry_state.as_deref(), Some("normal"));
+        assert_eq!(
+            row.cache_content_type.as_deref(),
+            Some("application/javascript")
+        );
+        assert_eq!(row.cache_body_size_bytes, Some(42));
+        assert_eq!(
+            row.cache_presence.as_deref(),
+            Some("present_in_acquired_profile_cache")
+        );
+        assert_eq!(row.cache_device_origin.as_deref(), Some("unresolved"));
+        assert!(row
+            .cache_provenance_note
+            .as_deref()
+            .is_some_and(|note| note.contains("does not prove")));
 
         drop(conn);
         let _ = std::fs::remove_file(path);
