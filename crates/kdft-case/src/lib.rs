@@ -3,10 +3,18 @@
 #![forbid(unsafe_code)]
 
 mod browser_history;
+mod btrfs_reader;
+pub mod collected_triage;
 mod external_tools;
 mod identity_network;
+pub mod linux_cloud_artifacts;
+mod lvm_reader;
 mod ntfs_compression;
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
+pub mod test_fixtures;
 mod wof;
+mod xfs_reader;
 
 pub mod parser_adapters;
 pub mod result_completeness;
@@ -356,12 +364,13 @@ pub struct CreateCaseOptions {
     pub index_folder: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvidenceKind {
     Auto,
     File,
     Folder,
     Image,
+    CollectedTriage,
 }
 
 impl EvidenceKind {
@@ -371,6 +380,7 @@ impl EvidenceKind {
             "file" => Ok(Self::File),
             "folder" => Ok(Self::Folder),
             "image" => Ok(Self::Image),
+            "collected_triage" | "collected-triage" => Ok(Self::CollectedTriage),
             other => Err(anyhow!("unsupported evidence kind: {other}")),
         }
     }
@@ -635,6 +645,9 @@ pub struct ProcessingProfile {
     /// Parse browser profiles found on the evidence (history/downloads/etc.)
     /// into browser artifact records.
     pub parse_browsers: bool,
+    /// Restrict raw-disk traversal to allocated high-value IR paths. This is
+    /// an explicitly partial triage inventory, never a full-forensic claim.
+    pub targeted_triage: bool,
 }
 
 impl Default for ProcessingProfile {
@@ -643,6 +656,7 @@ impl Default for ProcessingProfile {
             capture_content: true,
             parse_emails: true,
             parse_browsers: true,
+            targeted_triage: false,
         }
     }
 }
@@ -657,6 +671,7 @@ thread_local! {
                 capture_content: true,
                 parse_emails: true,
                 parse_browsers: true,
+                targeted_triage: false,
             })
         };
 
@@ -672,6 +687,147 @@ thread_local! {
 
 fn processing_profile() -> ProcessingProfile {
     PROCESSING_PROFILE.with(std::cell::Cell::get)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriagePathDecision {
+    Include,
+    IncludeAndDescend,
+    Skip,
+}
+
+/// Decides whether a path belongs to the deliberately bounded IR collection.
+/// Directory ancestors are retained so the resulting case remains browsable;
+/// unrelated subtrees are never enumerated. The path is filesystem-relative.
+fn targeted_triage_path_decision(path: &str, is_directory: bool) -> TriagePathDecision {
+    let normalized = path
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_ascii_lowercase();
+    if normalized.is_empty() {
+        return TriagePathDecision::IncludeAndDescend;
+    }
+    let recursive_roots = [
+        "windows/system32/winevt/logs",
+        "windows/prefetch",
+        "windows/system32/tasks",
+        "windows/tasks",
+        "windows/appcompat/programs",
+        "windows/system32/sru",
+        "windows/system32/drivers/etc",
+        "programdata/microsoft/windows/start menu/programs/startup",
+        "var/log",
+        "var/lib/cloud",
+        "opt/aws",
+    ];
+    let exact_files = [
+        "windows/system32/config/sam",
+        "windows/system32/config/security",
+        "windows/system32/config/software",
+        "windows/system32/config/system",
+        "etc/passwd",
+        "etc/group",
+        "etc/os-release",
+        "etc/hostname",
+        "etc/hosts",
+        "etc/crontab",
+    ];
+    let mut target = exact_files.iter().any(|candidate| normalized == *candidate)
+        || recursive_roots
+            .iter()
+            .any(|root| normalized == *root || normalized.starts_with(&format!("{root}/")));
+    let mut ancestor = exact_files
+        .iter()
+        .chain(recursive_roots.iter())
+        .any(|candidate| candidate.starts_with(&format!("{normalized}/")));
+
+    let parts: Vec<&str> = normalized.split('/').collect();
+    if parts.first() == Some(&"users") {
+        if parts.len() <= 2 {
+            ancestor = true;
+        } else {
+            let suffix = parts[2..].join("/");
+            let user_recursive = [
+                "appdata/local/google/chrome/user data",
+                "appdata/local/microsoft/edge/user data",
+                "appdata/roaming/mozilla/firefox/profiles",
+                "appdata/roaming/microsoft/windows/recent",
+                "appdata/roaming/microsoft/windows/start menu/programs/startup",
+            ];
+            let user_exact = ["ntuser.dat", "appdata/local/microsoft/windows/usrclass.dat"];
+            target |= user_exact.iter().any(|candidate| suffix == *candidate)
+                || user_recursive
+                    .iter()
+                    .any(|root| suffix == *root || suffix.starts_with(&format!("{root}/")));
+            ancestor |= user_exact
+                .iter()
+                .chain(user_recursive.iter())
+                .any(|candidate| candidate.starts_with(&format!("{suffix}/")));
+        }
+    }
+    if parts.first() == Some(&"home") || parts.first() == Some(&"root") {
+        let suffix_start = if parts.first() == Some(&"home") { 2 } else { 1 };
+        if parts.len() <= suffix_start {
+            ancestor = true;
+        } else {
+            let suffix = parts[suffix_start..].join("/");
+            let roots = [".aws", ".ssh"];
+            let exact = [".bash_history", ".zsh_history"];
+            target |= exact.iter().any(|candidate| suffix == *candidate)
+                || roots
+                    .iter()
+                    .any(|root| suffix == *root || suffix.starts_with(&format!("{root}/")));
+            ancestor |= exact
+                .iter()
+                .chain(roots.iter())
+                .any(|candidate| candidate.starts_with(&format!("{suffix}/")));
+        }
+    }
+
+    if is_directory && (target || ancestor) {
+        TriagePathDecision::IncludeAndDescend
+    } else if target {
+        TriagePathDecision::Include
+    } else {
+        TriagePathDecision::Skip
+    }
+}
+
+#[cfg(test)]
+mod targeted_triage_path_tests {
+    use super::{targeted_triage_path_decision, TriagePathDecision};
+
+    #[test]
+    fn keeps_high_value_windows_linux_and_aws_paths() {
+        assert_eq!(
+            targeted_triage_path_decision("Windows/System32/winevt/Logs/Security.evtx", false),
+            TriagePathDecision::Include
+        );
+        assert_eq!(
+            targeted_triage_path_decision("Users/Alice/AppData/Local/Google", true),
+            TriagePathDecision::IncludeAndDescend
+        );
+        assert_eq!(
+            targeted_triage_path_decision("var/log/auth.log", false),
+            TriagePathDecision::Include
+        );
+        assert_eq!(
+            targeted_triage_path_decision("home/alice/.aws/credentials", false),
+            TriagePathDecision::Include
+        );
+    }
+
+    #[test]
+    fn prunes_unrelated_large_subtrees() {
+        assert_eq!(
+            targeted_triage_path_decision("Windows/WinSxS", true),
+            TriagePathDecision::Skip
+        );
+        assert_eq!(
+            targeted_triage_path_decision("Users/Alice/Videos/movie.mkv", false),
+            TriagePathDecision::Skip
+        );
+    }
 }
 
 struct ProcessingProfileGuard {
@@ -8402,7 +8558,8 @@ pub fn find_browser_profile_candidates(
                     NULLIF(json_extract(metadata_json, '$.source_path_exact'), ''),
                     NULLIF(json_extract(metadata_json, '$.ntfs_path'), ''),
                     NULLIF(json_extract(metadata_json, '$.fat_path'), ''),
-                    NULLIF(json_extract(metadata_json, '$.ext_path'), '')
+                    NULLIF(json_extract(metadata_json, '$.ext_path'), ''),
+                    NULLIF(json_extract(metadata_json, '$.local_relative_path'), '')
                 ),
                 COALESCE(
                     json_extract(metadata_json, '$.volume_index_zero_based'),
@@ -8413,7 +8570,8 @@ pub fn find_browser_profile_candidates(
                         THEN 0
                     END
                 ),
-                json_extract(metadata_json, '$.filesystem_parser')
+                json_extract(metadata_json, '$.filesystem_parser'),
+                json_extract(metadata_json, '$.triage_parser_family')
          FROM filesystem_entries
          WHERE case_id = ?1 AND evidence_id = ?2 AND entry_kind = 'file'
            AND is_deleted = 0
@@ -8427,18 +8585,21 @@ pub fn find_browser_profile_candidates(
             row.get::<_, Option<String>>(2)?,
             row.get::<_, Option<i64>>(3)?,
             row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<String>>(5)?,
         ))
     })?;
     let mut seen: HashSet<(Option<usize>, String)> = HashSet::new();
     let mut candidates = Vec::new();
     for row in rows {
-        let (entry_id, db_name, exact_path, volume, parser) =
+        let (entry_id, db_name, exact_path, volume, parser, triage_family) =
             row.context("reading browser profile candidate")?;
         let Some(exact_path) = exact_path else {
             continue; // no exact source path = cannot map into the live volume
         };
         let normalized = exact_path.replace('\\', "/");
+        let is_triage_browser = triage_family.as_deref() == Some("browser_db");
         if db_name == "History"
+            && !is_triage_browser
             && chromium_browser_brand(&normalized).is_none()
             && !normalized.to_ascii_lowercase().contains("/user data/")
         {
@@ -10734,6 +10895,10 @@ fn filesystem_index_processing_context_fingerprint(
         serde_json::Value::Bool(profile.parse_browsers),
     );
     value.insert(
+        "targeted_triage".to_string(),
+        serde_json::Value::Bool(profile.targeted_triage),
+    );
+    value.insert(
         "parser_schema_version".to_string(),
         serde_json::Value::String(FILESYSTEM_INDEX_PARSER_SCHEMA_VERSION.to_string()),
     );
@@ -11057,7 +11222,9 @@ pub fn process_evidence_with_targets_and_job_context(
                 bitlocker_ctx,
                 targets,
                 job_context,
+                false,
             )
+            .map(|(result, _)| result)
         });
     }
     process_evidence_with_profile_inner(
@@ -11067,7 +11234,48 @@ pub fn process_evidence_with_targets_and_job_context(
         bitlocker_ctx,
         targets,
         job_context,
+        false,
     )
+    .map(|(result, _)| result)
+}
+
+/// Fast read-only processing path for collected triage bundles (KAPE / Binalyze).
+/// Builds a bounded candidate manifest and stages only supported triage candidates
+/// plus explicit unsupported/skipped records, skipping full recursive folder
+/// inventory, carving, and raw-sector work.
+pub fn process_collected_triage_evidence_with_job_context(
+    case_path: &Path,
+    options: ProcessEvidenceOptions,
+    job_context: Option<ForensicJobContext>,
+) -> Result<(
+    ProcessEvidenceResult,
+    Option<collected_triage::TriageCandidateManifest>,
+)> {
+    let profile = ProcessingProfile {
+        capture_content: false,
+        parse_emails: false,
+        parse_browsers: true,
+        targeted_triage: true,
+    };
+    if !progress::has_active_progress() {
+        let tracker = progress::JobProgressTracker::new(
+            format!("collected-triage-{}", options.evidence_id),
+            "collected_triage",
+            None,
+        );
+        return progress::with_job_progress(&tracker, || {
+            process_evidence_with_profile_inner(
+                case_path,
+                options,
+                profile,
+                None,
+                None,
+                job_context,
+                true,
+            )
+        });
+    }
+    process_evidence_with_profile_inner(case_path, options, profile, None, None, job_context, true)
 }
 
 pub fn process_evidence_with_profile(
@@ -11094,7 +11302,11 @@ fn process_evidence_with_profile_inner(
     bitlocker_ctx: Option<BitLockerProcessingContext<'_>>,
     targets: Option<&[VolumeTarget]>,
     job_context: Option<ForensicJobContext>,
-) -> Result<ProcessEvidenceResult> {
+    force_collected_triage: bool,
+) -> Result<(
+    ProcessEvidenceResult,
+    Option<collected_triage::TriageCandidateManifest>,
+)> {
     // 0 means "index everything"; there is no examiner-facing entry cap.
     let max_entries = unlimited_if_zero(options.max_entries);
     let _profile_guard = set_processing_profile(profile);
@@ -11124,6 +11336,7 @@ fn process_evidence_with_profile_inner(
         "capture_content": profile.capture_content,
         "parse_emails": profile.parse_emails,
         "parse_browsers": profile.parse_browsers,
+        "targeted_triage": profile.targeted_triage,
         "bitlocker_processing": bitlocker_processing,
     })
     .to_string();
@@ -11229,24 +11442,61 @@ fn process_evidence_with_profile_inner(
             prior_complete_image_entry_count,
             requested_entry_limit,
             requested_bitlocker_volume_index,
-        );
+        )
+        .map(|result| (result, None));
     }
 
-    let processing_result = match evidence.source_kind.as_str() {
-        "file" => process_file_evidence(&tx, case_id, &evidence, job_id, max_entries),
-        "folder" => process_folder_evidence(&tx, case_id, &evidence, job_id, max_entries),
-        "image" => process_image_evidence(
-            &tx,
-            case_id,
-            &evidence,
-            job_id,
-            max_entries,
-            bitlocker_ctx,
-            targets,
-        ),
-        other => Err(anyhow!(
-            "unsupported evidence source kind for processing: {other}"
-        )),
+    let mut captured_triage_manifest: Option<collected_triage::TriageCandidateManifest> = None;
+    let processing_result = if force_collected_triage || evidence.source_kind == "collected_triage"
+    {
+        if !matches!(evidence.source_kind.as_str(), "collected_triage" | "folder") {
+            Err(anyhow!(
+                "Collected Triage processing requires folder or collected_triage evidence (got '{}')",
+                evidence.source_kind
+            ))
+        } else {
+            tx.execute(
+                "DELETE FROM filesystem_entries
+                 WHERE case_id = ?1 AND evidence_id = ?2
+                   AND (
+                       logical_path LIKE '/Collected Triage/%'
+                       OR json_extract(metadata_json, '$.artifact_kind') IN (
+                           'collected_triage_manifest',
+                           'collected_triage_candidate',
+                           'triage_unsupported_candidate'
+                       )
+                   )",
+                params![case_id, evidence.id],
+            )?;
+            collected_triage::process_collected_triage_in_tx(
+                &tx,
+                case_id,
+                &evidence,
+                job_id,
+                max_entries,
+            )
+            .map(|(indexed, partial, manifest)| {
+                captured_triage_manifest = Some(manifest);
+                (indexed, partial)
+            })
+        }
+    } else {
+        match evidence.source_kind.as_str() {
+            "file" => process_file_evidence(&tx, case_id, &evidence, job_id, max_entries),
+            "folder" => process_folder_evidence(&tx, case_id, &evidence, job_id, max_entries),
+            "image" => process_image_evidence(
+                &tx,
+                case_id,
+                &evidence,
+                job_id,
+                max_entries,
+                bitlocker_ctx,
+                targets,
+            ),
+            other => Err(anyhow!(
+                "unsupported evidence source kind for processing: {other}"
+            )),
+        }
     };
     let (attempt_entries_indexed, processing_reported_partial_coverage) = match processing_result {
         Ok(result) => result,
@@ -11260,7 +11510,8 @@ fn process_evidence_with_profile_inner(
                 prior_complete_image_entry_count,
                 requested_entry_limit,
                 requested_bitlocker_volume_index,
-            );
+            )
+            .map(|result| (result, None));
         }
         Err(error) => {
             progress::progress_error(Some(evidence.source_path.clone()));
@@ -11342,7 +11593,8 @@ fn process_evidence_with_profile_inner(
             prior_complete_image_entry_count,
             requested_entry_limit,
             requested_bitlocker_volume_index,
-        );
+        )
+        .map(|result| (result, None));
     }
 
     let mut progress_truncation_reasons = progress::active_truncation_reasons();
@@ -11588,22 +11840,25 @@ fn process_evidence_with_profile_inner(
     )?;
     tx.commit()?;
 
-    Ok(ProcessEvidenceResult {
-        job_id,
-        evidence_id: evidence.id,
-        entries_indexed,
-        attempt_entries_indexed,
-        replacement_committed,
-        canonical_generation_preserved,
-        retained_entry_count,
-        truncated: stopped_at_examiner_limit,
-        partial_artifact_coverage: processing_reported_partial_coverage,
-        completed_with_diagnostics,
-        status: status.to_string(),
-        bookmark_items_relinked,
-        truncation_reasons: progress_truncation_reasons,
-        bitlocker_generation,
-    })
+    Ok((
+        ProcessEvidenceResult {
+            job_id,
+            evidence_id: evidence.id,
+            entries_indexed,
+            attempt_entries_indexed,
+            replacement_committed,
+            canonical_generation_preserved,
+            retained_entry_count,
+            truncated: stopped_at_examiner_limit,
+            partial_artifact_coverage: processing_reported_partial_coverage,
+            completed_with_diagnostics,
+            status: status.to_string(),
+            bookmark_items_relinked,
+            truncation_reasons: progress_truncation_reasons,
+            bitlocker_generation,
+        },
+        captured_triage_manifest,
+    ))
 }
 
 /// Examiner-triggered file-type verification. Reads each indexed file's
@@ -16341,6 +16596,14 @@ fn classify_raw_hit_location(
     }
 
     for volume in volumes {
+        // Raw-search offsets are decoded-media coordinates. LVM children use
+        // an LV-logical coordinate space and deliberately reuse their parent
+        // PV start only as provenance; treating their logical length as a
+        // contiguous media range would fabricate a physical mapping. The
+        // physical LVM2 container row still classifies the complete partition.
+        if volume.lvm.is_some() {
+            continue;
+        }
         if offset >= volume.start_offset
             && volume
                 .start_offset
@@ -17986,6 +18249,12 @@ fn read_filesystem_entry_bytes_in_session_inner(
     if let Some(bytes) = read_image_ext_entry_bytes(&entry, options.offset, length)? {
         return Ok(bytes);
     };
+    if let Some(bytes) = read_image_btrfs_entry_bytes(&entry, options.offset, length)? {
+        return Ok(bytes);
+    };
+    if let Some(bytes) = read_image_xfs_entry_bytes(&entry, options.offset, length)? {
+        return Ok(bytes);
+    };
     if let Some(bytes) = read_image_fat_entry_bytes(&entry, options.offset, length)? {
         return Ok(bytes);
     };
@@ -18243,6 +18512,20 @@ pub fn filesystem_entry_disk_location(
         return Ok(unavailable_entry_disk_location(
             &entry,
             "this evidence source is not a decoded disk image",
+        ));
+    }
+
+    if entry.metadata_json["filesystem_parser"].as_str() == Some("rust-fs-btrfs") {
+        return Ok(unavailable_entry_disk_location(
+            &entry,
+            "Btrfs logical file bytes are reconstructable, but no single direct physical extent is asserted because extents may be CoW-shared, compressed, sparse, mirrored, or fragmented",
+        ));
+    }
+
+    if entry.metadata_json["filesystem_parser"].as_str() == Some("kdft-xfs") {
+        return Ok(unavailable_entry_disk_location(
+            &entry,
+            "XFS logical file bytes are reconstructable, but physical/decoded-media offsets are unavailable unless exact contiguous extent mapping is proven",
         ));
     }
 
@@ -27065,6 +27348,7 @@ fn read_content_head<R: Read>(reader: &mut R) -> io::Result<Vec<u8>> {
     reader
         .take(CONTENT_INDEX_BYTES as u64)
         .read_to_end(&mut bytes)?;
+    progress::progress_bytes_read(bytes.len() as u64);
     Ok(bytes)
 }
 
@@ -34596,6 +34880,7 @@ const IMAGE_DERIVED_GENERATION_PREDICATE: &str = r#"
         OR json_type(metadata_json, '$.archive_derived_from_entry_id') IS NOT NULL
         OR json_type(metadata_json, '$.derived_from_entry_id') IS NOT NULL
         OR json_type(metadata_json, '$.email_source_entry_id') IS NOT NULL
+        OR COALESCE(json_extract(metadata_json, '$.linux_cloud_derived'), 0) = 1
         OR json_type(metadata_json, '$.carve_generation_id') IS NOT NULL
     )
 "#;
@@ -34913,6 +35198,37 @@ fn process_image_evidence(
                         continue;
                     }
                 };
+                let btrfs_info = if detected_filesystem.is_none() {
+                    match read_btrfs_superblock_in_range(
+                        &mut *opened.reader,
+                        partition.start_offset,
+                        partition.size_bytes,
+                    ) {
+                        Ok(info) => info,
+                        Err(error) => {
+                            if error_chain_is_job_cancelled(&error) {
+                                return Err(error);
+                            }
+                            let reason =
+                                format!("Btrfs probe failed on partition {}: {error}", index + 1);
+                            progress::progress_error(Some(logical_path.clone()));
+                            progress::progress_truncated(reason);
+                            truncated = true;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let detected_filesystem =
+                    detected_filesystem.or_else(|| btrfs_info.as_ref().map(|_| "BTRFS"));
+                let lvm_discovery = if detected_filesystem.is_none() {
+                    lvm_reader::discover(&path, partition.start_offset, partition.size_bytes)?
+                } else {
+                    None
+                };
+                let detected_filesystem =
+                    detected_filesystem.or_else(|| lvm_discovery.as_ref().map(|_| "LVM2"));
                 let bitlocker_locked = detected_filesystem == Some(BITLOCKER_LOCKED_FILESYSTEM);
                 let bitlocker_inspection = if bitlocker_locked {
                     match bitlocker_inspection_at(
@@ -34975,6 +35291,8 @@ fn process_image_evidence(
                             partition.filesystem.as_deref(),
                         ));
                 let can_parse_ext = !bitlocker_locked && detected_filesystem == Some("EXT");
+                let can_parse_btrfs = !bitlocker_locked && detected_filesystem == Some("BTRFS");
+                let can_parse_xfs = !bitlocker_locked && detected_filesystem == Some("XFS");
                 let filesystem_parser = if unlock_this_partition {
                     "bitlocker-decrypt+ntfs"
                 } else if bitlocker_locked {
@@ -34985,6 +35303,12 @@ fn process_image_evidence(
                     "ntfs"
                 } else if can_parse_ext {
                     "ext4"
+                } else if can_parse_btrfs {
+                    "rust-fs-btrfs"
+                } else if can_parse_xfs {
+                    "kdft-xfs"
+                } else if detected_filesystem == Some("LVM2") {
+                    "lamlvm"
                 } else {
                     "pending"
                 };
@@ -34998,15 +35322,26 @@ fn process_image_evidence(
                     "NTFS parser attempted; parsed entries appear under /Image Analysis/Volumes"
                 } else if can_parse_ext {
                     "ext parser attempted; parsed entries appear under /Image Analysis/Volumes"
+                } else if can_parse_btrfs {
+                    "Btrfs parser attempted read-only; parsed entries and subvolumes appear under /Image Analysis/Volumes"
+                } else if can_parse_xfs {
+                    "XFS parser attempted read-only; parsed entries appear under /Image Analysis/Volumes"
+                } else if detected_filesystem == Some("LVM2") {
+                    "LVM2 container expanded read-only; supported logical filesystems appear separately under /Image Analysis/Volumes"
                 } else {
                     "pending filesystem parser"
                 };
-                let volume_entry_prefix =
-                    if unlock_this_partition || can_parse_fat || can_parse_ntfs || can_parse_ext {
-                        Some(volume_prefix.as_str())
-                    } else {
-                        None
-                    };
+                let volume_entry_prefix = if unlock_this_partition
+                    || can_parse_fat
+                    || can_parse_ntfs
+                    || can_parse_ext
+                    || can_parse_btrfs
+                    || can_parse_xfs
+                {
+                    Some(volume_prefix.as_str())
+                } else {
+                    None
+                };
                 let partition_end = partition
                     .start_offset
                     .checked_add(partition.size_bytes)
@@ -35331,66 +35666,146 @@ fn process_image_evidence(
                             }
                         }
                     }
-                } else if (can_parse_fat || can_parse_ntfs || can_parse_ext)
-                    && indexed >= max_entries
-                {
-                    truncated = true;
-                } else if !can_parse_fat
-                    && !can_parse_ntfs
-                    && !can_parse_ext
-                    && indexed < max_entries
-                {
-                    // btrfs is not yet browsable; if its superblock is present,
-                    // record the volume with parsed metadata (pending walk).
-                    match read_btrfs_superblock_in_range(
-                        &mut *opened.reader,
+                } else if can_parse_btrfs && indexed < max_entries {
+                    let info = btrfs_info.as_ref().context(
+                        "Btrfs signature was detected but its parsed superblock metadata disappeared",
+                    )?;
+                    match process_btrfs_partition_entries(
+                        conn,
+                        case_id,
+                        evidence.id,
+                        job_id,
+                        &evidence.source_path,
                         partition.start_offset,
                         partition.size_bytes,
+                        &volume_prefix,
+                        name,
+                        index + 1,
+                        info,
+                        &mut indexed,
+                        max_entries,
+                        Some(index),
+                        None,
                     ) {
-                        Ok(Some(info)) => record_btrfs_volume(
-                            conn,
-                            case_id,
-                            evidence.id,
-                            job_id,
-                            partition.start_offset,
-                            partition.size_bytes,
-                            &volume_prefix,
-                            name,
-                            index + 1,
-                            &info,
-                            &mut indexed,
-                        )?,
-                        Ok(None) => {}
+                        Ok(btrfs_truncated) => truncated |= btrfs_truncated,
                         Err(error) => {
                             if error_chain_is_job_cancelled(&error) {
                                 return Err(error);
                             }
                             let reason = format!(
-                                "optional btrfs probe failed on partition {}: {error}",
+                                "Btrfs parser stopped on partition {} before completing the volume: {error}",
                                 index + 1
                             );
                             progress::progress_error(Some(volume_prefix.clone()));
-                            progress::progress_truncated(reason.clone());
+                            progress::progress_truncated(reason);
                             truncated = true;
-                            insert_image_record(
-                                conn,
-                                case_id,
-                                evidence.id,
-                                &format!("{volume_prefix}/Parser Error.record"),
-                                "Parser Error",
-                                None,
-                                &serde_json::json!({
-                                    "artifact_kind": "filesystem_parser_error",
-                                    "filesystem_parser": "btrfs-probe",
-                                    "partition_index": index + 1,
-                                    "error": error.to_string(),
-                                    "partial_coverage": true,
-                                }),
-                                job_id,
-                            )?;
-                            indexed += 1;
+                            if indexed < max_entries {
+                                insert_image_record(
+                                    conn,
+                                    case_id,
+                                    evidence.id,
+                                    &format!("{volume_prefix}/Parser Error.record"),
+                                    "Parser Error",
+                                    None,
+                                    &serde_json::json!({
+                                        "artifact_kind": "filesystem_parser_error",
+                                        "filesystem_parser": "rust-fs-btrfs",
+                                        "partition_index": index + 1,
+                                        "error": error.to_string(),
+                                        "signature_confirmed": true,
+                                        "partial_coverage": true,
+                                    }),
+                                    job_id,
+                                )?;
+                                indexed += 1;
+                            }
                         }
                     }
+                } else if can_parse_xfs && indexed < max_entries {
+                    match process_xfs_partition_entries(
+                        conn,
+                        case_id,
+                        evidence.id,
+                        job_id,
+                        &evidence.source_path,
+                        partition.start_offset,
+                        partition.size_bytes,
+                        &volume_prefix,
+                        name,
+                        index + 1,
+                        &mut indexed,
+                        max_entries,
+                        Some(index),
+                        None,
+                    ) {
+                        Ok(xfs_truncated) => truncated |= xfs_truncated,
+                        Err(error) => {
+                            if error_chain_is_job_cancelled(&error) {
+                                return Err(error);
+                            }
+                            let reason = format!(
+                                "XFS parser stopped on partition {} before completing the volume: {error}",
+                                index + 1
+                            );
+                            progress::progress_error(Some(volume_prefix.clone()));
+                            progress::progress_truncated(reason);
+                            truncated = true;
+                            if indexed < max_entries {
+                                insert_image_record(
+                                    conn,
+                                    case_id,
+                                    evidence.id,
+                                    &format!("{volume_prefix}/Parser Error.record"),
+                                    "Parser Error",
+                                    None,
+                                    &serde_json::json!({
+                                        "artifact_kind": "filesystem_parser_error",
+                                        "filesystem_parser": "kdft-xfs",
+                                        "partition_index": index + 1,
+                                        "error": error.to_string(),
+                                        "signature_confirmed": true,
+                                        "partial_coverage": true,
+                                    }),
+                                    job_id,
+                                )?;
+                                indexed += 1;
+                            }
+                        }
+                    }
+                } else if (can_parse_fat
+                    || can_parse_ntfs
+                    || can_parse_ext
+                    || can_parse_btrfs
+                    || can_parse_xfs)
+                    && indexed >= max_entries
+                {
+                    truncated = true;
+                } else if let Some(discovery) = lvm_discovery.as_ref() {
+                    if indexed < max_entries {
+                        truncated |= process_lvm_logical_volumes(
+                            conn,
+                            case_id,
+                            evidence.id,
+                            job_id,
+                            &path,
+                            index + 1,
+                            partition.start_offset,
+                            partition.size_bytes,
+                            discovery,
+                            &mut indexed,
+                            max_entries,
+                        )?;
+                    } else {
+                        truncated = true;
+                    }
+                } else if !can_parse_fat
+                    && !can_parse_ntfs
+                    && !can_parse_ext
+                    && !can_parse_btrfs
+                    && !can_parse_xfs
+                    && indexed < max_entries
+                {
+                    // Unknown filesystem: retain only the partition record.
                 }
             }
 
@@ -35418,7 +35833,9 @@ fn process_image_evidence(
             // fallback has already walked it, so scanning every sector inside
             // that NTFS/FAT/ext/btrfs volume would only rediscover signatures
             // embedded in ordinary file data as false lost partitions.
-            if indexed < max_entries && (!layout.partitions.is_empty() || !whole_volume_recognized)
+            if !processing_profile().targeted_triage
+                && indexed < max_entries
+                && (!layout.partitions.is_empty() || !whole_volume_recognized)
             {
                 progress::check_cancellation()?;
                 let declared: Vec<(u64, u64)> = layout
@@ -35499,7 +35916,10 @@ fn process_image_evidence(
             } else {
                 truncated = true;
             }
-            if indexed < max_entries && !whole_volume_recognized {
+            if !processing_profile().targeted_triage
+                && indexed < max_entries
+                && !whole_volume_recognized
+            {
                 progress::check_cancellation()?;
                 // No partition table at all (e.g. wiped/zeroed sector 0):
                 // sweep the whole disk for orphaned boot sectors. Offset 0 was
@@ -35543,7 +35963,15 @@ fn process_image_evidence(
         );
     }
 
-    if !truncated {
+    if processing_profile().targeted_triage {
+        truncated = true;
+        progress::progress_truncated(
+            "incident-response triage indexed only allocated high-value Windows/Linux/AWS paths; deleted-space, whole-MFT reconciliation, and lost-partition scanning require Full Forensic"
+                .to_string(),
+        );
+    }
+
+    if !truncated && !processing_profile().targeted_triage {
         progress::check_cancellation()?;
         delete_stale_image_inventory_rows(conn, case_id, evidence.id)?;
     }
@@ -35829,6 +36257,25 @@ pub struct LiveVolume {
     pub browsable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bitlocker: Option<LiveBitLockerInfo>,
+    /// Present only for a logical volume expanded from an LVM2 physical
+    /// volume. `start_offset` then identifies the parent PV container; file
+    /// and filesystem offsets remain LV-logical unless an extent mapping is
+    /// explicitly resolved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lvm: Option<LiveLvmInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveLvmInfo {
+    pub parent_partition_start_offset: u64,
+    pub parent_partition_size_bytes: u64,
+    pub volume_group_name: String,
+    pub physical_volume_name: String,
+    pub logical_volume_name: String,
+    pub logical_volume_id: String,
+    pub reader_supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -36102,6 +36549,7 @@ fn is_false(value: &bool) -> bool {
 pub fn list_image_volumes(image_path: &Path) -> Result<Vec<LiveVolume>> {
     let mut opened = open_disk_image(image_path)?;
     let mut volumes = Vec::new();
+    let mut lvm_logical_volumes = Vec::new();
     if let Ok(report) = disk_forensic::analyse_disk(&mut opened.reader, opened.decoded_size) {
         let scheme = format!("{:?}", report.scheme());
         let layout = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -36126,13 +36574,24 @@ pub fn list_image_volumes(image_path: &Path) -> Result<Vec<LiveVolume>> {
             layout.physical_sector_size,
             &partition_geometry,
         )?;
-        for partition in &layout.partitions {
-            let filesystem = live_volume_filesystem(
+        for (partition_index, partition) in layout.partitions.iter().enumerate() {
+            let mut filesystem = live_volume_filesystem(
                 &mut *opened.reader,
                 partition.start_offset,
                 partition.size_bytes,
             )?;
-            let browsable = matches!(filesystem.as_str(), "NTFS" | "FAT" | "EXT");
+            let lvm_discovery = if filesystem == "unknown" {
+                lvm_reader::discover(image_path, partition.start_offset, partition.size_bytes)?
+            } else {
+                None
+            };
+            if lvm_discovery.is_some() {
+                filesystem = "LVM2".to_string();
+            }
+            let browsable = matches!(
+                filesystem.as_str(),
+                "NTFS" | "FAT" | "EXT" | "BTRFS" | "XFS"
+            );
             let bitlocker = if filesystem == BITLOCKER_LOCKED_FILESYSTEM {
                 Some(live_bitlocker_info_at(
                     &mut *opened.reader,
@@ -36150,10 +36609,10 @@ pub fn list_image_volumes(image_path: &Path) -> Result<Vec<LiveVolume>> {
             volumes.push(LiveVolume {
                 index: volumes.len(),
                 volume_index_zero_based: volumes.len(),
-                partition_number_one_based: Some(volumes.len() + 1),
+                partition_number_one_based: Some(partition_index + 1),
                 name: format!(
                     "{:03}-{}",
-                    volumes.len() + 1,
+                    partition_index + 1,
                     sanitize_logical_segment(label)
                 ),
                 filesystem,
@@ -36161,13 +36620,64 @@ pub fn list_image_volumes(image_path: &Path) -> Result<Vec<LiveVolume>> {
                 size_bytes: partition.size_bytes,
                 browsable,
                 bitlocker,
+                lvm: None,
+            });
+            if let Some(discovery) = lvm_discovery {
+                for logical in discovery.logical_volumes {
+                    lvm_logical_volumes.push((
+                        partition_index + 1,
+                        partition.start_offset,
+                        partition.size_bytes,
+                        logical,
+                    ));
+                }
+            }
+        }
+        // Append nested volumes after every physical partition so the
+        // long-standing physical volume indices remain stable. This matters
+        // to NTFS code paths that address the partition-table entry by index.
+        for (partition_number, parent_start, parent_size, logical) in lvm_logical_volumes {
+            let browsable = logical.reader_supported
+                && matches!(
+                    logical.filesystem.as_str(),
+                    "NTFS" | "FAT" | "EXT" | "BTRFS" | "XFS"
+                );
+            let name = format!(
+                "{:03}-lvm-{}-{}",
+                partition_number,
+                sanitize_logical_segment(&logical.volume_group_name),
+                sanitize_logical_segment(&logical.logical_volume_name)
+            );
+            volumes.push(LiveVolume {
+                index: volumes.len(),
+                volume_index_zero_based: volumes.len(),
+                partition_number_one_based: Some(partition_number),
+                name,
+                filesystem: logical.filesystem,
+                start_offset: parent_start,
+                size_bytes: logical.size_bytes,
+                browsable,
+                bitlocker: None,
+                lvm: Some(LiveLvmInfo {
+                    parent_partition_start_offset: parent_start,
+                    parent_partition_size_bytes: parent_size,
+                    volume_group_name: logical.volume_group_name,
+                    physical_volume_name: logical.physical_volume_name,
+                    logical_volume_name: logical.logical_volume_name,
+                    logical_volume_id: logical.logical_volume_id,
+                    reader_supported: logical.reader_supported,
+                    warning: logical.warning,
+                }),
             });
         }
     }
     if volumes.is_empty() {
         let filesystem = live_volume_filesystem(&mut *opened.reader, 0, opened.decoded_size)?;
         if filesystem != "unknown" {
-            let browsable = matches!(filesystem.as_str(), "NTFS" | "FAT" | "EXT");
+            let browsable = matches!(
+                filesystem.as_str(),
+                "NTFS" | "FAT" | "EXT" | "BTRFS" | "XFS"
+            );
             let bitlocker = if filesystem == BITLOCKER_LOCKED_FILESYSTEM {
                 Some(live_bitlocker_info_at(
                     &mut *opened.reader,
@@ -36187,10 +36697,311 @@ pub fn list_image_volumes(image_path: &Path) -> Result<Vec<LiveVolume>> {
                 size_bytes: opened.decoded_size,
                 browsable,
                 bitlocker,
+                lvm: None,
             });
         }
     }
     Ok(volumes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_lvm_logical_volumes(
+    conn: &Connection,
+    case_id: i64,
+    evidence_id: i64,
+    job_id: i64,
+    image_path: &Path,
+    partition_number_one_based: usize,
+    parent_partition_start: u64,
+    parent_partition_size: u64,
+    discovery: &lvm_reader::LvmDiscovery,
+    indexed: &mut usize,
+    max_entries: usize,
+) -> Result<bool> {
+    let live_volumes = list_image_volumes(image_path)?;
+    let mut truncated = false;
+    for logical in &discovery.logical_volumes {
+        progress::check_cancellation()?;
+        if *indexed >= max_entries {
+            truncated = true;
+            break;
+        }
+        let live_volume = live_volumes
+            .iter()
+            .find(|volume| {
+                volume.lvm.as_ref().is_some_and(|lvm| {
+                    lvm.logical_volume_id == logical.logical_volume_id
+                        && lvm.parent_partition_start_offset == parent_partition_start
+                })
+            })
+            .with_context(|| {
+                format!(
+                    "LVM2 logical volume {}/{} disappeared during processing",
+                    logical.volume_group_name, logical.logical_volume_name
+                )
+            })?;
+        let lvm = live_volume.lvm.as_ref().context("missing LVM2 identity")?;
+        let volume_name = format!(
+            "{}/{}",
+            logical.volume_group_name, logical.logical_volume_name
+        );
+        let volume_prefix = format!(
+            "/Image Analysis/Volumes/{:03}-lvm-{}-{}",
+            partition_number_one_based,
+            sanitize_logical_segment(&logical.volume_group_name),
+            sanitize_logical_segment(&logical.logical_volume_name)
+        );
+        progress::progress_set_volume(Some(format!("LVM2 {volume_name}")));
+        progress::progress_current(volume_prefix.clone());
+
+        if logical.filesystem == "EXT" && logical.reader_supported {
+            let result = (|| -> Result<bool> {
+                let reader = lvm_reader::open_logical_volume(
+                    image_path,
+                    parent_partition_start,
+                    parent_partition_size,
+                    &logical.logical_volume_name,
+                    &logical.logical_volume_id,
+                )?;
+                let fs = open_ext4_superblock_from_reader(reader, 0, logical.size_bytes)?;
+                let context = ExtVolumeContext {
+                    partition_number_one_based,
+                    volume_index_zero_based: live_volume.volume_index_zero_based,
+                    filesystem_size_bytes: logical.size_bytes,
+                    decoded_media_base: None,
+                    lvm: Some(lvm),
+                };
+                process_ext_filesystem_entries(
+                    conn,
+                    case_id,
+                    evidence_id,
+                    job_id,
+                    &fs,
+                    &context,
+                    &volume_prefix,
+                    &volume_name,
+                    indexed,
+                    max_entries,
+                )
+            })();
+            match result {
+                Ok(partial) => truncated |= partial,
+                Err(error) => {
+                    if error_chain_is_job_cancelled(&error) {
+                        return Err(error);
+                    }
+                    truncated = true;
+                    progress::progress_error(Some(volume_prefix.clone()));
+                    progress::progress_truncated(format!(
+                        "LVM2 EXT parser stopped on {volume_name}: {error:#}"
+                    ));
+                    if *indexed < max_entries {
+                        insert_image_record(
+                            conn,
+                            case_id,
+                            evidence_id,
+                            &format!("{volume_prefix}/Parser Error.record"),
+                            "Parser Error",
+                            None,
+                            &serde_json::json!({
+                                "artifact_kind": "filesystem_parser_error",
+                                "filesystem_parser": "lamlvm+ext4",
+                                "filesystem": logical.filesystem,
+                                "volume_index_zero_based": live_volume.volume_index_zero_based,
+                                "partition_index": partition_number_one_based,
+                                "offset_coordinate_system": "lvm_logical_volume_bytes",
+                                "lvm": lvm,
+                                "error": format!("{error:#}"),
+                            }),
+                            job_id,
+                        )?;
+                        *indexed += 1;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if logical.filesystem == "BTRFS" && logical.reader_supported {
+            let result = (|| -> Result<bool> {
+                let mut reader = lvm_reader::open_logical_volume(
+                    image_path,
+                    parent_partition_start,
+                    parent_partition_size,
+                    &logical.logical_volume_name,
+                    &logical.logical_volume_id,
+                )?;
+                let info = read_btrfs_superblock(&mut reader, 0)?.with_context(|| {
+                    format!("Btrfs superblock disappeared from LVM2 volume {volume_name}")
+                })?;
+                process_btrfs_partition_entries(
+                    conn,
+                    case_id,
+                    evidence_id,
+                    job_id,
+                    &image_path.to_string_lossy(),
+                    parent_partition_start,
+                    logical.size_bytes,
+                    &volume_prefix,
+                    &volume_name,
+                    partition_number_one_based,
+                    &info,
+                    indexed,
+                    max_entries,
+                    Some(live_volume.volume_index_zero_based),
+                    Some(lvm),
+                )
+            })();
+            match result {
+                Ok(partial) => truncated |= partial,
+                Err(error) => {
+                    if error_chain_is_job_cancelled(&error) {
+                        return Err(error);
+                    }
+                    truncated = true;
+                    progress::progress_error(Some(volume_prefix.clone()));
+                    progress::progress_truncated(format!(
+                        "LVM2 Btrfs parser stopped on {volume_name}: {error:#}"
+                    ));
+                    if *indexed < max_entries {
+                        insert_image_record(
+                            conn,
+                            case_id,
+                            evidence_id,
+                            &format!("{volume_prefix}/Parser Error.record"),
+                            "Parser Error",
+                            None,
+                            &serde_json::json!({
+                                "artifact_kind": "filesystem_parser_error",
+                                "filesystem_parser": "lamlvm+rust-fs-btrfs",
+                                "filesystem": logical.filesystem,
+                                "volume_index_zero_based": live_volume.volume_index_zero_based,
+                                "partition_index": partition_number_one_based,
+                                "offset_coordinate_system": "lvm_logical_volume_bytes",
+                                "lvm": lvm,
+                                "error": format!("{error:#}"),
+                            }),
+                            job_id,
+                        )?;
+                        *indexed += 1;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if logical.filesystem == "XFS" && logical.reader_supported {
+            let result = process_xfs_partition_entries(
+                conn,
+                case_id,
+                evidence_id,
+                job_id,
+                &image_path.to_string_lossy(),
+                parent_partition_start,
+                logical.size_bytes,
+                &volume_prefix,
+                &volume_name,
+                partition_number_one_based,
+                indexed,
+                max_entries,
+                Some(live_volume.volume_index_zero_based),
+                Some(lvm),
+            );
+            match result {
+                Ok(partial) => truncated |= partial,
+                Err(error) => {
+                    if error_chain_is_job_cancelled(&error) {
+                        return Err(error);
+                    }
+                    truncated = true;
+                    progress::progress_error(Some(volume_prefix.clone()));
+                    progress::progress_truncated(format!(
+                        "LVM2 XFS parser stopped on {volume_name}: {error:#}"
+                    ));
+                    if *indexed < max_entries {
+                        insert_image_record(
+                            conn,
+                            case_id,
+                            evidence_id,
+                            &format!("{volume_prefix}/Parser Error.record"),
+                            "Parser Error",
+                            None,
+                            &serde_json::json!({
+                                "artifact_kind": "filesystem_parser_error",
+                                "filesystem_parser": "lamlvm+kdft-xfs",
+                                "filesystem": logical.filesystem,
+                                "volume_index_zero_based": live_volume.volume_index_zero_based,
+                                "partition_index": partition_number_one_based,
+                                "offset_coordinate_system": "lvm_logical_volume_bytes",
+                                "lvm": lvm,
+                                "error": format!("{error:#}"),
+                            }),
+                            job_id,
+                        )?;
+                        *indexed += 1;
+                    }
+                }
+            }
+            continue;
+        }
+
+        let supported_but_not_indexed = matches!(logical.filesystem.as_str(), "NTFS" | "FAT");
+        if supported_but_not_indexed {
+            truncated = true;
+            progress::progress_truncated(format!(
+                "{} logical volume {volume_name} is available for live read-only browsing but its indexed processing adapter is not yet enabled",
+                logical.filesystem
+            ));
+        }
+        let entry_kind = if logical.filesystem == "SWAP" {
+            "special"
+        } else {
+            "directory"
+        };
+        upsert_filesystem_entry(
+            conn,
+            case_id,
+            evidence_id,
+            &volume_prefix,
+            &volume_name,
+            entry_kind,
+            Some(i64::try_from(logical.size_bytes).unwrap_or(i64::MAX)),
+            &categorized_metadata_json(
+                serde_json::json!({
+                    "artifact_kind": "filesystem_volume",
+                    "filesystem_parser": "lamlvm",
+                    "filesystem": logical.filesystem,
+                    "filesystem_browsing_status": if logical.reader_supported {
+                        if logical.filesystem == "SWAP" {
+                            "Linux swap logical volume identified; not a browsable filesystem"
+                        } else if supported_but_not_indexed {
+                            "read-only live browsing enabled; indexed processing adapter pending"
+                        } else {
+                            "logical volume identified; filesystem is not currently browsable"
+                        }
+                    } else {
+                        "logical volume mapping is unsupported by the read-only LVM2 reader"
+                    },
+                    "volume_index_zero_based": live_volume.volume_index_zero_based,
+                    "partition_index": partition_number_one_based,
+                    "partition_start_offset": serde_json::Value::Null,
+                    "partition_size_bytes": logical.size_bytes,
+                    "parent_partition_start_offset": parent_partition_start,
+                    "parent_partition_size_bytes": parent_partition_size,
+                    "offset_coordinate_system": "lvm_logical_volume_bytes",
+                    "lvm": lvm,
+                    "warning": logical.warning,
+                    "read_only": true,
+                }),
+                &volume_prefix,
+                &volume_name,
+                entry_kind,
+            ),
+            job_id,
+        )?;
+        *indexed += 1;
+    }
+    Ok(truncated)
 }
 
 fn live_volume_filesystem(
@@ -36370,6 +37181,63 @@ fn sort_live_entries(entries: &mut [LiveEntry]) {
     });
 }
 
+fn open_live_volume_reader(
+    image_path: &Path,
+    volume: &LiveVolume,
+) -> Result<Box<dyn disk_forensic::container::ReadSeek>> {
+    if let Some(lvm) = &volume.lvm {
+        return lvm_reader::open_logical_volume(
+            image_path,
+            lvm.parent_partition_start_offset,
+            lvm.parent_partition_size_bytes,
+            &lvm.logical_volume_name,
+            &lvm.logical_volume_id,
+        );
+    }
+    let opened = open_disk_image(image_path)?;
+    validate_partition_range(
+        opened.decoded_size,
+        volume.start_offset,
+        volume.size_bytes,
+        "live volume",
+    )?;
+    Ok(Box::new(OwnedPartitionSlice::new(
+        opened.reader,
+        volume.start_offset,
+        volume.size_bytes,
+    )))
+}
+
+/// `fatfs` uses one combined read/write trait even when KDFT only reads. This
+/// adapter supplies an explicit fail-closed write implementation without ever
+/// granting the underlying evidence reader a write capability.
+struct ReadOnlyFatReader<T>(T);
+
+impl<T: Read> Read for ReadOnlyFatReader<T> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+impl<T: Seek> Seek for ReadOnlyFatReader<T> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.0.seek(position)
+    }
+}
+
+impl<T> Write for ReadOnlyFatReader<T> {
+    fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "forensic evidence is read-only",
+        ))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Lists a bounded page of immediate children of one directory in one volume, read live from
 /// the image. Never loads all entries or reloads earlier pages.
 pub fn list_image_directory_page(
@@ -36384,6 +37252,63 @@ pub fn list_image_directory_page(
         .get(volume_index)
         .with_context(|| format!("volume index {volume_index} out of range"))?;
     let relative = dir_path.trim_matches('/');
+    if volume.lvm.is_some() {
+        return match volume.filesystem.as_str() {
+            "NTFS" => {
+                let mut reader = open_live_volume_reader(image_path, volume)?;
+                let mut all = list_ntfs_directory_from_reader(&mut reader, relative, None)?;
+                sort_live_entries(&mut all);
+                let total = all.len();
+                let start = offset.min(total);
+                let end = start.saturating_add(limit).min(total);
+                Ok((all.drain(start..end).collect(), total, end < total))
+            }
+            "FAT" => {
+                let reader = open_live_volume_reader(image_path, volume)?;
+                list_fat_directory_page_from_reader(
+                    ReadOnlyFatReader(reader),
+                    relative,
+                    offset,
+                    limit,
+                )
+            }
+            "EXT" => {
+                let reader = open_live_volume_reader(image_path, volume)?;
+                let fs = open_ext4_superblock_from_reader(reader, 0, volume.size_bytes)?;
+                list_ext_directory_page_from_fs(
+                    &fs,
+                    volume.size_bytes,
+                    None,
+                    relative,
+                    offset,
+                    limit,
+                )
+            }
+            "BTRFS" => {
+                let lvm = volume.lvm.as_ref().context("missing LVM2 identity")?;
+                list_btrfs_lvm_directory_page(
+                    image_path,
+                    lvm,
+                    volume.size_bytes,
+                    relative,
+                    offset,
+                    limit,
+                )
+            }
+            "XFS" => {
+                let lvm = volume.lvm.as_ref().context("missing LVM2 identity")?;
+                list_xfs_lvm_directory_page(
+                    image_path,
+                    lvm,
+                    volume.size_bytes,
+                    relative,
+                    offset,
+                    limit,
+                )
+            }
+            other => bail!("live browsing is not supported for {other} LVM2 logical volumes"),
+        };
+    }
     match volume.filesystem.as_str() {
         "NTFS" => {
             let browse_options = ntfs_forensic::NtfsForensicBrowseOptions { limit, offset };
@@ -36435,8 +37360,166 @@ pub fn list_image_directory_page(
             offset,
             limit,
         ),
+        "BTRFS" => list_btrfs_directory_page(
+            image_path,
+            volume.start_offset,
+            volume.size_bytes,
+            relative,
+            offset,
+            limit,
+        ),
+        "XFS" => list_xfs_directory_page(
+            image_path,
+            volume.start_offset,
+            volume.size_bytes,
+            relative,
+            offset,
+            limit,
+        ),
         other => bail!("live browsing is not supported for {other} volumes"),
     }
+}
+
+fn list_btrfs_lvm_directory_page(
+    image_path: &Path,
+    lvm: &LiveLvmInfo,
+    logical_volume_size: u64,
+    relative: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<LiveEntry>, usize, bool)> {
+    let filesystem = btrfs_reader::BtrfsReader::open_lvm(
+        image_path,
+        lvm.parent_partition_start_offset,
+        lvm.parent_partition_size_bytes,
+        &lvm.logical_volume_name,
+        &lvm.logical_volume_id,
+        logical_volume_size,
+    )?;
+    btrfs_directory_page(&filesystem, relative, offset, limit)
+}
+
+fn list_btrfs_directory_page(
+    image_path: &Path,
+    start_offset: u64,
+    size_bytes: u64,
+    relative: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<LiveEntry>, usize, bool)> {
+    let filesystem = btrfs_reader::BtrfsReader::open(image_path, start_offset, size_bytes)?;
+    btrfs_directory_page(&filesystem, relative, offset, limit)
+}
+
+fn btrfs_directory_page(
+    filesystem: &btrfs_reader::BtrfsReader,
+    relative: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<LiveEntry>, usize, bool)> {
+    let entries = filesystem.list_directory(relative.as_bytes())?;
+    let total = entries.len();
+    let start = offset.min(total);
+    let end = start.saturating_add(limit).min(total);
+    let page = entries[start..end]
+        .iter()
+        .map(|entry| LiveEntry {
+            name: entry.name(),
+            is_dir: entry.is_dir(),
+            size_bytes: (!entry.is_dir())
+                .then(|| i64::try_from(entry.inode.size).unwrap_or(i64::MAX)),
+            created_utc: entry.created_utc(),
+            modified_utc: entry.modified_utc(),
+            accessed_utc: entry.accessed_utc(),
+            ntfs_file_record_number: None,
+            mft_record_logical_offset: None,
+            mft_record_physical_offset: None,
+            file_data_logical_offset: None,
+            file_data_physical_offset: None,
+            file_data_file_offset: None,
+            file_data_contiguous_bytes: None,
+            physical_offset_basis: Some(
+                "Btrfs logical file bytes; physical extents may be CoW-shared, compressed, or fragmented"
+                    .to_string(),
+            ),
+            file_data_direct_logical_mapping: Some(false),
+            offset_coordinate_system: Some("logical_file_bytes".to_string()),
+            ntfs_mft_record_modification_time_utc: None,
+            symlink: entry.is_symlink(),
+        })
+        .collect();
+    Ok((page, total, end < total))
+}
+
+fn list_xfs_lvm_directory_page(
+    image_path: &Path,
+    lvm: &LiveLvmInfo,
+    logical_volume_size: u64,
+    relative: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<LiveEntry>, usize, bool)> {
+    let mut filesystem = xfs_reader::XfsReader::open_lvm(
+        image_path,
+        lvm.parent_partition_start_offset,
+        lvm.parent_partition_size_bytes,
+        &lvm.logical_volume_name,
+        &lvm.logical_volume_id,
+        logical_volume_size,
+    )?;
+    xfs_directory_page(&mut filesystem, relative, offset, limit)
+}
+
+fn list_xfs_directory_page(
+    image_path: &Path,
+    start_offset: u64,
+    size_bytes: u64,
+    relative: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<LiveEntry>, usize, bool)> {
+    let mut filesystem = xfs_reader::XfsReader::open(image_path, start_offset, size_bytes)?;
+    xfs_directory_page(&mut filesystem, relative, offset, limit)
+}
+
+fn xfs_directory_page(
+    filesystem: &mut xfs_reader::XfsReader,
+    relative: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<LiveEntry>, usize, bool)> {
+    let entries = filesystem.list_directory(relative.as_bytes())?;
+    let total = entries.len();
+    let start = offset.min(total);
+    let end = start.saturating_add(limit).min(total);
+    let page = entries[start..end]
+        .iter()
+        .map(|entry| LiveEntry {
+            name: entry.name(),
+            is_dir: entry.is_dir(),
+            size_bytes: (!entry.is_dir())
+                .then(|| i64::try_from(entry.inode.size).unwrap_or(i64::MAX)),
+            created_utc: entry.inode.crtime_utc.clone(),
+            modified_utc: entry.inode.mtime_utc.clone(),
+            accessed_utc: entry.inode.atime_utc.clone(),
+            ntfs_file_record_number: None,
+            mft_record_logical_offset: None,
+            mft_record_physical_offset: None,
+            file_data_logical_offset: None,
+            file_data_physical_offset: None,
+            file_data_file_offset: None,
+            file_data_contiguous_bytes: None,
+            physical_offset_basis: Some(
+                "XFS logical file bytes; physical/decoded-media offsets are unavailable unless exact contiguous extent mapping is proven"
+                    .to_string(),
+            ),
+            file_data_direct_logical_mapping: Some(false),
+            offset_coordinate_system: Some("logical_file_bytes".to_string()),
+            ntfs_mft_record_modification_time_utc: None,
+            symlink: entry.is_symlink(),
+        })
+        .collect();
+    Ok((page, total, end < total))
 }
 
 /// Lists the immediate children of one directory in one volume, read live from
@@ -36673,8 +37756,18 @@ pub fn list_fat_directory_page(
 ) -> Result<(Vec<LiveEntry>, usize, bool)> {
     let mut opened = open_disk_image(image_path)?;
     let slice = PartitionSlice::new(&mut *opened.reader, start_offset, size_bytes);
-    let fs = fatfs::FileSystem::new(slice, fatfs::FsOptions::new())
-        .with_context(|| format!("opening FAT volume at offset {start_offset}"))?;
+    list_fat_directory_page_from_reader(slice, relative, offset, limit)
+        .with_context(|| format!("opening FAT volume at offset {start_offset}"))
+}
+
+fn list_fat_directory_page_from_reader<T: Read + Write + Seek>(
+    reader: T,
+    relative: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<LiveEntry>, usize, bool)> {
+    let fs =
+        fatfs::FileSystem::new(reader, fatfs::FsOptions::new()).context("opening FAT volume")?;
     let root = fs.root_dir();
     let dir = if relative.is_empty() {
         root
@@ -36781,6 +37874,17 @@ pub fn list_ext_directory_page(
     limit: usize,
 ) -> Result<(Vec<LiveEntry>, usize, bool)> {
     let fs = open_ext4_superblock_bounded(image_path, start_offset, size_bytes)?;
+    list_ext_directory_page_from_fs(&fs, size_bytes, Some(start_offset), relative, offset, limit)
+}
+
+fn list_ext_directory_page_from_fs(
+    fs: &ext4::SuperBlock<Ext4ImageReader>,
+    filesystem_size: u64,
+    decoded_media_base: Option<u64>,
+    relative: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<LiveEntry>, usize, bool)> {
     let path = if relative.is_empty() {
         "/".to_string()
     } else {
@@ -36806,8 +37910,10 @@ pub fn list_ext_directory_page(
             Ok(inode) => inode,
             Err(_) => continue,
         };
-        let data_location =
-            bounded_ext_data_location(fs.first_data_location(&inode).ok().flatten(), size_bytes);
+        let data_location = bounded_ext_data_location(
+            fs.first_data_location(&inode).ok().flatten(),
+            filesystem_size,
+        );
         let stat = &inode.stat;
         let is_dir = matches!(stat.extracted_type, ext4::FileType::Directory);
         let size_bytes_val = i64::try_from(stat.size).unwrap_or(i64::MAX);
@@ -36826,23 +37932,34 @@ pub fn list_ext_directory_page(
             mft_record_logical_offset: None,
             mft_record_physical_offset: None,
             file_data_logical_offset: data_location.map(|loc| loc.filesystem_offset),
-            file_data_physical_offset: data_location
-                .and_then(|loc| start_offset.checked_add(loc.filesystem_offset)),
+            file_data_physical_offset: data_location.and_then(|loc| {
+                decoded_media_base.and_then(|base| base.checked_add(loc.filesystem_offset))
+            }),
             file_data_file_offset: data_location.map(|loc| loc.file_offset),
             file_data_contiguous_bytes: data_location.map(|loc| loc.contiguous_bytes),
-            physical_offset_basis: data_location.map(|loc| match loc.storage {
-                ext4::DataLocationStorage::Extent => "ext first allocated extent".to_string(),
-                ext4::DataLocationStorage::LegacyBlock => {
-                    "ext legacy direct/indirect block mapping".to_string()
+            physical_offset_basis: data_location.map(|loc| {
+                if decoded_media_base.is_none() {
+                    return "ext filesystem offset inside an LVM2 logical volume; physical extent not resolved"
+                        .to_string();
                 }
-                ext4::DataLocationStorage::InlineSymlink => {
-                    "ext inline symlink target in inode record".to_string()
+                match loc.storage {
+                    ext4::DataLocationStorage::Extent => "ext first allocated extent".to_string(),
+                    ext4::DataLocationStorage::LegacyBlock => {
+                        "ext legacy direct/indirect block mapping".to_string()
+                    }
+                    ext4::DataLocationStorage::InlineSymlink => {
+                        "ext inline symlink target in inode record".to_string()
+                    }
                 }
             }),
-            file_data_direct_logical_mapping: data_location.map(|_| true),
-            offset_coordinate_system: data_location
-                .and_then(|loc| start_offset.checked_add(loc.filesystem_offset))
-                .map(|_| "decoded_media_byte_stream".to_string()),
+            file_data_direct_logical_mapping: data_location.map(|_| decoded_media_base.is_some()),
+            offset_coordinate_system: data_location.map(|_| {
+                if decoded_media_base.is_some() {
+                    "decoded_media_byte_stream".to_string()
+                } else {
+                    "lvm_logical_volume_bytes".to_string()
+                }
+            }),
             ntfs_mft_record_modification_time_utc: None,
             symlink: matches!(stat.extracted_type, ext4::FileType::SymbolicLink),
         });
@@ -36933,9 +38050,12 @@ fn read_local_live_evidence(case_path: &Path, evidence_id: i64) -> Result<LocalL
         )
         .optional()?
         .with_context(|| format!("evidence {evidence_id} not found"))?;
-    if source.source_kind != "folder" && source.source_kind != "file" {
+    if source.source_kind != "folder"
+        && source.source_kind != "file"
+        && source.source_kind != "collected_triage"
+    {
         bail!(
-            "local live browsing supports folder/file evidence, not {}",
+            "local live browsing supports folder/file/collected_triage evidence, not {}",
             source.source_kind
         );
     }
@@ -37038,7 +38158,7 @@ fn resolve_local_live_file_path(
     relative_path: &str,
 ) -> Result<PathBuf> {
     match source.source_kind.as_str() {
-        "folder" => {
+        "folder" | "collected_triage" => {
             let (_root, path) = resolve_local_folder_path(&source.source_path, relative_path)?;
             Ok(path)
         }
@@ -37344,8 +38464,15 @@ pub fn read_image_directory_bytes(
     let relative = file_path.trim_matches('/');
     match volume.filesystem.as_str() {
         "EXT" => {
-            let fs =
-                open_ext4_superblock_bounded(image_path, volume.start_offset, volume.size_bytes)?;
+            let fs = if volume.lvm.is_some() {
+                open_ext4_superblock_from_reader(
+                    open_live_volume_reader(image_path, volume)?,
+                    0,
+                    volume.size_bytes,
+                )?
+            } else {
+                open_ext4_superblock_bounded(image_path, volume.start_offset, volume.size_bytes)?
+            };
             let data = ext4_read_file_bytes(&fs, &format!("/{relative}"))?;
             let total = data.len() as u64;
             let start = (offset as usize).min(data.len());
@@ -37353,10 +38480,8 @@ pub fn read_image_directory_bytes(
             Ok((data[start..end].to_vec(), total))
         }
         "FAT" => {
-            let mut opened = open_disk_image(image_path)?;
-            let slice =
-                PartitionSlice::new(&mut *opened.reader, volume.start_offset, volume.size_bytes);
-            let fs = fatfs::FileSystem::new(slice, fatfs::FsOptions::new())
+            let reader = open_live_volume_reader(image_path, volume)?;
+            let fs = fatfs::FileSystem::new(ReadOnlyFatReader(reader), fatfs::FsOptions::new())
                 .context("opening FAT volume")?;
             let mut file = fs
                 .root_dir()
@@ -37379,41 +38504,38 @@ pub fn read_image_directory_bytes(
             Ok((buffer, total))
         }
         "NTFS" => {
-            let mut opened = open_disk_image(image_path)?;
-            let mut slice =
-                PartitionSlice::new(&mut *opened.reader, volume.start_offset, volume.size_bytes);
-            let ntfs = ntfs::Ntfs::new(&mut slice).context("opening NTFS volume")?;
-            let mut record = ntfs
-                .root_directory(&mut slice)
-                .context("opening NTFS root directory")?
-                .file_record_number();
-            let components: Vec<&str> = relative.split('/').filter(|v| !v.is_empty()).collect();
-            let Some((file_name, dir_components)) = components.split_last() else {
-                bail!("no file path given");
+            let mut reader = open_live_volume_reader(image_path, volume)?;
+            read_ntfs_path_bytes_from_reader(&mut reader, relative, offset, length)
+        }
+        "BTRFS" => {
+            let filesystem = if let Some(lvm) = &volume.lvm {
+                btrfs_reader::BtrfsReader::open_lvm(
+                    image_path,
+                    lvm.parent_partition_start_offset,
+                    lvm.parent_partition_size_bytes,
+                    &lvm.logical_volume_name,
+                    &lvm.logical_volume_id,
+                    volume.size_bytes,
+                )?
+            } else {
+                btrfs_reader::BtrfsReader::open(image_path, volume.start_offset, volume.size_bytes)?
             };
-            for component in dir_components {
-                let children = collect_ntfs_dir_children(&ntfs, &mut slice, record)?.children;
-                let child = children
-                    .iter()
-                    .find(|child| child.is_directory && child.name.eq_ignore_ascii_case(component))
-                    .with_context(|| format!("directory not found: {component}"))?;
-                record = child.file_record_number;
-            }
-            let children = collect_ntfs_dir_children(&ntfs, &mut slice, record)?.children;
-            let target = children
-                .iter()
-                .find(|child| !child.is_directory && child.name.eq_ignore_ascii_case(file_name))
-                .with_context(|| format!("file not found: {file_name}"))?;
-            let total = target.size_bytes;
-            let bytes = read_ntfs_file_record_bytes(
-                &ntfs,
-                &mut slice,
-                target.file_record_number,
-                offset.saturating_add(length as u64) as usize,
-            )?;
-            let start = (offset as usize).min(bytes.len());
-            let end = start.saturating_add(length).min(bytes.len());
-            Ok((bytes[start..end].to_vec(), total))
+            filesystem.read_file_range(relative.as_bytes(), offset, length)
+        }
+        "XFS" => {
+            let mut filesystem = if let Some(lvm) = &volume.lvm {
+                xfs_reader::XfsReader::open_lvm(
+                    image_path,
+                    lvm.parent_partition_start_offset,
+                    lvm.parent_partition_size_bytes,
+                    &lvm.logical_volume_name,
+                    &lvm.logical_volume_id,
+                    volume.size_bytes,
+                )?
+            } else {
+                xfs_reader::XfsReader::open(image_path, volume.start_offset, volume.size_bytes)?
+            };
+            filesystem.read_file_range(relative.as_bytes(), offset, length)
         }
         other => bail!("live byte reading is not supported for {other} volumes"),
     }
@@ -38431,8 +39553,8 @@ pub fn export_local_tree(
     max_files: Option<usize>,
 ) -> Result<LiveTreeExportResult> {
     let source = read_local_live_evidence(case_path, evidence_id)?;
-    if source.source_kind != "folder" {
-        bail!("recursive live export is only available for folder evidence");
+    if !matches!(source.source_kind.as_str(), "folder" | "collected_triage") {
+        bail!("recursive live export is only available for folder or collected_triage evidence");
     }
     let (root, start) = resolve_local_folder_path(&source.source_path, dir_path)?;
     let metadata = fs::symlink_metadata(&start)
@@ -38940,6 +40062,145 @@ pub fn list_image_tree_files(
                 }
             }
         }
+        "BTRFS" => {
+            let filesystem = btrfs_reader::BtrfsReader::open(
+                image_path,
+                volume.start_offset,
+                volume.size_bytes,
+            )?;
+            let start = if relative.is_empty() {
+                b"/".to_vec()
+            } else {
+                format!("/{relative}").into_bytes()
+            };
+            let mut stack: Vec<(Vec<u8>, Vec<String>)> = vec![(start.clone(), Vec::new())];
+            let mut seen_directories = HashSet::new();
+            seen_directories.insert(start);
+            while let Some((btrfs_path, rel_parts)) = stack.pop() {
+                if !sink.file_budget_left() {
+                    sink.mark_file_limit_reached();
+                    break;
+                }
+                sink.dirs += 1;
+                let children = match filesystem.list_directory(&btrfs_path) {
+                    Ok(children) => children,
+                    Err(err) => {
+                        sink.skip(format!("{}: {err:#}", String::from_utf8_lossy(&btrfs_path)));
+                        continue;
+                    }
+                };
+                for child in children {
+                    if !sink.file_budget_left() {
+                        sink.mark_file_limit_reached();
+                        break;
+                    }
+                    let name = child.name();
+                    let mut child_rel = rel_parts.clone();
+                    child_rel.push(name);
+                    let child_note = String::from_utf8_lossy(&child.absolute_path_bytes);
+                    if child.is_symlink() {
+                        sink.skip(format!("{child_note}: symbolic link not followed"));
+                        continue;
+                    }
+                    if child.is_dir() {
+                        if !live_tree_depth_allowed(&child_rel) {
+                            sink.skip(format!(
+                                "{child_note}: directory depth exceeds the {LIVE_TREE_MAX_PATH_DEPTH}-component corruption/cycle guard"
+                            ));
+                            continue;
+                        }
+                        if !seen_directories.insert(child.absolute_path_bytes.clone()) {
+                            sink.skip(format!(
+                                "{child_note}: repeated Btrfs path skipped to prevent a cycle"
+                            ));
+                            continue;
+                        }
+                        stack.push((child.absolute_path_bytes, child_rel));
+                        continue;
+                    }
+                    sink.push(
+                        &child_rel,
+                        child.inode.size,
+                        child.created_utc(),
+                        child.modified_utc(),
+                        child.accessed_utc(),
+                    );
+                }
+            }
+        }
+        "XFS" => {
+            let mut filesystem = if let Some(lvm) = &volume.lvm {
+                xfs_reader::XfsReader::open_lvm(
+                    image_path,
+                    lvm.parent_partition_start_offset,
+                    lvm.parent_partition_size_bytes,
+                    &lvm.logical_volume_name,
+                    &lvm.logical_volume_id,
+                    volume.size_bytes,
+                )?
+            } else {
+                xfs_reader::XfsReader::open(image_path, volume.start_offset, volume.size_bytes)?
+            };
+            let start = if relative.is_empty() {
+                b"/".to_vec()
+            } else {
+                format!("/{relative}").into_bytes()
+            };
+            let mut stack: Vec<(Vec<u8>, Vec<String>)> = vec![(start.clone(), Vec::new())];
+            let mut seen_directories = HashSet::new();
+            seen_directories.insert(start);
+            while let Some((xfs_path, rel_parts)) = stack.pop() {
+                if !sink.file_budget_left() {
+                    sink.mark_file_limit_reached();
+                    break;
+                }
+                sink.dirs += 1;
+                let children = match filesystem.list_directory(&xfs_path) {
+                    Ok(children) => children,
+                    Err(err) => {
+                        sink.skip(format!("{}: {err:#}", String::from_utf8_lossy(&xfs_path)));
+                        continue;
+                    }
+                };
+                for child in children {
+                    if !sink.file_budget_left() {
+                        sink.mark_file_limit_reached();
+                        break;
+                    }
+                    let name = child.name();
+                    let mut child_rel = rel_parts.clone();
+                    child_rel.push(name);
+                    let child_note = String::from_utf8_lossy(&child.absolute_path_bytes);
+                    if child.is_symlink() {
+                        sink.skip(format!("{child_note}: symbolic link not followed"));
+                        continue;
+                    }
+                    if child.is_dir() {
+                        if !live_tree_depth_allowed(&child_rel) {
+                            sink.skip(format!(
+                                "{child_note}: directory depth exceeds the {LIVE_TREE_MAX_PATH_DEPTH}-component corruption/cycle guard"
+                            ));
+                            continue;
+                        }
+                        if !seen_directories.insert(child.absolute_path_bytes.clone()) {
+                            sink.skip(format!(
+                                "{child_note}: repeated XFS path skipped to prevent a cycle"
+                            ));
+                            continue;
+                        }
+                        stack.push((child.absolute_path_bytes, child_rel));
+                        continue;
+                    }
+                    sink.push(
+                        &child_rel,
+                        child.inode.size,
+                        child.inode.crtime_utc.clone(),
+                        child.inode.mtime_utc.clone(),
+                        child.inode.atime_utc.clone(),
+                    );
+                }
+            }
+        }
         other => bail!("live browsing is not supported for {other} volumes"),
     }
 
@@ -38956,8 +40217,8 @@ pub fn list_local_tree_files(
     max_files: usize,
 ) -> Result<LiveTreeListResult> {
     let source = read_local_live_evidence(case_path, evidence_id)?;
-    if source.source_kind != "folder" {
-        bail!("recursive live listing is only available for folder evidence");
+    if !matches!(source.source_kind.as_str(), "folder" | "collected_triage") {
+        bail!("recursive live listing is only available for folder or collected_triage evidence");
     }
     let (root, start) = resolve_local_folder_path(&source.source_path, dir_path)?;
     let metadata = fs::symlink_metadata(&start)
@@ -39753,8 +41014,8 @@ fn stream_local_tree_files(
     checkpoint: Option<&LiveTraversalCheckpoint>,
 ) -> Result<Vec<String>> {
     let source = read_local_live_evidence(case_path, evidence_id)?;
-    if source.source_kind != "folder" {
-        bail!("recursive live listing is only available for folder evidence");
+    if !matches!(source.source_kind.as_str(), "folder" | "collected_triage") {
+        bail!("recursive live listing is only available for folder or collected_triage evidence");
     }
     let (root, start) = resolve_local_folder_path(&source.source_path, dir_path)?;
     let metadata = fs::symlink_metadata(&start)
@@ -40413,7 +41674,7 @@ pub fn stream_bookmark_live_folder(
     )?;
 
     let pending_directories = match options.source_kind {
-        "folder" => stream_local_tree_files(
+        "folder" | "collected_triage" => stream_local_tree_files(
             options.case_path,
             options.evidence_id,
             options.source_path,
@@ -40943,11 +42204,12 @@ fn process_whole_volume_fallback(
         Some(filesystem) => filesystem,
         None => {
             if let Some(info) = read_btrfs_superblock(reader, 0)? {
-                record_btrfs_volume(
+                return match process_btrfs_partition_entries(
                     conn,
                     case_id,
                     evidence_id,
                     job_id,
+                    source_path,
                     0,
                     decoded_size,
                     volume_prefix,
@@ -40955,11 +42217,43 @@ fn process_whole_volume_fallback(
                     0,
                     &info,
                     indexed,
-                )?;
-                return Ok(WholeVolumeProcessResult {
-                    truncated: false,
-                    recognized: true,
-                });
+                    max_entries,
+                    Some(0),
+                    None,
+                ) {
+                    Ok(truncated) => Ok(WholeVolumeProcessResult {
+                        truncated,
+                        recognized: true,
+                    }),
+                    Err(error) => {
+                        if error_chain_is_job_cancelled(&error) {
+                            return Err(error);
+                        }
+                        if *indexed < max_entries {
+                            record_btrfs_volume(
+                                conn,
+                                case_id,
+                                evidence_id,
+                                job_id,
+                                0,
+                                decoded_size,
+                                volume_prefix,
+                                "Whole Image",
+                                0,
+                                &info,
+                                indexed,
+                            )?;
+                        }
+                        progress::progress_error(Some(volume_prefix.to_string()));
+                        progress::progress_truncated(format!(
+                            "whole-image Btrfs parser failed after signature confirmation: {error:#}"
+                        ));
+                        Ok(WholeVolumeProcessResult {
+                            truncated: true,
+                            recognized: true,
+                        })
+                    }
+                };
             }
             return Ok(WholeVolumeProcessResult {
                 truncated: false,
@@ -40967,6 +42261,65 @@ fn process_whole_volume_fallback(
             });
         }
     };
+    if filesystem == "XFS" {
+        return match process_xfs_partition_entries(
+            conn,
+            case_id,
+            evidence_id,
+            job_id,
+            source_path,
+            0,
+            decoded_size,
+            volume_prefix,
+            "Whole Image",
+            0,
+            indexed,
+            max_entries,
+            Some(0),
+            None,
+        ) {
+            Ok(truncated) => Ok(WholeVolumeProcessResult {
+                truncated,
+                recognized: true,
+            }),
+            Err(err) => {
+                if error_chain_is_job_cancelled(&err) {
+                    return Err(err);
+                }
+                progress::progress_error(Some(volume_prefix.to_string()));
+                progress::progress_truncated(format!(
+                    "whole-image XFS parser failed after signature confirmation: {err:#}"
+                ));
+                if *indexed < max_entries {
+                    insert_image_record(
+                        conn,
+                        case_id,
+                        evidence_id,
+                        &format!("{volume_prefix}/Parser Error.record"),
+                        "Parser Error",
+                        None,
+                        &serde_json::json!({
+                            "artifact_kind": "filesystem_parser_error",
+                            "filesystem": filesystem,
+                            "filesystem_parser": "kdft-xfs",
+                            "partition_scheme": partition_scheme,
+                            "start_offset": 0,
+                            "size_bytes": decoded_size,
+                            "error": err.to_string(),
+                            "signature_confirmed": true,
+                            "partial_coverage": true,
+                        }),
+                        job_id,
+                    )?;
+                    *indexed += 1;
+                }
+                Ok(WholeVolumeProcessResult {
+                    truncated: true,
+                    recognized: true,
+                })
+            }
+        };
+    }
     if filesystem == "EXT" {
         return match process_ext_partition_entries(
             conn,
@@ -41204,10 +42557,10 @@ struct BtrfsInfo {
     node_size: u32,
 }
 
-/// Reads the btrfs primary superblock (64 KiB into the volume) and extracts
-/// identifying metadata. Returns None when the magic is absent. btrfs tree
-/// walking is not implemented; this gives the examiner an accurate record that
-/// a btrfs volume exists.
+/// Reads the Btrfs primary superblock (64 KiB into the volume) and extracts
+/// identifying metadata. Returns `None` when the magic is absent. The bounded
+/// metadata probe remains useful when the read-only tree parser later refuses
+/// an unsupported or incomplete volume.
 fn read_btrfs_superblock(
     reader: &mut dyn disk_forensic::container::ReadSeek,
     start_offset: u64,
@@ -41267,10 +42620,10 @@ fn record_btrfs_volume(
         None,
         &serde_json::json!({
             "artifact_kind": "filesystem_volume",
-            "filesystem_parser": "btrfs-metadata",
+            "filesystem_parser": "btrfs-fallback-metadata",
             "filesystem": "btrfs",
             "filesystem_browsing_status":
-                "btrfs volume detected from superblock; directory tree walking is not yet implemented",
+                "Btrfs volume detected from its superblock, but the read-only tree walk failed; only bounded superblock metadata was retained",
             "partition_index": partition_index,
             "partition_start_offset": start_offset,
             "partition_size_bytes": size_bytes,
@@ -41287,6 +42640,499 @@ fn record_btrfs_volume(
     )?;
     *indexed += 1;
     Ok(())
+}
+
+/// Walk a Btrfs filesystem read-only, including directory crossings into
+/// subvolumes and snapshots. Physical file offsets are deliberately not
+/// claimed: Btrfs extents may be CoW-shared, compressed, sparse, mirrored, or
+/// fragmented, so the byte reader exposes reconstructed logical file bytes.
+#[allow(clippy::too_many_arguments)]
+fn process_btrfs_partition_entries(
+    conn: &Connection,
+    case_id: i64,
+    evidence_id: i64,
+    job_id: i64,
+    source_path: &str,
+    start_offset: u64,
+    size_bytes: u64,
+    volume_prefix: &str,
+    volume_name: &str,
+    partition_index: usize,
+    info: &BtrfsInfo,
+    indexed: &mut usize,
+    max_entries: usize,
+    volume_index_zero_based: Option<usize>,
+    lvm: Option<&LiveLvmInfo>,
+) -> Result<bool> {
+    if info.num_devices != 1 {
+        bail!(
+            "Btrfs filesystem declares {} member devices; this evidence source exposes one partition, so KDFT will not reconstruct an incomplete multi-device pool",
+            info.num_devices
+        );
+    }
+    let filesystem = if let Some(lvm) = lvm {
+        btrfs_reader::BtrfsReader::open_lvm(
+            Path::new(source_path),
+            lvm.parent_partition_start_offset,
+            lvm.parent_partition_size_bytes,
+            &lvm.logical_volume_name,
+            &lvm.logical_volume_id,
+            size_bytes,
+        )?
+    } else {
+        btrfs_reader::BtrfsReader::open(Path::new(source_path), start_offset, size_bytes)?
+    };
+    let partition_start_offset = if lvm.is_some() {
+        serde_json::Value::Null
+    } else {
+        serde_json::json!(start_offset)
+    };
+    let offset_coordinate_system = if lvm.is_some() {
+        "lvm_logical_volume_bytes"
+    } else {
+        "decoded_media_byte_stream"
+    };
+    let subvolumes = filesystem.subvolumes()?;
+    const MAX_RECORDED_SUBVOLUMES: usize = 4_096;
+    let subvolume_catalog = subvolumes
+        .iter()
+        .take(MAX_RECORDED_SUBVOLUMES)
+        .map(|subvolume| {
+            serde_json::json!({
+                "id": subvolume.id,
+                "parent_id": subvolume.parent,
+                "path": subvolume.path,
+                "name": String::from_utf8_lossy(&subvolume.name),
+                "generation": subvolume.generation,
+                "last_snapshot_generation": subvolume.last_snapshot,
+                "read_only": subvolume.read_only,
+                "is_snapshot": subvolume.is_snapshot,
+            })
+        })
+        .collect::<Vec<_>>();
+    let snapshot_count = subvolumes.iter().filter(|item| item.is_snapshot).count();
+
+    upsert_filesystem_entry(
+        conn,
+        case_id,
+        evidence_id,
+        volume_prefix,
+        volume_name,
+        "directory",
+        None,
+        &categorized_metadata_json(
+            serde_json::json!({
+                "artifact_kind": "filesystem_volume",
+                "filesystem_parser": "rust-fs-btrfs",
+                "filesystem": "btrfs",
+                "filesystem_browsing_status": "read-only Btrfs directory, file, compressed-extent, and subvolume parsing enabled",
+                "partition_index": partition_index,
+                "volume_index_zero_based": volume_index_zero_based,
+                "partition_start_offset": partition_start_offset.clone(),
+                "partition_size_bytes": size_bytes,
+                "parent_partition_start_offset": lvm.map(|value| value.parent_partition_start_offset),
+                "parent_partition_size_bytes": lvm.map(|value| value.parent_partition_size_bytes),
+                "offset_coordinate_system": offset_coordinate_system,
+                "lvm": lvm,
+                "btrfs_fsid": info.fsid,
+                "btrfs_label": info.label,
+                "btrfs_total_bytes": info.total_bytes,
+                "btrfs_bytes_used": info.bytes_used,
+                "btrfs_num_devices": info.num_devices,
+                "btrfs_sector_size": info.sector_size,
+                "btrfs_node_size": info.node_size,
+                "btrfs_subvolume_count": subvolumes.len(),
+                "btrfs_snapshot_count": snapshot_count,
+                "btrfs_subvolume_catalog": subvolume_catalog,
+                "btrfs_subvolume_catalog_truncated": subvolumes.len() > MAX_RECORDED_SUBVOLUMES,
+                "read_only": true,
+            }),
+            volume_prefix,
+            volume_name,
+            "directory",
+        ),
+        job_id,
+    )?;
+    *indexed += 1;
+    if *indexed >= max_entries {
+        return Ok(true);
+    }
+
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((b"/".to_vec(), volume_prefix.to_string()));
+    let mut visited_directories = HashSet::new();
+    visited_directories.insert(b"/".to_vec());
+    let mut truncated = false;
+    let mut directories_walked = 0_u64;
+
+    while let Some((btrfs_path, parent_logical)) = queue.pop_front() {
+        progress::check_cancellation()?;
+        directories_walked = directories_walked.saturating_add(1);
+        let entries = match filesystem.list_directory(&btrfs_path) {
+            Ok(entries) => entries,
+            Err(error) => {
+                let path_display = String::from_utf8_lossy(&btrfs_path).into_owned();
+                let reason = format!(
+                    "Btrfs directory {path_display} could not be read; its subtree was skipped: {error:#}"
+                );
+                progress::progress_error(Some(parent_logical.clone()));
+                progress::progress_skip(Some(parent_logical.clone()));
+                progress::progress_truncated(reason);
+                truncated = true;
+                if *indexed < max_entries {
+                    insert_image_record(
+                        conn,
+                        case_id,
+                        evidence_id,
+                        &format!(
+                            "{volume_prefix}/Parser Errors/Directory-{directories_walked:08}.record"
+                        ),
+                        "Btrfs Directory Parser Error",
+                        None,
+                        &serde_json::json!({
+                            "artifact_kind": "filesystem_parser_error",
+                            "filesystem_parser": "rust-fs-btrfs",
+                            "partition_index": partition_index,
+                            "volume_index_zero_based": volume_index_zero_based,
+                            "lvm": lvm,
+                            "source_path_exact": path_display,
+                            "error": format!("{error:#}"),
+                            "continued": true,
+                            "omission_scope": "the unreadable directory and descendants not otherwise reachable",
+                        }),
+                        job_id,
+                    )?;
+                    *indexed += 1;
+                }
+                continue;
+            }
+        };
+
+        let mut used_paths = HashSet::new();
+        for entry in entries {
+            if *indexed >= max_entries {
+                truncated = true;
+                break;
+            }
+            let name = entry.name();
+            let source_path_exact = entry.absolute_path();
+            let source_path_hex = entry
+                .absolute_path_bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let is_dir = entry.is_dir();
+            let triage_decision = if processing_profile().targeted_triage {
+                targeted_triage_path_decision(&source_path_exact, is_dir)
+            } else if is_dir {
+                TriagePathDecision::IncludeAndDescend
+            } else {
+                TriagePathDecision::Include
+            };
+            if triage_decision == TriagePathDecision::Skip {
+                continue;
+            }
+            let logical_path = unique_internal_child_path(
+                &parent_logical,
+                &name,
+                &format!("btrfs-inode-{}", entry.inode.ino),
+                &mut used_paths,
+            );
+            let entry_kind = if is_dir { "directory" } else { "file" };
+            let mut metadata = serde_json::json!({
+                "artifact_kind": "filesystem_entry",
+                "filesystem_parser": "rust-fs-btrfs",
+                "filesystem": "btrfs",
+                "partition_index": partition_index,
+                "volume_index_zero_based": volume_index_zero_based,
+                "partition_start_offset": partition_start_offset.clone(),
+                "partition_size_bytes": size_bytes,
+                "parent_partition_start_offset": lvm.map(|value| value.parent_partition_start_offset),
+                "parent_partition_size_bytes": lvm.map(|value| value.parent_partition_size_bytes),
+                "lvm": lvm,
+                "storage_area": "allocated_file",
+                "source_entry_name": name,
+                "btrfs_path": source_path_exact,
+                "btrfs_path_hex": source_path_hex,
+                "btrfs_inode_number": entry.inode.ino,
+                "btrfs_inode_generation": entry.inode.generation,
+                "btrfs_inode_transaction": entry.inode.transid,
+                "btrfs_allocated_bytes": entry.inode.nbytes,
+                "btrfs_link_count": entry.inode.nlink,
+                "btrfs_uid": entry.inode.uid,
+                "btrfs_gid": entry.inode.gid,
+                "btrfs_mode_octal": format!("{:o}", entry.inode.mode),
+                "btrfs_permissions_octal": format!("{:o}", entry.inode.permissions()),
+                "btrfs_inode_flags": entry.inode.flags,
+                "btrfs_is_symlink": entry.is_symlink(),
+                "created_utc": entry.created_utc(),
+                "modified_utc": entry.modified_utc(),
+                "accessed_utc": entry.accessed_utc(),
+                "changed_utc": entry.changed_utc(),
+                "file_data_direct_logical_mapping": false,
+                "offset_coordinate_system": "logical_file_bytes",
+                "physical_offset_basis": "not asserted: Btrfs extents may be CoW-shared, compressed, sparse, mirrored, or fragmented",
+                "read_only": true,
+            });
+            add_entry_category(&mut metadata, &logical_path, &name, entry_kind);
+            upsert_filesystem_entry(
+                conn,
+                case_id,
+                evidence_id,
+                &logical_path,
+                &name,
+                entry_kind,
+                (!is_dir).then(|| i64::try_from(entry.inode.size).unwrap_or(i64::MAX)),
+                &metadata.to_string(),
+                job_id,
+            )?;
+            *indexed += 1;
+
+            if is_dir
+                && triage_decision == TriagePathDecision::IncludeAndDescend
+                && visited_directories.insert(entry.absolute_path_bytes.clone())
+            {
+                queue.push_back((entry.absolute_path_bytes, logical_path));
+            }
+        }
+        if *indexed >= max_entries {
+            break;
+        }
+    }
+    Ok(truncated)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_xfs_partition_entries(
+    conn: &Connection,
+    case_id: i64,
+    evidence_id: i64,
+    job_id: i64,
+    source_path: &str,
+    start_offset: u64,
+    size_bytes: u64,
+    volume_prefix: &str,
+    volume_name: &str,
+    partition_index: usize,
+    indexed: &mut usize,
+    max_entries: usize,
+    volume_index_zero_based: Option<usize>,
+    lvm: Option<&LiveLvmInfo>,
+) -> Result<bool> {
+    let mut filesystem = if let Some(lvm) = lvm {
+        xfs_reader::XfsReader::open_lvm(
+            Path::new(source_path),
+            lvm.parent_partition_start_offset,
+            lvm.parent_partition_size_bytes,
+            &lvm.logical_volume_name,
+            &lvm.logical_volume_id,
+            size_bytes,
+        )?
+    } else {
+        xfs_reader::XfsReader::open(Path::new(source_path), start_offset, size_bytes)?
+    };
+    let partition_start_offset = if lvm.is_some() {
+        serde_json::Value::Null
+    } else {
+        serde_json::json!(start_offset)
+    };
+    let offset_coordinate_system = if lvm.is_some() {
+        "lvm_logical_volume_bytes"
+    } else {
+        "decoded_media_byte_stream"
+    };
+    let sb = filesystem.superblock().clone();
+
+    upsert_filesystem_entry(
+        conn,
+        case_id,
+        evidence_id,
+        volume_prefix,
+        volume_name,
+        "directory",
+        None,
+        &categorized_metadata_json(
+            serde_json::json!({
+                "artifact_kind": "filesystem_volume",
+                "filesystem_parser": "kdft-xfs",
+                "filesystem": "xfs",
+                "filesystem_browsing_status": "read-only XFS v4/v5 directory, regular-file, and symlink parsing enabled",
+                "partition_index": partition_index,
+                "volume_index_zero_based": volume_index_zero_based,
+                "partition_start_offset": partition_start_offset.clone(),
+                "partition_size_bytes": size_bytes,
+                "parent_partition_start_offset": lvm.map(|value| value.parent_partition_start_offset),
+                "parent_partition_size_bytes": lvm.map(|value| value.parent_partition_size_bytes),
+                "offset_coordinate_system": offset_coordinate_system,
+                "lvm": lvm,
+                "xfs_version": sb.version,
+                "xfs_uuid": sb.uuid_hex(),
+                "xfs_label": sb.label,
+                "xfs_block_size": sb.blocksize,
+                "xfs_sector_size": sb.sectsize,
+                "xfs_inode_size": sb.inodesize,
+                "xfs_ag_blocks": sb.agblocks,
+                "xfs_ag_count": sb.agcount,
+                "xfs_data_blocks": sb.dblocks,
+                "xfs_root_inode": sb.rootino,
+                "xfs_has_ftype": sb.has_ftype,
+                "read_only": true,
+            }),
+            volume_prefix,
+            volume_name,
+            "directory",
+        ),
+        job_id,
+    )?;
+    *indexed += 1;
+    if *indexed >= max_entries {
+        return Ok(true);
+    }
+
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((b"/".to_vec(), volume_prefix.to_string()));
+    let mut visited_directories = HashSet::new();
+    visited_directories.insert(b"/".to_vec());
+    let mut truncated = false;
+    let mut directories_walked = 0_u64;
+
+    while let Some((xfs_path, parent_logical)) = queue.pop_front() {
+        progress::check_cancellation()?;
+        directories_walked = directories_walked.saturating_add(1);
+        let entries = match filesystem.list_directory(&xfs_path) {
+            Ok(entries) => entries,
+            Err(error) => {
+                let path_display = String::from_utf8_lossy(&xfs_path).into_owned();
+                let reason = format!(
+                    "XFS directory {path_display} could not be read; its subtree was skipped: {error:#}"
+                );
+                progress::progress_error(Some(parent_logical.clone()));
+                progress::progress_skip(Some(parent_logical.clone()));
+                progress::progress_truncated(reason);
+                truncated = true;
+                if *indexed < max_entries {
+                    insert_image_record(
+                        conn,
+                        case_id,
+                        evidence_id,
+                        &format!(
+                            "{volume_prefix}/Parser Errors/Directory-{directories_walked:08}.record"
+                        ),
+                        "XFS Directory Parser Error",
+                        None,
+                        &serde_json::json!({
+                            "artifact_kind": "filesystem_parser_error",
+                            "filesystem_parser": "kdft-xfs",
+                            "partition_index": partition_index,
+                            "volume_index_zero_based": volume_index_zero_based,
+                            "lvm": lvm,
+                            "source_path_exact": path_display,
+                            "error": format!("{error:#}"),
+                            "continued": true,
+                            "omission_scope": "the unreadable directory and descendants not otherwise reachable",
+                        }),
+                        job_id,
+                    )?;
+                    *indexed += 1;
+                }
+                continue;
+            }
+        };
+
+        let mut used_paths = HashSet::new();
+        for entry in entries {
+            if *indexed >= max_entries {
+                truncated = true;
+                break;
+            }
+            let name = entry.name();
+            let source_path_exact = entry.absolute_path();
+            let source_path_hex = entry
+                .absolute_path_bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let is_dir = entry.is_dir();
+            let triage_decision = if processing_profile().targeted_triage {
+                targeted_triage_path_decision(&source_path_exact, is_dir)
+            } else if is_dir {
+                TriagePathDecision::IncludeAndDescend
+            } else {
+                TriagePathDecision::Include
+            };
+            if triage_decision == TriagePathDecision::Skip {
+                continue;
+            }
+            let logical_path = unique_internal_child_path(
+                &parent_logical,
+                &name,
+                &format!("xfs-inode-{}", entry.inode.ino),
+                &mut used_paths,
+            );
+            let entry_kind = if is_dir { "directory" } else { "file" };
+            let mut metadata = serde_json::json!({
+                "artifact_kind": "filesystem_entry",
+                "filesystem_parser": "kdft-xfs",
+                "filesystem": "xfs",
+                "partition_index": partition_index,
+                "volume_index_zero_based": volume_index_zero_based,
+                "partition_start_offset": partition_start_offset.clone(),
+                "partition_size_bytes": size_bytes,
+                "parent_partition_start_offset": lvm.map(|value| value.parent_partition_start_offset),
+                "parent_partition_size_bytes": lvm.map(|value| value.parent_partition_size_bytes),
+                "lvm": lvm,
+                "storage_area": "allocated_file",
+                "source_entry_name": name,
+                "xfs_path": source_path_exact,
+                "xfs_path_hex": source_path_hex,
+                "xfs_inode_number": entry.inode.ino,
+                "xfs_inode_version": entry.inode.version,
+                "xfs_inode_format": entry.inode.format_label(),
+                "xfs_inode_generation": entry.inode.generation,
+                "xfs_allocated_blocks": entry.inode.nblocks,
+                "xfs_link_count": entry.inode.nlink,
+                "xfs_uid": entry.inode.uid,
+                "xfs_gid": entry.inode.gid,
+                "xfs_mode_octal": format!("{:o}", entry.inode.mode),
+                "xfs_permissions_octal": format!("{:o}", entry.inode.permissions()),
+                "xfs_inode_flags": entry.inode.flags,
+                "xfs_is_symlink": entry.is_symlink(),
+                "xfs_symlink_target": entry.symlink_target,
+                "created_utc": entry.inode.crtime_utc,
+                "modified_utc": entry.inode.mtime_utc,
+                "accessed_utc": entry.inode.atime_utc,
+                "changed_utc": entry.inode.ctime_utc,
+                "file_data_direct_logical_mapping": false,
+                "offset_coordinate_system": "logical_file_bytes",
+                "physical_offset_basis": "not asserted: XFS physical/decoded-media offsets are unavailable unless exact contiguous extent mapping is proven",
+                "read_only": true,
+            });
+            add_entry_category(&mut metadata, &logical_path, &name, entry_kind);
+            upsert_filesystem_entry(
+                conn,
+                case_id,
+                evidence_id,
+                &logical_path,
+                &name,
+                entry_kind,
+                (!is_dir).then(|| i64::try_from(entry.inode.size).unwrap_or(i64::MAX)),
+                &metadata.to_string(),
+                job_id,
+            )?;
+            *indexed += 1;
+
+            if is_dir
+                && triage_decision == TriagePathDecision::IncludeAndDescend
+                && visited_directories.insert(entry.absolute_path_bytes.clone())
+            {
+                queue.push_back((entry.absolute_path_bytes, logical_path));
+            }
+        }
+        if *indexed >= max_entries {
+            break;
+        }
+    }
+    Ok(truncated)
 }
 
 /// Adapts an owned disk-image reader to the `ext4` crate's `positioned_io::
@@ -41345,10 +43191,22 @@ fn open_ext4_superblock_bounded(
             opened.decoded_size
         );
     }
+    open_ext4_superblock_from_reader(opened.reader, partition_start, partition_size)
+        .with_context(|| format!("opening ext filesystem at image offset {partition_start}"))
+}
+
+fn open_ext4_superblock_from_reader(
+    reader: Box<dyn disk_forensic::container::ReadSeek>,
+    reader_start: u64,
+    filesystem_size: u64,
+) -> Result<ext4::SuperBlock<Ext4ImageReader>> {
+    if filesystem_size < 2_048 {
+        bail!("bounded EXT candidate is too short for its primary superblock");
+    }
     let reader = Ext4ImageReader {
-        reader: RefCell::new(opened.reader),
-        partition_start,
-        partition_size,
+        reader: RefCell::new(reader),
+        partition_start: reader_start,
+        partition_size: filesystem_size,
     };
     // `Checksums::Required` (the crate default) refuses to open any
     // filesystem without the metadata_csum feature, which is common on
@@ -41359,7 +43217,7 @@ fn open_ext4_superblock_bounded(
         checksums: ext4::Checksums::Enabled,
     };
     ext4::SuperBlock::new_with_options(reader, &options)
-        .map_err(|err| anyhow!("opening ext filesystem at image offset {partition_start}: {err:?}"))
+        .map_err(|err| anyhow!("opening bounded ext filesystem: {err:?}"))
 }
 
 /// One child of a directory listing, with full stat metadata already loaded
@@ -41973,10 +43831,10 @@ fn relink_ext_browser_derived_provenance(
     case_id: i64,
     evidence_id: i64,
     job_id: i64,
+    volume_index_zero_based: usize,
     partition_index_one_based: usize,
 ) -> Result<usize> {
     const PAGE_SIZE: i64 = 64;
-    let volume_index_zero_based = partition_index_one_based.saturating_sub(1);
     let mut last_id = 0_i64;
     let mut relinked = 0_usize;
 
@@ -42032,13 +43890,15 @@ fn relink_ext_browser_derived_provenance(
                        AND entry_kind = 'file'
                        AND json_extract(metadata_json, '$.filesystem_parser') = 'ext4'
                        AND json_extract(metadata_json, '$.partition_index') = ?4
-                       AND json_extract(metadata_json, '$.ext_path') IN (?5, ?6)
+                        AND json_extract(metadata_json, '$.volume_index_zero_based') = ?5
+                        AND json_extract(metadata_json, '$.ext_path') IN (?6, ?7)
                      ORDER BY id DESC LIMIT 1",
                     params![
                         case_id,
                         evidence_id,
                         job_id,
                         i64::try_from(partition_index_one_based).unwrap_or(i64::MAX),
+                        i64::try_from(volume_index_zero_based).unwrap_or(i64::MAX),
                         source_path,
                         source_path_with_slash,
                     ],
@@ -42905,6 +44765,56 @@ fn process_ext_partition_entries(
     max_entries: usize,
 ) -> Result<bool> {
     let fs = open_ext4_superblock_bounded(Path::new(source_path), start_offset, size_bytes)?;
+    let context = ExtVolumeContext {
+        partition_number_one_based: partition_index,
+        volume_index_zero_based: partition_index.saturating_sub(1),
+        filesystem_size_bytes: size_bytes,
+        decoded_media_base: Some(start_offset),
+        lvm: None,
+    };
+    process_ext_filesystem_entries(
+        conn,
+        case_id,
+        evidence_id,
+        job_id,
+        &fs,
+        &context,
+        volume_prefix,
+        volume_name,
+        indexed,
+        max_entries,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct ExtVolumeContext<'a> {
+    partition_number_one_based: usize,
+    volume_index_zero_based: usize,
+    filesystem_size_bytes: u64,
+    decoded_media_base: Option<u64>,
+    lvm: Option<&'a LiveLvmInfo>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_ext_filesystem_entries(
+    conn: &Connection,
+    case_id: i64,
+    evidence_id: i64,
+    job_id: i64,
+    fs: &ext4::SuperBlock<Ext4ImageReader>,
+    context: &ExtVolumeContext<'_>,
+    volume_prefix: &str,
+    volume_name: &str,
+    indexed: &mut usize,
+    max_entries: usize,
+) -> Result<bool> {
+    let partition_index = context.partition_number_one_based;
+    let size_bytes = context.filesystem_size_bytes;
+    let offset_coordinate_system = if context.decoded_media_base.is_some() {
+        "decoded_media_byte_stream"
+    } else {
+        "lvm_logical_volume_bytes"
+    };
 
     upsert_filesystem_entry(
         conn,
@@ -42920,9 +44830,11 @@ fn process_ext_partition_entries(
                 "filesystem_parser": "ext4",
                 "filesystem": "ext2/3/4",
                 "partition_index": partition_index,
-                "partition_start_offset": start_offset,
+                "partition_start_offset": context.decoded_media_base,
                 "partition_size_bytes": size_bytes,
-                "offset_coordinate_system": "decoded_media_byte_stream",
+                "volume_index_zero_based": context.volume_index_zero_based,
+                "offset_coordinate_system": offset_coordinate_system,
+                "lvm": context.lvm,
             }),
             volume_prefix,
             volume_name,
@@ -43009,9 +44921,21 @@ fn process_ext_partition_entries(
             } else {
                 format!("{ext_path}/{name}")
             };
-            let inode_physical_offset = child
-                .inode_filesystem_offset
-                .and_then(|offset| start_offset.checked_add(offset));
+            let triage_decision = if processing_profile().targeted_triage {
+                targeted_triage_path_decision(&child_ext_path, child.is_dir)
+            } else if child.is_dir {
+                TriagePathDecision::IncludeAndDescend
+            } else {
+                TriagePathDecision::Include
+            };
+            if triage_decision == TriagePathDecision::Skip {
+                continue;
+            }
+            let inode_physical_offset = child.inode_filesystem_offset.and_then(|offset| {
+                context
+                    .decoded_media_base
+                    .and_then(|base| base.checked_add(offset))
+            });
             let data_location = bounded_ext_data_location(child.data_location, size_bytes);
             let data_location_rejected = child.data_location.is_some() && data_location.is_none();
             if data_location_rejected {
@@ -43021,15 +44945,19 @@ fn process_ext_partition_entries(
                     child.inode_number
                 ));
             }
-            let file_data_physical_offset = data_location
-                .and_then(|location| start_offset.checked_add(location.filesystem_offset));
+            let file_data_physical_offset = data_location.and_then(|location| {
+                context
+                    .decoded_media_base
+                    .and_then(|base| base.checked_add(location.filesystem_offset))
+            });
 
             let mut entry_metadata = serde_json::json!({
                 "artifact_kind": "filesystem_entry",
                 "filesystem_parser": "ext4",
                 "partition_index": partition_index,
-                "partition_start_offset": start_offset,
+                "partition_start_offset": context.decoded_media_base,
                 "partition_size_bytes": size_bytes,
+                "volume_index_zero_based": context.volume_index_zero_based,
                 "storage_area": "allocated_file",
                 "source_entry_name": name,
                 "ext_path": child_ext_path,
@@ -43040,14 +44968,21 @@ fn process_ext_partition_entries(
                 "file_data_physical_offset": file_data_physical_offset,
                 "file_data_file_offset": data_location.map(|location| location.file_offset),
                 "file_data_contiguous_bytes": data_location.map(|location| location.contiguous_bytes),
-                "physical_offset_basis": data_location.map(|location| match location.storage {
-                    ext4::DataLocationStorage::Extent => "ext first allocated extent",
-                    ext4::DataLocationStorage::LegacyBlock => "ext legacy direct/indirect block mapping",
-                    ext4::DataLocationStorage::InlineSymlink => "ext inline symlink target in inode record",
+                "physical_offset_basis": data_location.map(|location| {
+                    if context.decoded_media_base.is_none() {
+                        "ext filesystem offset inside an LVM2 logical volume; physical extent not resolved"
+                    } else {
+                        match location.storage {
+                            ext4::DataLocationStorage::Extent => "ext first allocated extent",
+                            ext4::DataLocationStorage::LegacyBlock => "ext legacy direct/indirect block mapping",
+                            ext4::DataLocationStorage::InlineSymlink => "ext inline symlink target in inode record",
+                        }
+                    }
                 }),
-                "file_data_direct_logical_mapping": data_location.map(|_| true),
+                "file_data_direct_logical_mapping": data_location.map(|_| context.decoded_media_base.is_some()),
                 "file_data_location_rejected_out_of_partition": data_location_rejected,
-                "offset_coordinate_system": "decoded_media_byte_stream",
+                "offset_coordinate_system": offset_coordinate_system,
+                "lvm": context.lvm,
                 "ext_is_symlink": child.is_symlink,
                 "ext_mode_octal": format!("{:o}", child.mode),
                 "ext_uid": child.uid,
@@ -43179,7 +45114,10 @@ fn process_ext_partition_entries(
                 job_id,
             )?;
             *indexed += 1;
-            if is_dir && visited_directory_inodes.insert(child.inode_number) {
+            if is_dir
+                && triage_decision == TriagePathDecision::IncludeAndDescend
+                && visited_directory_inodes.insert(child.inode_number)
+            {
                 queue.push_back((child_ext_path, logical_path));
             }
         }
@@ -43190,7 +45128,7 @@ fn process_ext_partition_entries(
             break;
         }
         if *indexed < max_entries && processing_profile().parse_browsers {
-            let volume_index_zero_based = Some(partition_index.saturating_sub(1));
+            let volume_index_zero_based = Some(context.volume_index_zero_based);
             match maybe_auto_import_browser_profile(
                 conn,
                 case_id,
@@ -43245,7 +45183,14 @@ fn process_ext_partition_entries(
         }
     }
     if processing_profile().parse_browsers {
-        relink_ext_browser_derived_provenance(conn, case_id, evidence_id, job_id, partition_index)?;
+        relink_ext_browser_derived_provenance(
+            conn,
+            case_id,
+            evidence_id,
+            job_id,
+            context.volume_index_zero_based,
+            partition_index,
+        )?;
     }
     Ok(traversal.is_truncated())
 }
@@ -44029,6 +45974,11 @@ fn detect_volume_filesystem_at(
     let bytes_read = reader
         .read(&mut header)
         .with_context(|| format!("reading volume header at {start_offset}"))?;
+
+    // XFS primary superblock magic "XFSB" at offset 0.
+    if bytes_read >= 4 && &header[0..4] == b"XFSB" {
+        return Ok(Some("XFS"));
+    }
 
     // ext2/3/4: s_magic == 0xEF53 at superblock offset 0x38 (absolute 0x438).
     if bytes_read >= 0x43A && header[0x438] == 0x53 && header[0x439] == 0xEF {
@@ -44942,78 +46892,80 @@ fn process_ntfs_partition_entries(
     }
 
     let mut truncated = false;
-    match ntfs_unallocated_summary(&ntfs, &mut slice, provenance.raw_physical_base()) {
-        Ok(Some(summary)) if summary.total_size_bytes > 0 => {
-            let logical_path = format!("{volume_prefix}/UnallocatedSpace");
-            let mut metadata = serde_json::json!({
-                "artifact_kind": "unallocated_space",
-                "filesystem_parser": "ntfs",
-                "filesystem": "NTFS",
-                "recovery_source": "ntfs_bitmap",
-                "recovery_status": "free clusters mapped from $Bitmap",
-                "storage_area": "unallocated_space",
-                "is_unallocated": true,
-                "is_file_slack": false,
-                "partition_index": partition_index,
-                "partition_size_bytes": size_bytes,
-                "ntfs_cluster_size": ntfs.cluster_size(),
-                "ntfs_volume_size": ntfs.size(),
-                "ntfs_bitmap_file_record_number": ntfs::KnownNtfsFileRecordNumber::Bitmap as u64,
-                "ntfs_bitmap_size_bytes": summary.bitmap_size_bytes,
-                "ntfs_bitmap_truncated": summary.bitmap_truncated,
-                "ntfs_cluster_count": summary.cluster_count,
-                "unallocated_run_count": summary.run_count,
-                "unallocated_size_bytes": summary.total_size_bytes,
-                "unallocated_sample_extents": summary.sample_extents,
-            });
-            provenance.apply_volume_metadata(&mut metadata);
-            add_entry_category(&mut metadata, &logical_path, "UnallocatedSpace", "file");
-            upsert_filesystem_entry(
-                conn,
-                case_id,
-                evidence_id,
-                &logical_path,
-                "UnallocatedSpace",
-                "file",
-                Some(i64::try_from(summary.total_size_bytes).unwrap_or(i64::MAX)),
-                &metadata.to_string(),
-                job_id,
-            )?;
-            *indexed += 1;
-            if *indexed >= max_entries {
-                return Ok(true);
-            }
-        }
-        Ok(_) => {}
-        Err(error) => {
-            let logical_path = format!("{volume_prefix}/Parser Errors/NTFS Bitmap.record");
-            insert_image_record(
-                conn,
-                case_id,
-                evidence_id,
-                &logical_path,
-                "NTFS Bitmap Parser Error",
-                None,
-                &serde_json::json!({
-                    "artifact_kind": "filesystem_parser_error",
+    if !processing_profile().targeted_triage {
+        match ntfs_unallocated_summary(&ntfs, &mut slice, provenance.raw_physical_base()) {
+            Ok(Some(summary)) if summary.total_size_bytes > 0 => {
+                let logical_path = format!("{volume_prefix}/UnallocatedSpace");
+                let mut metadata = serde_json::json!({
+                    "artifact_kind": "unallocated_space",
                     "filesystem_parser": "ntfs",
+                    "filesystem": "NTFS",
+                    "recovery_source": "ntfs_bitmap",
+                    "recovery_status": "free clusters mapped from $Bitmap",
+                    "storage_area": "unallocated_space",
+                    "is_unallocated": true,
+                    "is_file_slack": false,
                     "partition_index": partition_index,
-                    "source_path_exact": "$Bitmap",
-                    "error": error.to_string(),
-                    "continued": true,
-                    "omission_scope": "unallocated-space run summary",
-                }),
-                job_id,
-            )?;
-            *indexed += 1;
-            truncated = true;
-            progress::progress_error(Some(logical_path.clone()));
-            progress::progress_skip(Some(logical_path));
-            progress::progress_truncated(format!(
+                    "partition_size_bytes": size_bytes,
+                    "ntfs_cluster_size": ntfs.cluster_size(),
+                    "ntfs_volume_size": ntfs.size(),
+                    "ntfs_bitmap_file_record_number": ntfs::KnownNtfsFileRecordNumber::Bitmap as u64,
+                    "ntfs_bitmap_size_bytes": summary.bitmap_size_bytes,
+                    "ntfs_bitmap_truncated": summary.bitmap_truncated,
+                    "ntfs_cluster_count": summary.cluster_count,
+                    "unallocated_run_count": summary.run_count,
+                    "unallocated_size_bytes": summary.total_size_bytes,
+                    "unallocated_sample_extents": summary.sample_extents,
+                });
+                provenance.apply_volume_metadata(&mut metadata);
+                add_entry_category(&mut metadata, &logical_path, "UnallocatedSpace", "file");
+                upsert_filesystem_entry(
+                    conn,
+                    case_id,
+                    evidence_id,
+                    &logical_path,
+                    "UnallocatedSpace",
+                    "file",
+                    Some(i64::try_from(summary.total_size_bytes).unwrap_or(i64::MAX)),
+                    &metadata.to_string(),
+                    job_id,
+                )?;
+                *indexed += 1;
+                if *indexed >= max_entries {
+                    return Ok(true);
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let logical_path = format!("{volume_prefix}/Parser Errors/NTFS Bitmap.record");
+                insert_image_record(
+                    conn,
+                    case_id,
+                    evidence_id,
+                    &logical_path,
+                    "NTFS Bitmap Parser Error",
+                    None,
+                    &serde_json::json!({
+                        "artifact_kind": "filesystem_parser_error",
+                        "filesystem_parser": "ntfs",
+                        "partition_index": partition_index,
+                        "source_path_exact": "$Bitmap",
+                        "error": error.to_string(),
+                        "continued": true,
+                        "omission_scope": "unallocated-space run summary",
+                    }),
+                    job_id,
+                )?;
+                *indexed += 1;
+                truncated = true;
+                progress::progress_error(Some(logical_path.clone()));
+                progress::progress_skip(Some(logical_path));
+                progress::progress_truncated(format!(
                 "NTFS $Bitmap could not be read completely on partition {partition_index}: {error}"
             ));
-            if *indexed >= max_entries {
-                return Ok(true);
+                if *indexed >= max_entries {
+                    return Ok(true);
+                }
             }
         }
     }
@@ -45055,6 +47007,9 @@ fn process_ntfs_partition_entries(
             return Err(error);
         }
     };
+    if processing_profile().targeted_triage {
+        return Ok(truncated);
+    }
     // Recover allocated paths omitted by a damaged directory index before
     // deleted-record inventory consumes the examiner's entry budget. This is
     // correctness-critical: a single unreadable INDX node must not leave a
@@ -45329,6 +47284,16 @@ fn walk_ntfs_volume<T: Read + Seek>(
             } else {
                 format!("{parent_ntfs_path}/{}", child.name)
             };
+            let triage_decision = if processing_profile().targeted_triage {
+                targeted_triage_path_decision(&ntfs_path, child.is_directory)
+            } else if child.is_directory {
+                TriagePathDecision::IncludeAndDescend
+            } else {
+                TriagePathDecision::Include
+            };
+            if triage_decision == TriagePathDecision::Skip {
+                continue;
+            }
             let entry_kind = if child.is_directory {
                 "directory"
             } else {
@@ -45647,7 +47612,7 @@ fn walk_ntfs_volume<T: Read + Seek>(
                 }
             }
 
-            if child.is_directory {
+            if child.is_directory && triage_decision == TriagePathDecision::IncludeAndDescend {
                 stack.push((child.file_record_number, logical_path, ntfs_path));
             }
         }
@@ -49909,6 +51874,142 @@ fn read_image_ext_entry_bytes(
     }))
 }
 
+fn read_image_btrfs_entry_bytes(
+    entry: &EntryForBytes,
+    offset: u64,
+    length: usize,
+) -> Result<Option<EntryBytes>> {
+    if entry.source_kind != "image"
+        || entry.metadata_json["filesystem_parser"].as_str() != Some("rust-fs-btrfs")
+    {
+        return Ok(None);
+    }
+    let btrfs_path = entry.metadata_json["btrfs_path"]
+        .as_str()
+        .with_context(|| format!("Btrfs entry has no source path: {}", entry.logical_path))?;
+    let btrfs_path_bytes = match entry.metadata_json["btrfs_path_hex"].as_str() {
+        Some(path_hex) => parse_hex_pattern(path_hex).with_context(|| {
+            format!(
+                "Btrfs entry has an invalid exact-path encoding: {}",
+                entry.logical_path
+            )
+        })?,
+        None => btrfs_path.as_bytes().to_vec(),
+    };
+    let partition_size = require_image_partition_size_bytes(entry, "BTRFS")?;
+    let lvm = entry
+        .metadata_json
+        .get("lvm")
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            serde_json::from_value::<LiveLvmInfo>(value.clone()).with_context(|| {
+                format!(
+                    "Btrfs entry has invalid LVM2 provenance: {}",
+                    entry.logical_path
+                )
+            })
+        })
+        .transpose()?;
+    let filesystem = if let Some(lvm) = lvm {
+        btrfs_reader::BtrfsReader::open_lvm(
+            Path::new(&entry.source_path),
+            lvm.parent_partition_start_offset,
+            lvm.parent_partition_size_bytes,
+            &lvm.logical_volume_name,
+            &lvm.logical_volume_id,
+            partition_size,
+        )?
+    } else {
+        let start_offset = image_partition_start_offset(entry, "BTRFS")?;
+        btrfs_reader::BtrfsReader::open(
+            Path::new(&entry.source_path),
+            start_offset,
+            partition_size,
+        )?
+    };
+    let (bytes, total_size) = filesystem
+        .read_file_range(&btrfs_path_bytes, offset, length)
+        .with_context(|| format!("reading Btrfs entry {}", entry.logical_path))?;
+    let bytes_read = bytes.len();
+    Ok(Some(EntryBytes {
+        entry_id: entry.entry_id,
+        evidence_id: entry.evidence_id,
+        logical_path: entry.logical_path.clone(),
+        offset,
+        requested_length: length,
+        bytes_read,
+        total_size,
+        eof: offset.saturating_add(bytes_read as u64) >= total_size,
+        bytes,
+    }))
+}
+
+fn read_image_xfs_entry_bytes(
+    entry: &EntryForBytes,
+    offset: u64,
+    length: usize,
+) -> Result<Option<EntryBytes>> {
+    if entry.source_kind != "image"
+        || entry.metadata_json["filesystem_parser"].as_str() != Some("kdft-xfs")
+    {
+        return Ok(None);
+    }
+    let xfs_path = entry.metadata_json["xfs_path"]
+        .as_str()
+        .with_context(|| format!("XFS entry has no source path: {}", entry.logical_path))?;
+    let xfs_path_bytes = match entry.metadata_json["xfs_path_hex"].as_str() {
+        Some(path_hex) => parse_hex_pattern(path_hex).with_context(|| {
+            format!(
+                "XFS entry has an invalid exact-path encoding: {}",
+                entry.logical_path
+            )
+        })?,
+        None => xfs_path.as_bytes().to_vec(),
+    };
+    let partition_size = require_image_partition_size_bytes(entry, "XFS")?;
+    let lvm = entry
+        .metadata_json
+        .get("lvm")
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            serde_json::from_value::<LiveLvmInfo>(value.clone()).with_context(|| {
+                format!(
+                    "XFS entry has invalid LVM2 provenance: {}",
+                    entry.logical_path
+                )
+            })
+        })
+        .transpose()?;
+    let mut filesystem = if let Some(lvm) = lvm {
+        xfs_reader::XfsReader::open_lvm(
+            Path::new(&entry.source_path),
+            lvm.parent_partition_start_offset,
+            lvm.parent_partition_size_bytes,
+            &lvm.logical_volume_name,
+            &lvm.logical_volume_id,
+            partition_size,
+        )?
+    } else {
+        let start_offset = image_partition_start_offset(entry, "XFS")?;
+        xfs_reader::XfsReader::open(Path::new(&entry.source_path), start_offset, partition_size)?
+    };
+    let (bytes, total_size) = filesystem
+        .read_file_range(&xfs_path_bytes, offset, length)
+        .with_context(|| format!("reading XFS entry {}", entry.logical_path))?;
+    let bytes_read = bytes.len();
+    Ok(Some(EntryBytes {
+        entry_id: entry.entry_id,
+        evidence_id: entry.evidence_id,
+        logical_path: entry.logical_path.clone(),
+        offset,
+        requested_length: length,
+        bytes_read,
+        total_size,
+        eof: offset.saturating_add(bytes_read as u64) >= total_size,
+        bytes,
+    }))
+}
+
 fn read_image_fat_entry_bytes(
     entry: &EntryForBytes,
     offset: u64,
@@ -53851,7 +55952,18 @@ fn ensure_processing_pipeline_tables(conn: &Connection) -> Result<()> {
              completed_at TEXT,
              items_discovered INTEGER NOT NULL DEFAULT 0,
              items_indexed INTEGER NOT NULL DEFAULT 0,
-             diagnostics_json TEXT NOT NULL DEFAULT '{}'
+             diagnostics_json TEXT NOT NULL DEFAULT '{}',
+             elapsed_ms INTEGER NOT NULL DEFAULT 0,
+             candidates_completed INTEGER NOT NULL DEFAULT 0,
+             candidates_partial INTEGER NOT NULL DEFAULT 0,
+             candidates_failed INTEGER NOT NULL DEFAULT 0,
+             candidates_skipped INTEGER NOT NULL DEFAULT 0,
+             rows_produced INTEGER NOT NULL DEFAULT 0,
+             bytes_read INTEGER NOT NULL DEFAULT 0,
+             current_rate_per_sec REAL,
+             last_terminal_progress_at TEXT,
+             blocking_candidate_class TEXT,
+             stall_status TEXT NOT NULL DEFAULT 'healthy'
          );
          CREATE INDEX IF NOT EXISTS ix_processor_executions_job ON processor_executions(job_id);",
     )
@@ -53860,6 +55972,21 @@ fn ensure_processing_pipeline_tables(conn: &Connection) -> Result<()> {
         "ALTER TABLE processing_job_targets ADD COLUMN unlocked_for_session INTEGER NOT NULL DEFAULT 0",
         [],
     );
+    for alter_sql in [
+        "ALTER TABLE processor_executions ADD COLUMN elapsed_ms INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE processor_executions ADD COLUMN candidates_completed INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE processor_executions ADD COLUMN candidates_partial INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE processor_executions ADD COLUMN candidates_failed INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE processor_executions ADD COLUMN candidates_skipped INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE processor_executions ADD COLUMN rows_produced INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE processor_executions ADD COLUMN bytes_read INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE processor_executions ADD COLUMN current_rate_per_sec REAL",
+        "ALTER TABLE processor_executions ADD COLUMN last_terminal_progress_at TEXT",
+        "ALTER TABLE processor_executions ADD COLUMN blocking_candidate_class TEXT",
+        "ALTER TABLE processor_executions ADD COLUMN stall_status TEXT NOT NULL DEFAULT 'healthy'",
+    ] {
+        let _ = conn.execute(alter_sql, []);
+    }
     Ok(())
 }
 
@@ -53945,6 +56072,32 @@ pub fn record_processor_execution(
     Ok(conn.last_insert_rowid())
 }
 
+/// Structured per-stage telemetry persisted into `processor_executions`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProcessorExecutionTelemetry {
+    pub elapsed_ms: u64,
+    pub candidates_discovered: usize,
+    pub candidates_completed: usize,
+    pub candidates_partial: usize,
+    pub candidates_failed: usize,
+    pub candidates_skipped: usize,
+    pub rows_produced: usize,
+    pub bytes_read: u64,
+    pub current_rate_per_sec: Option<f64>,
+    pub last_terminal_progress_at: Option<String>,
+    pub blocking_candidate_class: Option<String>,
+    pub stall_status: String,
+}
+
+impl ProcessorExecutionTelemetry {
+    pub fn terminal_candidates(&self) -> usize {
+        self.candidates_completed
+            .saturating_add(self.candidates_partial)
+            .saturating_add(self.candidates_failed)
+            .saturating_add(self.candidates_skipped)
+    }
+}
+
 pub fn update_processor_execution_status(
     conn: &Connection,
     execution_id: i64,
@@ -53974,6 +56127,117 @@ pub fn update_processor_execution_status(
             "processor execution #{execution_id} could not be finalized: expected one row, updated {rows}"
         );
     }
+    Ok(())
+}
+
+/// Finalizes a `processor_executions` row with full structured performance
+/// telemetry (elapsed duration, candidate outcome counts, rows produced,
+/// bytes read, rate, last terminal progress UTC, blocking class, stall status).
+pub fn update_processor_execution_telemetry(
+    conn: &Connection,
+    execution_id: i64,
+    status: &str,
+    telemetry: &ProcessorExecutionTelemetry,
+    diagnostics_json: &serde_json::Value,
+) -> Result<()> {
+    let terminal = telemetry.terminal_candidates();
+    let stall_status = if telemetry.stall_status.is_empty() {
+        "healthy"
+    } else {
+        telemetry.stall_status.as_str()
+    };
+    let rows = conn.execute(
+        "UPDATE processor_executions
+         SET status = ?1,
+             completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+             items_discovered = ?2,
+             items_indexed = ?3,
+             diagnostics_json = ?4,
+             elapsed_ms = ?5,
+             candidates_completed = ?6,
+             candidates_partial = ?7,
+             candidates_failed = ?8,
+             candidates_skipped = ?9,
+             rows_produced = ?10,
+             bytes_read = ?11,
+             current_rate_per_sec = ?12,
+             last_terminal_progress_at = ?13,
+             blocking_candidate_class = ?14,
+             stall_status = ?15
+         WHERE id = ?16",
+        params![
+            status,
+            telemetry.candidates_discovered as i64,
+            terminal as i64,
+            &diagnostics_json.to_string(),
+            i64::try_from(telemetry.elapsed_ms).unwrap_or(i64::MAX),
+            telemetry.candidates_completed as i64,
+            telemetry.candidates_partial as i64,
+            telemetry.candidates_failed as i64,
+            telemetry.candidates_skipped as i64,
+            telemetry.rows_produced as i64,
+            i64::try_from(telemetry.bytes_read).unwrap_or(i64::MAX),
+            telemetry.current_rate_per_sec,
+            telemetry.last_terminal_progress_at.as_deref(),
+            telemetry.blocking_candidate_class.as_deref(),
+            stall_status,
+            execution_id,
+        ],
+    )?;
+    if rows != 1 {
+        bail!(
+            "processor execution #{execution_id} could not be finalized with telemetry: expected one row, updated {rows}"
+        );
+    }
+    Ok(())
+}
+
+/// Persists an in-flight telemetry heartbeat onto a running `processor_executions`
+/// row without setting `completed_at` or altering its `'running'` status.
+pub fn update_processor_execution_heartbeat(
+    conn: &Connection,
+    execution_id: i64,
+    telemetry: &ProcessorExecutionTelemetry,
+) -> Result<()> {
+    let terminal = telemetry.terminal_candidates();
+    let stall_status = if telemetry.stall_status.is_empty() {
+        "healthy"
+    } else {
+        telemetry.stall_status.as_str()
+    };
+    conn.execute(
+        "UPDATE processor_executions
+         SET items_discovered = ?1,
+             items_indexed = ?2,
+             elapsed_ms = ?3,
+             candidates_completed = ?4,
+             candidates_partial = ?5,
+             candidates_failed = ?6,
+             candidates_skipped = ?7,
+             rows_produced = ?8,
+             bytes_read = ?9,
+             current_rate_per_sec = ?10,
+             last_terminal_progress_at = ?11,
+             blocking_candidate_class = ?12,
+             stall_status = ?13
+         WHERE id = ?14 AND status = 'running'",
+        params![
+            telemetry.candidates_discovered as i64,
+            terminal as i64,
+            i64::try_from(telemetry.elapsed_ms).unwrap_or(i64::MAX),
+            telemetry.candidates_completed as i64,
+            telemetry.candidates_partial as i64,
+            telemetry.candidates_failed as i64,
+            telemetry.candidates_skipped as i64,
+            telemetry.rows_produced as i64,
+            i64::try_from(telemetry.bytes_read).unwrap_or(i64::MAX),
+            telemetry.current_rate_per_sec,
+            telemetry.last_terminal_progress_at.as_deref(),
+            telemetry.blocking_candidate_class.as_deref(),
+            stall_status,
+            execution_id,
+        ],
+    )?;
     Ok(())
 }
 
@@ -56758,6 +59022,15 @@ fn infer_evidence_kind(
             }
             "image"
         }
+        EvidenceKind::CollectedTriage => {
+            if !metadata.is_dir() {
+                bail!(
+                    "requested evidence kind collected_triage, but path is not a directory: {}",
+                    path.display()
+                );
+            }
+            "collected_triage"
+        }
         EvidenceKind::Auto => {
             if metadata.is_dir() {
                 "folder"
@@ -56818,7 +59091,7 @@ fn actual_file_path(source_kind: &str, source_path: &str, logical_path: &str) ->
             }
             Some(PathBuf::from(source_path))
         }
-        "folder" => {
+        "folder" | "collected_triage" => {
             let relative = logical_path.trim_start_matches('/');
             if relative.is_empty() {
                 return None;
@@ -57539,6 +59812,10 @@ fn option_path_to_string(path: Option<&Path>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_fixtures::{
+        add_inline_file_to_btrfs_test_image, build_lvm_btrfs_vmdk, build_lvm_xfs_vmdk,
+        build_partitioned_xfs_vmdk, write_monolithic_sparse_vmdk, write_single_linux_mbr_disk,
+    };
     use std::collections::HashSet;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -57616,6 +59893,7 @@ mod tests {
             capture_content: false,
             parse_emails: false,
             parse_browsers: true,
+            targeted_triage: true,
         };
         assert!(!deleted_ntfs_deep_enrichment_enabled(triage));
         assert!(deleted_ntfs_deep_enrichment_enabled(
@@ -57625,6 +59903,7 @@ mod tests {
             capture_content: false,
             parse_emails: true,
             parse_browsers: false,
+            targeted_triage: false,
         }));
     }
 
@@ -64775,6 +67054,7 @@ mod tests {
                 capture_content: false,
                 parse_emails: false,
                 parse_browsers: false,
+                targeted_triage: false,
             },
         )?;
         assert_eq!(result.status, "completed");
@@ -66603,6 +68883,7 @@ mod tests {
                 size_bytes: 2048,
                 browsable: true,
                 bitlocker: None,
+                lvm: None,
             },
             LiveVolume {
                 index: 1,
@@ -66614,6 +68895,7 @@ mod tests {
                 size_bytes: 4096,
                 browsable: true,
                 bitlocker: None,
+                lvm: None,
             },
         ];
 
@@ -66634,6 +68916,45 @@ mod tests {
         assert_eq!(gap.partition_number_one_based, None);
         assert_eq!(gap.volume_name, None);
         assert_eq!(gap.region, "partition-gap/unpartitioned");
+
+        let lvm_child_before_parent = vec![
+            LiveVolume {
+                index: 1,
+                volume_index_zero_based: 1,
+                partition_number_one_based: Some(1),
+                name: "001-lvm-vg-root".to_string(),
+                filesystem: "EXT".to_string(),
+                start_offset: 1024,
+                size_bytes: 512,
+                browsable: true,
+                bitlocker: None,
+                lvm: Some(LiveLvmInfo {
+                    parent_partition_start_offset: 1024,
+                    parent_partition_size_bytes: 2048,
+                    volume_group_name: "vg".to_string(),
+                    physical_volume_name: "pv0".to_string(),
+                    logical_volume_name: "root".to_string(),
+                    logical_volume_id: "lv-root".to_string(),
+                    reader_supported: true,
+                    warning: None,
+                }),
+            },
+            LiveVolume {
+                index: 0,
+                volume_index_zero_based: 0,
+                partition_number_one_based: Some(1),
+                name: "001-lvm2".to_string(),
+                filesystem: "LVM2".to_string(),
+                start_offset: 1024,
+                size_bytes: 2048,
+                browsable: false,
+                bitlocker: None,
+                lvm: None,
+            },
+        ];
+        let in_lvm_pv = classify_raw_hit_location("image", 1536, &lvm_child_before_parent);
+        assert_eq!(in_lvm_pv.volume_index_zero_based, Some(0));
+        assert_eq!(in_lvm_pv.filesystem.as_deref(), Some("LVM2"));
 
         let file = classify_raw_hit_location("file", 2048, &volumes);
         assert_eq!(file.partition_index, None);
@@ -68450,7 +70771,7 @@ mod tests {
     }
 
     #[test]
-    fn image_process_records_btrfs_volume_metadata() -> Result<()> {
+    fn image_process_records_btrfs_fallback_metadata() -> Result<()> {
         let case_path = unique_case_path("image-btrfs");
         create_test_case(&case_path)?;
         let evidence_dir = unique_temp_dir("image-btrfs-source");
@@ -68476,13 +70797,13 @@ mod tests {
                 max_entries: 100,
             },
         )?;
-        assert_eq!(processed.status, "completed");
+        assert_eq!(processed.status, "completed_with_diagnostics");
 
         let entries = list_filesystem_entries(&case_path, Some(evidence_id))?;
         let volume = entries
             .iter()
             .find(|entry| {
-                entry.metadata_json["filesystem_parser"].as_str() == Some("btrfs-metadata")
+                entry.metadata_json["filesystem_parser"].as_str() == Some("btrfs-fallback-metadata")
             })
             .expect("btrfs volume record should be indexed");
         assert_eq!(volume.metadata_json["filesystem"].as_str(), Some("btrfs"));
@@ -68501,6 +70822,444 @@ mod tests {
         assert!(volume.metadata_json["btrfs_fsid"]
             .as_str()
             .is_some_and(|fsid| fsid.len() == 32));
+
+        cleanup_case_path(&case_path);
+        let _ = fs::remove_dir_all(evidence_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn real_btrfs_image_is_browsable_and_indexes_read_only() -> Result<()> {
+        const IMAGE_BYTES: u64 = 128 * 1024 * 1024;
+        const FILE_NAME: &[u8] = b"incident-note.txt";
+        const PAYLOAD: &[u8] = b"KDFT Btrfs VMDK known-answer payload\n";
+        let case_path = unique_case_path("image-real-btrfs");
+        create_test_case(&case_path)?;
+        let evidence_dir = unique_temp_dir("image-real-btrfs-source");
+        let image_path = evidence_dir.join("real-btrfs.img");
+        let partitioned_disk_path = evidence_dir.join("suse-partitioned.img");
+        let vmdk_path = evidence_dir.join("suse-single-device.vmdk");
+        let image = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&image_path)?;
+        image.set_len(IMAGE_BYTES)?;
+        drop(image);
+
+        let device = fs_core::FileDevice::open_rw(&image_path)
+            .map_err(|error| anyhow!("opening Btrfs test device: {error}"))?;
+        fs_btrfs::mkfs::format(
+            &device,
+            &fs_btrfs::mkfs::Options {
+                label: Some("KDFT-BTRFS-TEST".to_string()),
+                ..Default::default()
+            },
+        )
+        .map_err(|error| anyhow!("formatting Btrfs test device: {error}"))?;
+        drop(device);
+        add_inline_file_to_btrfs_test_image(&image_path, FILE_NAME, PAYLOAD)?;
+
+        let volumes = list_image_volumes(&image_path)?;
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].filesystem, "BTRFS");
+        assert!(volumes[0].browsable);
+        assert_eq!(volumes[0].start_offset, 0);
+        assert_eq!(volumes[0].size_bytes, IMAGE_BYTES);
+
+        let root = list_image_directory(&image_path, 0, "/")?;
+        let note = root
+            .iter()
+            .find(|entry| entry.name == "incident-note.txt")
+            .expect("populated Btrfs root should list the known-answer file");
+        assert!(!note.is_dir);
+        assert_eq!(note.size_bytes, Some(PAYLOAD.len() as i64));
+        let (raw_bytes, raw_total) =
+            read_image_directory_bytes(&image_path, 0, "/incident-note.txt", 0, 512)?;
+        assert_eq!(raw_bytes, PAYLOAD);
+        assert_eq!(raw_total, PAYLOAD.len() as u64);
+        let recursive = list_image_tree_files(&image_path, 0, "/", 100)?;
+        assert_eq!(recursive.directories_visited, 1);
+        assert_eq!(recursive.files.len(), 1);
+        assert_eq!(recursive.files[0].name, "incident-note.txt");
+        assert!(!recursive.truncated);
+
+        let partition_start = write_single_linux_mbr_disk(&image_path, &partitioned_disk_path)?;
+        write_monolithic_sparse_vmdk(&partitioned_disk_path, &vmdk_path)?;
+        let vmdk_volumes = list_image_volumes(&vmdk_path)?;
+        assert_eq!(vmdk_volumes.len(), 1);
+        assert_eq!(vmdk_volumes[0].filesystem, "BTRFS");
+        assert!(vmdk_volumes[0].browsable);
+        assert_eq!(vmdk_volumes[0].start_offset, partition_start);
+        assert_eq!(vmdk_volumes[0].size_bytes, IMAGE_BYTES);
+        let vmdk_root = list_image_directory(&vmdk_path, 0, "/")?;
+        assert!(vmdk_root
+            .iter()
+            .any(|entry| entry.name == "incident-note.txt" && !entry.is_dir));
+        let (vmdk_bytes, vmdk_total) =
+            read_image_directory_bytes(&vmdk_path, 0, "/incident-note.txt", 0, 512)?;
+        assert_eq!(vmdk_bytes, PAYLOAD);
+        assert_eq!(vmdk_total, PAYLOAD.len() as u64);
+
+        let evidence_id = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: vmdk_path.clone(),
+                kind: EvidenceKind::Image,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )?;
+        let processed = process_evidence(
+            &case_path,
+            ProcessEvidenceOptions {
+                evidence_id,
+                max_entries: 100,
+            },
+        )?;
+        assert_eq!(processed.status, "completed");
+        let entries = list_filesystem_entries(&case_path, Some(evidence_id))?;
+        let volume = entries
+            .iter()
+            .find(|entry| {
+                entry.metadata_json["filesystem_parser"].as_str() == Some("rust-fs-btrfs")
+                    && entry.metadata_json["artifact_kind"].as_str() == Some("filesystem_volume")
+            })
+            .expect("read-only Btrfs volume should be indexed");
+        assert_eq!(volume.entry_kind, "directory");
+        assert_eq!(
+            volume.metadata_json["btrfs_label"].as_str(),
+            Some("KDFT-BTRFS-TEST")
+        );
+        assert_eq!(volume.metadata_json["btrfs_num_devices"].as_u64(), Some(1));
+        assert_eq!(volume.metadata_json["read_only"].as_bool(), Some(true));
+        assert_eq!(
+            volume.metadata_json["partition_start_offset"].as_u64(),
+            Some(partition_start)
+        );
+        let indexed_note = entries
+            .iter()
+            .find(|entry| entry.name == "incident-note.txt")
+            .expect("Btrfs file inside VMDK should be indexed");
+        assert_eq!(
+            indexed_note.metadata_json["btrfs_path"].as_str(),
+            Some("/incident-note.txt")
+        );
+        assert_eq!(
+            indexed_note.metadata_json["btrfs_path_hex"].as_str(),
+            Some("2f696e636964656e742d6e6f74652e747874")
+        );
+        assert_eq!(
+            indexed_note.metadata_json["offset_coordinate_system"].as_str(),
+            Some("logical_file_bytes")
+        );
+        let indexed_bytes = read_filesystem_entry_bytes(
+            &case_path,
+            ReadEntryBytesOptions {
+                entry_id: indexed_note.id,
+                offset: 0,
+                length: 512,
+            },
+        )?;
+        assert_eq!(indexed_bytes.bytes, PAYLOAD);
+        assert_eq!(indexed_bytes.total_size, PAYLOAD.len() as u64);
+        let location = filesystem_entry_disk_location(&case_path, indexed_note.id)?;
+        assert!(!location.available);
+        assert!(!location.direct_logical_mapping);
+        assert!(location.warning.as_deref().is_some_and(|warning| {
+            warning.contains("Btrfs logical file bytes are reconstructable")
+        }));
+
+        cleanup_case_path(&case_path);
+        let _ = fs::remove_dir_all(evidence_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn lvm_btrfs_vmdk_is_browsable_indexed_and_byte_readable() -> Result<()> {
+        const FILE_NAME: &[u8] = b"lvm-incident-note.txt";
+        const PAYLOAD: &[u8] = b"KDFT LVM2 Btrfs known-answer payload\n";
+        let case_path = unique_case_path("image-lvm-btrfs");
+        create_test_case(&case_path)?;
+        let evidence_dir = unique_temp_dir("image-lvm-btrfs-source");
+        let fixture = build_lvm_btrfs_vmdk(&evidence_dir, "KDFT-LVM-BTRFS", FILE_NAME, PAYLOAD)?;
+
+        let volumes = list_image_volumes(&fixture.vmdk_path)?;
+        assert_eq!(volumes.len(), 2);
+        assert_eq!(volumes[0].filesystem, "LVM2");
+        assert!(!volumes[0].browsable);
+        assert_eq!(volumes[0].start_offset, fixture.partition_start);
+        let logical = &volumes[1];
+        assert_eq!(logical.filesystem, "BTRFS");
+        assert!(logical.browsable);
+        assert_eq!(logical.size_bytes, fixture.logical_volume_size);
+        let lvm = logical.lvm.as_ref().context("missing LVM2 provenance")?;
+        assert_eq!(lvm.volume_group_name, fixture.volume_group_name);
+        assert_eq!(lvm.logical_volume_name, fixture.logical_volume_name);
+        assert_eq!(lvm.parent_partition_start_offset, fixture.partition_start);
+
+        let root = list_image_directory(&fixture.vmdk_path, 1, "/")?;
+        assert!(root
+            .iter()
+            .any(|entry| entry.name == "lvm-incident-note.txt" && !entry.is_dir));
+        let (live_bytes, live_total) =
+            read_image_directory_bytes(&fixture.vmdk_path, 1, "/lvm-incident-note.txt", 0, 512)?;
+        assert_eq!(live_bytes, PAYLOAD);
+        assert_eq!(live_total, PAYLOAD.len() as u64);
+
+        let evidence_id = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: fixture.vmdk_path.clone(),
+                kind: EvidenceKind::Image,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )?;
+        let processed = process_evidence(
+            &case_path,
+            ProcessEvidenceOptions {
+                evidence_id,
+                max_entries: 100,
+            },
+        )?;
+        assert_eq!(processed.status, "completed");
+        let entries = list_filesystem_entries(&case_path, Some(evidence_id))?;
+        let indexed_note = entries
+            .iter()
+            .find(|entry| entry.name == "lvm-incident-note.txt")
+            .context("LVM2 Btrfs file was not indexed")?;
+        assert_eq!(
+            indexed_note.metadata_json["volume_index_zero_based"].as_u64(),
+            Some(1)
+        );
+        assert!(indexed_note.metadata_json["partition_start_offset"].is_null());
+        assert_eq!(
+            indexed_note.metadata_json["parent_partition_start_offset"].as_u64(),
+            Some(fixture.partition_start)
+        );
+        assert_eq!(
+            indexed_note.metadata_json["lvm"]["logical_volume_name"].as_str(),
+            Some("rootlv")
+        );
+        let indexed_bytes = read_filesystem_entry_bytes(
+            &case_path,
+            ReadEntryBytesOptions {
+                entry_id: indexed_note.id,
+                offset: 0,
+                length: 512,
+            },
+        )?;
+        assert_eq!(indexed_bytes.bytes, PAYLOAD);
+        let location = filesystem_entry_disk_location(&case_path, indexed_note.id)?;
+        assert!(!location.available);
+        assert_eq!(location.partition_start_offset, None);
+
+        cleanup_case_path(&case_path);
+        let _ = fs::remove_dir_all(evidence_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn xfs_vmdk_is_browsable_indexed_and_byte_readable() -> Result<()> {
+        const NOTE_PAYLOAD: &[u8] = b"KDFT XFS VMDK extent-backed known-answer payload\n";
+        const NESTED_PAYLOAD: &[u8] = b"NAME=\"Linux XFS\"\nID=xfs-test\n";
+        let case_path = unique_case_path("image-xfs-vmdk");
+        create_test_case(&case_path)?;
+        let evidence_dir = unique_temp_dir("image-xfs-vmdk-source");
+        let fixture =
+            build_partitioned_xfs_vmdk(&evidence_dir, "KDFT-XFS", NOTE_PAYLOAD, NESTED_PAYLOAD)?;
+
+        let volumes = list_image_volumes(&fixture.vmdk_path)?;
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].filesystem, "XFS");
+        assert!(volumes[0].browsable);
+        assert_eq!(volumes[0].start_offset, fixture.partition_start);
+        assert_eq!(volumes[0].size_bytes, fixture.filesystem_size);
+
+        let root = list_image_directory(&fixture.vmdk_path, 0, "/")?;
+        assert!(root.iter().any(|e| e.name == "etc" && e.is_dir));
+        assert!(root.iter().any(|e| e.name == "note.txt" && !e.is_dir));
+        assert!(root.iter().any(|e| e.name == "inline.txt" && !e.is_dir));
+        assert!(root.iter().any(|e| e.name == "latest.lnk" && e.symlink));
+
+        let etc = list_image_directory(&fixture.vmdk_path, 0, "/etc")?;
+        assert_eq!(etc.len(), 1);
+        assert_eq!(etc[0].name, "os-release");
+
+        let (live_note, live_total) =
+            read_image_directory_bytes(&fixture.vmdk_path, 0, "/note.txt", 0, 512)?;
+        assert_eq!(live_note, NOTE_PAYLOAD);
+        assert_eq!(live_total, NOTE_PAYLOAD.len() as u64);
+
+        let (live_nested, nested_total) =
+            read_image_directory_bytes(&fixture.vmdk_path, 0, "/etc/os-release", 0, 512)?;
+        assert_eq!(live_nested, NESTED_PAYLOAD);
+        assert_eq!(nested_total, NESTED_PAYLOAD.len() as u64);
+
+        let tree = list_image_tree_files(&fixture.vmdk_path, 0, "/", 100)?;
+        assert!(!tree.file_limit_reached);
+        assert_eq!(tree.skipped_count, 1);
+        assert!(tree
+            .skipped
+            .iter()
+            .any(|msg| msg.contains("symbolic link not followed")));
+        assert!(tree
+            .files
+            .iter()
+            .any(|f| f.relative_path == "etc/os-release"));
+        assert!(tree.files.iter().any(|f| f.relative_path == "note.txt"));
+        assert!(!tree.files.iter().any(|f| f.relative_path == "latest.lnk"));
+
+        let evidence_id = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: fixture.vmdk_path.clone(),
+                kind: EvidenceKind::Image,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )?;
+        let processed = process_evidence(
+            &case_path,
+            ProcessEvidenceOptions {
+                evidence_id,
+                max_entries: 100,
+            },
+        )?;
+        assert_eq!(processed.status, "completed");
+
+        let entries = list_filesystem_entries(&case_path, Some(evidence_id))?;
+        let indexed_nested = entries
+            .iter()
+            .find(|e| e.metadata_json["xfs_path"].as_str() == Some("/etc/os-release"))
+            .context("nested XFS file should be indexed")?;
+        assert_eq!(
+            indexed_nested.metadata_json["filesystem_parser"].as_str(),
+            Some("kdft-xfs")
+        );
+        assert_eq!(
+            indexed_nested.metadata_json["partition_start_offset"].as_u64(),
+            Some(fixture.partition_start)
+        );
+        assert_eq!(
+            indexed_nested.metadata_json["offset_coordinate_system"].as_str(),
+            Some("logical_file_bytes")
+        );
+        let indexed_link = entries
+            .iter()
+            .find(|e| e.metadata_json["xfs_path"].as_str() == Some("/latest.lnk"))
+            .context("XFS symlink should be indexed")?;
+        assert_eq!(
+            indexed_link.metadata_json["xfs_is_symlink"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            indexed_link.metadata_json["xfs_symlink_target"].as_str(),
+            Some("/etc/os-release")
+        );
+
+        let indexed_bytes = read_filesystem_entry_bytes(
+            &case_path,
+            ReadEntryBytesOptions {
+                entry_id: indexed_nested.id,
+                offset: 0,
+                length: 512,
+            },
+        )?;
+        assert_eq!(indexed_bytes.bytes, NESTED_PAYLOAD);
+        assert_eq!(indexed_bytes.total_size, NESTED_PAYLOAD.len() as u64);
+
+        let location = filesystem_entry_disk_location(&case_path, indexed_nested.id)?;
+        assert!(!location.available);
+        assert!(!location.direct_logical_mapping);
+
+        cleanup_case_path(&case_path);
+        let _ = fs::remove_dir_all(evidence_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn lvm_xfs_vmdk_is_browsable_indexed_and_byte_readable() -> Result<()> {
+        const NOTE_PAYLOAD: &[u8] = b"KDFT LVM2 XFS known-answer payload\n";
+        const NESTED_PAYLOAD: &[u8] = b"NAME=\"LVM XFS\"\nID=lvm-xfs\n";
+        let case_path = unique_case_path("image-lvm-xfs");
+        create_test_case(&case_path)?;
+        let evidence_dir = unique_temp_dir("image-lvm-xfs-source");
+        let fixture =
+            build_lvm_xfs_vmdk(&evidence_dir, "KDFT-LVMXFS", NOTE_PAYLOAD, NESTED_PAYLOAD)?;
+
+        let volumes = list_image_volumes(&fixture.vmdk_path)?;
+        assert_eq!(volumes.len(), 2);
+        assert_eq!(volumes[0].filesystem, "LVM2");
+        assert!(!volumes[0].browsable);
+        assert_eq!(volumes[1].filesystem, "XFS");
+        assert!(volumes[1].browsable);
+        assert_eq!(volumes[1].size_bytes, fixture.logical_volume_size);
+        let lvm = volumes[1].lvm.as_ref().context("missing LVM2 provenance")?;
+        assert_eq!(lvm.volume_group_name, fixture.volume_group_name);
+        assert_eq!(lvm.logical_volume_name, fixture.logical_volume_name);
+        assert_eq!(lvm.parent_partition_start_offset, fixture.partition_start);
+
+        let root = list_image_directory(&fixture.vmdk_path, 1, "/")?;
+        assert!(root.iter().any(|e| e.name == "etc" && e.is_dir));
+        assert!(root.iter().any(|e| e.name == "note.txt" && !e.is_dir));
+
+        let (live_bytes, live_total) =
+            read_image_directory_bytes(&fixture.vmdk_path, 1, "/etc/os-release", 0, 512)?;
+        assert_eq!(live_bytes, NESTED_PAYLOAD);
+        assert_eq!(live_total, NESTED_PAYLOAD.len() as u64);
+
+        let evidence_id = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: fixture.vmdk_path.clone(),
+                kind: EvidenceKind::Image,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )?;
+        let processed = process_evidence(
+            &case_path,
+            ProcessEvidenceOptions {
+                evidence_id,
+                max_entries: 100,
+            },
+        )?;
+        assert_eq!(processed.status, "completed");
+
+        let entries = list_filesystem_entries(&case_path, Some(evidence_id))?;
+        let indexed_note = entries
+            .iter()
+            .find(|e| e.metadata_json["xfs_path"].as_str() == Some("/note.txt"))
+            .context("LVM2 XFS file was not indexed")?;
+        assert_eq!(
+            indexed_note.metadata_json["volume_index_zero_based"].as_u64(),
+            Some(1)
+        );
+        assert!(indexed_note.metadata_json["partition_start_offset"].is_null());
+        assert_eq!(
+            indexed_note.metadata_json["parent_partition_start_offset"].as_u64(),
+            Some(fixture.partition_start)
+        );
+        assert_eq!(
+            indexed_note.metadata_json["lvm"]["volume_group_name"].as_str(),
+            Some("xfsvg")
+        );
+
+        let indexed_bytes = read_filesystem_entry_bytes(
+            &case_path,
+            ReadEntryBytesOptions {
+                entry_id: indexed_note.id,
+                offset: 0,
+                length: 512,
+            },
+        )?;
+        assert_eq!(indexed_bytes.bytes, NOTE_PAYLOAD);
+
+        let location = filesystem_entry_disk_location(&case_path, indexed_note.id)?;
+        assert!(!location.available);
+        assert_eq!(location.partition_start_offset, None);
 
         cleanup_case_path(&case_path);
         let _ = fs::remove_dir_all(evidence_dir);
@@ -77133,7 +79892,7 @@ mod tests {
         }
 
         assert_eq!(
-            relink_ext_browser_derived_provenance(&conn, case_id, evidence_id, job_id, 1,)?,
+            relink_ext_browser_derived_provenance(&conn, case_id, evidence_id, job_id, 0, 1,)?,
             70
         );
         let metadata_json: String = conn.query_row(
@@ -83723,6 +86482,7 @@ mod tests {
                 capture_content: false,
                 parse_emails: false,
                 parse_browsers: false,
+                targeted_triage: false,
             },
         )?;
         assert_eq!(index.status, "completed");
@@ -83801,6 +86561,7 @@ mod tests {
                 capture_content: false,
                 parse_emails: false,
                 parse_browsers: false,
+                targeted_triage: false,
             },
         )?;
 
@@ -83859,6 +86620,7 @@ mod tests {
                 capture_content: false,
                 parse_emails: false,
                 parse_browsers: false,
+                targeted_triage: false,
             },
         )?;
 
@@ -83951,6 +86713,7 @@ mod tests {
                 capture_content: false,
                 parse_emails: false,
                 parse_browsers: false,
+                targeted_triage: false,
             },
         )?;
 

@@ -70,6 +70,28 @@ pub enum TopLevelTab {
     Reports,
 }
 
+/// One selected evidence source is presented through mutually exclusive tabs
+/// so byte views and metadata never overlap or compete for pane space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EvidenceDetailTab {
+    #[default]
+    HexAscii,
+    TextPreview,
+    Strings,
+    Properties,
+}
+
+impl EvidenceDetailTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HexAscii => "Hex / ASCII",
+            Self::TextPreview => "Text Preview",
+            Self::Strings => "Strings",
+            Self::Properties => "Properties",
+        }
+    }
+}
+
 impl TopLevelTab {
     pub fn label(&self) -> &'static str {
         match self {
@@ -323,7 +345,18 @@ pub struct ProcessingOptionsDialogState {
     pub evidence_id: i64,
     pub evidence_name: String,
     pub evidence_path: String,
+    pub evidence_source_kind: String,
     pub volumes: Vec<EvidenceVolume>,
+    /// Structured role/LVM details for `volumes`, matched by index and exact
+    /// geometry. Empty when inspection was unavailable; the dialog then falls
+    /// back to the plain volume label.
+    pub volume_details: Vec<kdft_desktop_core::processing::VolumeInclusion>,
+    /// True while the structured read-only partition/LVM inspection is
+    /// running on a background worker. The plain volume list stays usable.
+    pub volume_details_loading: bool,
+    /// Non-fatal inspection failure. Existing volume geometry remains
+    /// selectable without making an unproven LVM role claim.
+    pub volume_details_error: Option<String>,
     pub selected_volumes: Vec<usize>,
     pub preset: ProcessingPreset,
     pub groups: ProcessorGroupSelection,
@@ -340,7 +373,11 @@ impl Default for ProcessingOptionsDialogState {
             evidence_id: 0,
             evidence_name: String::new(),
             evidence_path: String::new(),
+            evidence_source_kind: "image".to_string(),
             volumes: Vec::new(),
+            volume_details: Vec::new(),
+            volume_details_loading: false,
+            volume_details_error: None,
             selected_volumes: Vec::new(),
             preset: ProcessingPreset::FullForensicAnalysis,
             groups: ProcessorGroupSelection::default(),

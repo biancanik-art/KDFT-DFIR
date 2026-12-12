@@ -15,11 +15,13 @@ chrome-cache-parser.workspace = true
 codepage-strings.workspace = true
 disk-forensic.workspace = true
 encoding_rs.workspace = true
+embedded-io-adapters.workspace = true
 evtx.workspace = true
 ewf.workspace = true
 flate2.workspace = true
 ext4.workspace = true
 fatfs.workspace = true
+lamlvm.workspace = true
 mft.workspace = true
 ntfs.workspace = true
 nom.workspace = true
@@ -30,12 +32,19 @@ positioned-io2.workspace = true
 quick-xml.workspace = true
 rayon.workspace = true
 rusqlite.workspace = true
+rust-fs-btrfs.workspace = true
+rust-fs-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 vdi.workspace = true
 zip.workspace = true
 xpress-huffman.workspace = true
+
+[features]
+# Scratch-evidence builders for downstream crates' tests only. Enable via
+# dev-dependencies; never in shipped binaries.
+test-fixtures = []
 
 [[test]]
 name = "pst_tests"

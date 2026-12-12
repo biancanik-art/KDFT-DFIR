@@ -966,7 +966,7 @@ impl NativeBookmarkService {
                     })?;
                     (volume.name.clone(), volume.filesystem.clone())
                 }
-                "folder" => (String::new(), "LOCAL".to_string()),
+                "folder" | "collected_triage" => (String::new(), "LOCAL".to_string()),
                 other => bail!("recursive live bookmarking is not available for {other} evidence"),
             };
 

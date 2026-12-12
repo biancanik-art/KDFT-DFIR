@@ -16,20 +16,21 @@ use kdft_case::{
     export_indexed_browser_profile, export_indexed_browser_profile_with_bitlocker,
     export_local_file, export_local_tree, filesystem_entry_by_id, filesystem_entry_count,
     filesystem_entry_disk_location, hash_evidence, import_browser_artifacts_into_evidence,
-    import_browser_history, import_browser_history_for_family, list_bookmark_folders,
-    list_bookmark_items, list_bookmarks, list_evidence, list_evidence_tree_entries_limited,
-    list_filesystem_entries_for_timeline, max_filesystem_entry_id, parse_archive_artifacts,
-    parse_document_artifacts, parse_embedded_mailboxes, parse_identity_artifacts,
-    read_filesystem_entry_bytes, record_live_export, record_live_export_with_source_kind,
-    record_live_tree_export, record_live_tree_export_with_source_kind,
-    record_processing_pass_failure_audit, record_report_export, recover_filesystem_entry,
-    remove_bookmark, remove_bookmark_item, remove_evidence, render_report, report_data,
-    report_data_with_directory_structure, set_evidence_display_timezone,
-    stream_bookmark_live_folder, AddEvidenceOptions, AnalyzeSignaturesOptions, BookmarkType,
-    BrowserDatabaseDetected, BrowserFamily, CarveOptions, CreateBookmarkItemOptions,
-    CreateBookmarkOptions, CreateCaseOptions, DeepSearchOptions, EvidenceKind,
-    ImportBrowserArtifactsIntoEvidenceOptions, ImportBrowserHistoryOptions, ProcessEvidenceOptions,
-    ReadEntryBytesOptions, RecoverEntryOptions,
+    import_browser_history, import_browser_history_for_family,
+    linux_cloud_artifacts::{parse_linux_cloud_artifacts, LinuxCloudArtifactFilter},
+    list_bookmark_folders, list_bookmark_items, list_bookmarks, list_evidence,
+    list_evidence_tree_entries_limited, list_filesystem_entries_for_timeline,
+    max_filesystem_entry_id, parse_archive_artifacts, parse_document_artifacts,
+    parse_embedded_mailboxes, parse_identity_artifacts, read_filesystem_entry_bytes,
+    record_live_export, record_live_export_with_source_kind, record_live_tree_export,
+    record_live_tree_export_with_source_kind, record_processing_pass_failure_audit,
+    record_report_export, recover_filesystem_entry, remove_bookmark, remove_bookmark_item,
+    remove_evidence, render_report, report_data, report_data_with_directory_structure,
+    set_evidence_display_timezone, stream_bookmark_live_folder, AddEvidenceOptions,
+    AnalyzeSignaturesOptions, BookmarkType, BrowserDatabaseDetected, BrowserFamily, CarveOptions,
+    CreateBookmarkItemOptions, CreateBookmarkOptions, CreateCaseOptions, DeepSearchOptions,
+    EvidenceKind, ImportBrowserArtifactsIntoEvidenceOptions, ImportBrowserHistoryOptions,
+    ProcessEvidenceOptions, ReadEntryBytesOptions, RecoverEntryOptions,
 };
 use kdft_desktop_core::processing::{ProcessingPreset, ProcessorGroupSelection};
 use serde::de::DeserializeOwned;
@@ -3441,6 +3442,7 @@ fn api_process_evidence_tracked(
             capture_content: processor_selection.hashing_content_capture,
             parse_emails: processor_selection.email,
             parse_browsers: processor_selection.browser_activity,
+            targeted_triage: request.processing_preset.as_deref() == Some("ir_triage"),
         },
         bitlocker_ctx,
     )?;
@@ -3654,12 +3656,13 @@ fn processing_preset(value: &str) -> Result<ProcessingPreset> {
         "ir" | "triage" | "ir_triage" | "incident_response_triage" => {
             Ok(ProcessingPreset::IncidentResponseTriage)
         }
+        "collected_triage" => Ok(ProcessingPreset::CollectedTriage),
         "filesystem" | "filesystem_only" | "filesystem_metadata_only" => {
             Ok(ProcessingPreset::FilesystemMetadataOnly)
         }
         "custom" => Ok(ProcessingPreset::Custom),
         other => bail!(
-            "unsupported processing_preset '{other}'; expected full_forensic, ir_triage, filesystem_metadata_only, or custom"
+            "unsupported processing_preset '{other}'; expected full_forensic, ir_triage, collected_triage, filesystem_metadata_only, or custom"
         ),
     }
 }
@@ -3674,6 +3677,14 @@ fn resolved_processor_selection(
     let has_named_preset = request.processing_preset.is_some();
     if let Some(value) = request.processing_preset.as_deref() {
         processing_preset(value)?.apply(&mut groups);
+    } else {
+        // Requests from pre-Linux/AWS clients have no way to express these
+        // new processor groups. Preserve their historical Windows-focused
+        // behavior instead of silently adding an extra parsing stage. Current
+        // clients select the groups through a named preset or the complete
+        // shared processor selection below.
+        groups.linux_system_artifacts = false;
+        groups.aws_cloud_artifacts = false;
     }
 
     // Backward-compatible legacy overlays. Omitted switches retain the chosen
@@ -3755,6 +3766,7 @@ fn optional_processing_stage_count(
         + usize::from(groups.email)
         + usize::from(groups.browser_activity)
         + usize::from(groups.accounts_identity)
+        + usize::from(groups.linux_system_artifacts || groups.aws_cloud_artifacts)
 }
 
 /// The additive run-processors endpoint may also backfill content_head for an
@@ -4060,6 +4072,41 @@ fn append_optional_processing_passes(
                     "identity parsing",
                     tracker,
                     || parse_identity_artifacts(case_path, request.evidence_id),
+                )?,
+            );
+        }
+    }
+    if tracker.is_cancellation_requested() {
+        return Ok(OptionalPassesOutcome::Cancelled);
+    }
+    if processor_selection.linux_system_artifacts || processor_selection.aws_cloud_artifacts {
+        begin_processing_stage(
+            tracker,
+            stage_index,
+            stage_count,
+            "Linux and AWS artifact parsing",
+            "sources",
+        );
+        if is_unlocked_bitlocker {
+            extras.insert("linux_cloud_parsing".to_string(), skip_msg.clone());
+        } else {
+            extras.insert(
+                "linux_cloud_parsing".to_string(),
+                run_optional_processing_pass(
+                    case_path,
+                    request.evidence_id,
+                    "Linux and AWS artifact parsing",
+                    tracker,
+                    || {
+                        parse_linux_cloud_artifacts(
+                            case_path,
+                            request.evidence_id,
+                            LinuxCloudArtifactFilter {
+                                linux_system_artifacts: processor_selection.linux_system_artifacts,
+                                aws_cloud_artifacts: processor_selection.aws_cloud_artifacts,
+                            },
+                        )
+                    },
                 )?,
             );
         }
@@ -6614,7 +6661,7 @@ mod tests {
 
         let groups = resolved_processor_selection(&request).unwrap();
         assert!(groups.filesystem_metadata);
-        assert!(groups.deleted_recovery_metadata);
+        assert!(!groups.deleted_recovery_metadata);
         assert!(groups.windows_registry);
         assert!(!groups.registry_full_tree);
         assert!(groups.windows_event_logs);
@@ -6624,6 +6671,8 @@ mod tests {
         assert!(groups.srum_network);
         assert!(groups.browser_activity);
         assert!(groups.accounts_identity);
+        assert!(groups.linux_system_artifacts);
+        assert!(groups.aws_cloud_artifacts);
         assert!(!groups.email);
         assert!(!groups.archives_containers);
         assert!(!groups.office_documents);
@@ -6645,6 +6694,8 @@ mod tests {
             browser_activity: false,
             email: false,
             accounts_identity: false,
+            linux_system_artifacts: false,
+            aws_cloud_artifacts: false,
             archives_containers: false,
             office_documents: false,
             hashing_content_capture: false,
@@ -8050,6 +8101,7 @@ mod tests {
                 capture_content: false,
                 parse_emails: false,
                 parse_browsers: false,
+                targeted_triage: false,
             },
         )?;
 
@@ -8143,6 +8195,7 @@ mod tests {
                 capture_content: false,
                 parse_emails: false,
                 parse_browsers: false,
+                targeted_triage: false,
             },
         )?;
         let conn = Connection::open(&case_path)?;
@@ -8201,6 +8254,7 @@ mod tests {
                 capture_content: true,
                 parse_emails: false,
                 parse_browsers: false,
+                targeted_triage: false,
             },
         )?;
         let expected_job_id = index_result.job_id;
@@ -12836,7 +12890,7 @@ const INDEX_HTML: &str = r###"<!doctype html>
               <details id="processingOptions" class="processing-options" title="Processors can be rerun additively. Legacy OLE, structured Unix syslog, and picture-content analysis do not yet have dedicated decoders; Deep Search already uses captured content and extracted parser text.">
                 <summary class="muted tiny">Processors</summary>
                 <div class="processing-options-grid">
-                  <label title="Uses the same processor-group definitions as KDFT Desktop. Choose Custom to alter individual modules.">Processing preset<select id="optProcessingPreset"><option value="full_forensic">Full forensic analysis</option><option value="ir_triage">Incident-response triage</option><option value="filesystem_metadata_only">Filesystem metadata only</option><option value="custom">Custom</option></select></label>
+                  <label title="Uses the same processor-group definitions as KDFT Desktop. Choose Custom to alter individual modules.">Processing preset<select id="optProcessingPreset"><option value="full_forensic">Full forensic analysis</option><option value="ir_triage">Incident-response triage</option><option value="collected_triage">Collected Triage</option><option value="filesystem_metadata_only">Filesystem metadata only</option><option value="custom">Custom</option></select></label>
                   <label class="check-option" title="Re-read the evidence file system and replace the existing indexed snapshot before running the selected processors. Leave this OFF to add or rerun processors without deleting previously indexed files or other processor results."><input type="checkbox" id="optReindexFilesystem"> Re-index filesystem (rebuild snapshot)</label>
                   <label class="check-option" title="Read each file's leading bytes into the case for Deep Search content matching. Turning this OFF gives a much faster metadata-only index (names, paths, timestamps, sizes, offsets) - content search then reports 'not indexed' for this evidence until re-processed with content on."><input type="checkbox" id="optCaptureContent" checked> Capture file content for search</label>
                   <label class="check-option" title="Stream every indexed .eml / RFC-822 candidate without a file-size cap and parse PFF-compatible PST/OST/NST mailboxes. The native reader supports ANSI v14/v15 and classic Unicode v23. Unicode v36 (4K) and v37 (WIP-capable; protection not determined) are recognized and reported as unsupported, never decoded as classic. MIME body/attachment decoding remains separately disclosed."><input type="checkbox" id="optParseEmails" checked> Email messages</label>
@@ -12846,6 +12900,8 @@ const INDEX_HTML: &str = r###"<!doctype html>
                   <label class="check-option" title="Signature-carve the whole decoded media after indexing (can take long on large images). Carved lengths are marked verified or not-verified per file."><input type="checkbox" id="optRunCarve"> Carve by file signature</label>
                   <label class="check-option" title="Detect browser profiles among the indexed entries (Chromium History, Firefox places.sqlite, Safari History.db) and parse their visit/download/login records into the case."><input type="checkbox" id="optRunBrowserParse" checked> Browser artifacts</label>
                   <label class="check-option" title="Extract local accounts, SID-to-profile mappings, browser accounts, host/network configuration, IP/DNS/gateway values, and Wi-Fi profiles; recognize known credential stores and sensitive values only at exact structured fields. Ordinary metadata stores the source locator, material state, byte length, and SHA-256 while withholding the value. Protected material is never presented as plaintext."><input type="checkbox" id="optParseIdentities" checked> Identities, accounts, networks and secrets</label>
+                  <label class="check-option" title="Normalize Linux accounts, groups, OS identity, audit, authentication, kernel, system, and cloud-init logs from images or collected triage folders."><input type="checkbox" id="optParseLinuxArtifacts" checked> Linux system and logs</label>
+                  <label class="check-option" title="Normalize AWS CloudTrail, GuardDuty, VPC Flow Logs, and profile metadata. Credential values are withheld; only field name, length, and SHA-256 are retained."><input type="checkbox" id="optParseAwsArtifacts" checked> AWS cloud artifacts</label>
                   <label class="check-option" title="Recover each indexed ZIP candidate and parse its members into provenance-linked records. Exact package names, CRC, sizes, compression, and complete textual-member segments are retained."><input type="checkbox" id="optParseArchives" checked> ZIP archive members</label>
                   <label class="check-option" title="Identify Office Open XML packages from their internal content declarations, regardless of filename extension, then extract Word document text and spreadsheet cells/formulas into searchable segments and previews."><input type="checkbox" id="optParseDocuments" checked> Office documents and spreadsheets</label>
                   <label class="check-option" title="Master switch for all supported Windows processor groups below."><input type="checkbox" id="optParseWindowsArtifacts" checked> All Windows artifacts</label>
@@ -12857,7 +12913,7 @@ const INDEX_HTML: &str = r###"<!doctype html>
                   <label class="check-option" title="Parse scheduled-task XML definitions."><input type="checkbox" id="optParseScheduledTasks" checked> Scheduled tasks</label>
                   <label class="check-option" title="Parse supported SRUM application and network-usage records; unsupported table variants remain explicitly disclosed."><input type="checkbox" id="optParseSrum" checked> SRUM network and application usage</label>
                 </div>
-                <p class="muted tiny">Scope note: generic legacy OLE documents, structured Unix syslog records, and picture-content analysis do not yet have dedicated parsers. Deep Search already uses captured file content and extracted parser text, so a second misleading “keyword index” switch is not needed.</p>
+                <p class="muted tiny">Scope note: Linux/AWS records are normalized into searchable, CSV-ready fields. Generic legacy OLE and picture-content analysis remain outside the dedicated parser set.</p>
               </details>
               <div class="row" id="historyOptionsRow" hidden>
                 <label>Max visits (0 = all)<input id="historyMaxVisits" type="number" min="0" value="0"></label>
@@ -15313,27 +15369,34 @@ const INDEX_HTML: &str = r###"<!doctype html>
     // with every Process / Analyze run. Checkbox state persists in
     // localStorage so a chosen profile sticks across sessions.
     const WINDOWS_PROCESSOR_CHECKBOXES = ["optParseRegistry", "optParseEventLogs", "optParseLnkJumpLists", "optParsePrefetch", "optParseScheduledTasks", "optParseSrum"];
-    const PRESET_PROCESSOR_CHECKBOXES = ["optCaptureContent", "optParseEmails", "optRunBrowserParse", "optParseIdentities", "optParseArchives", "optParseDocuments", ...WINDOWS_PROCESSOR_CHECKBOXES, "optRegistryFullTree"];
+    const PRESET_PROCESSOR_CHECKBOXES = ["optCaptureContent", "optParseEmails", "optRunBrowserParse", "optParseIdentities", "optParseLinuxArtifacts", "optParseAwsArtifacts", "optParseArchives", "optParseDocuments", ...WINDOWS_PROCESSOR_CHECKBOXES, "optRegistryFullTree"];
     const PROCESSING_OPTION_CHECKBOXES = ["optReindexFilesystem", ...PRESET_PROCESSOR_CHECKBOXES, "optParseWindowsArtifacts", "optRunHash", "optRunFileHash", "optRunSignatures", "optRunCarve"];
 
     const PROCESSING_PRESETS = {
       full_forensic: {
         optCaptureContent: true, optParseEmails: true, optRunBrowserParse: true,
-        optParseIdentities: true, optParseArchives: true, optParseDocuments: true,
+        optParseIdentities: true, optParseLinuxArtifacts: true, optParseAwsArtifacts: true, optParseArchives: true, optParseDocuments: true,
         optParseRegistry: true, optRegistryFullTree: false, optParseEventLogs: true,
         optParseLnkJumpLists: true, optParsePrefetch: true,
         optParseScheduledTasks: true, optParseSrum: true
       },
       ir_triage: {
         optCaptureContent: false, optParseEmails: false, optRunBrowserParse: true,
-        optParseIdentities: true, optParseArchives: false, optParseDocuments: false,
+        optParseIdentities: true, optParseLinuxArtifacts: true, optParseAwsArtifacts: true, optParseArchives: false, optParseDocuments: false,
+        optParseRegistry: true, optRegistryFullTree: false, optParseEventLogs: true,
+        optParseLnkJumpLists: true, optParsePrefetch: true,
+        optParseScheduledTasks: true, optParseSrum: true
+      },
+      collected_triage: {
+        optCaptureContent: false, optParseEmails: false, optRunBrowserParse: true,
+        optParseIdentities: true, optParseLinuxArtifacts: false, optParseAwsArtifacts: false, optParseArchives: false, optParseDocuments: false,
         optParseRegistry: true, optRegistryFullTree: false, optParseEventLogs: true,
         optParseLnkJumpLists: true, optParsePrefetch: true,
         optParseScheduledTasks: true, optParseSrum: true
       },
       filesystem_metadata_only: {
         optCaptureContent: false, optParseEmails: false, optRunBrowserParse: false,
-        optParseIdentities: false, optParseArchives: false, optParseDocuments: false,
+        optParseIdentities: false, optParseLinuxArtifacts: false, optParseAwsArtifacts: false, optParseArchives: false, optParseDocuments: false,
         optParseRegistry: false, optRegistryFullTree: false, optParseEventLogs: false,
         optParseLnkJumpLists: false, optParsePrefetch: false,
         optParseScheduledTasks: false, optParseSrum: false
@@ -15368,7 +15431,7 @@ const INDEX_HTML: &str = r###"<!doctype html>
     function processorSelectionPayload() {
       return {
         filesystem_metadata: true,
-        deleted_recovery_metadata: true,
+        deleted_recovery_metadata: $("optProcessingPreset").value !== "ir_triage",
         windows_registry: $("optParseRegistry").checked,
         registry_full_tree: $("optParseRegistry").checked && $("optRegistryFullTree").checked,
         windows_event_logs: $("optParseEventLogs").checked,
@@ -15379,6 +15442,8 @@ const INDEX_HTML: &str = r###"<!doctype html>
         scheduled_tasks: $("optParseScheduledTasks").checked,
         srum_network: $("optParseSrum").checked,
         accounts_identity: $("optParseIdentities").checked,
+        linux_system_artifacts: $("optParseLinuxArtifacts").checked,
+        aws_cloud_artifacts: $("optParseAwsArtifacts").checked,
         archives_containers: $("optParseArchives").checked,
         office_documents: $("optParseDocuments").checked,
         sqlite_databases: false,

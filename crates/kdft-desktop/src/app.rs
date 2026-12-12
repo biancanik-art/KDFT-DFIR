@@ -106,6 +106,9 @@ pub struct KDFTDesktopApp {
     pub coverage_records: Vec<ProcessorCoverageRecord>,
     pub processing_history_pending: Option<Receiver<ProcessingHistoryWorkerResult>>,
     pub processing_history_request_id: u64,
+    pub processing_volume_inspection_pending:
+        Option<Receiver<ProcessingVolumeInspectionWorkerResult>>,
+    pub processing_volume_inspection_request_id: u64,
     pub last_processing_history_refresh: Option<std::time::Instant>,
     pub processing_history_error: Option<String>,
 
@@ -117,6 +120,7 @@ pub struct KDFTDesktopApp {
     pub bitlocker_dialog: BitLockerDialogState,
     pub processing_options_dialog: ProcessingOptionsDialogState,
     pub hex_viewer_state: HexViewerState,
+    pub evidence_detail_tab: EvidenceDetailTab,
     pub data_interpreter_state: DataInterpreterState,
     pub hex_pending: Option<Receiver<HexWorkerResult>>,
     pub artifacts_state: ArtifactsViewState,
@@ -246,6 +250,8 @@ impl KDFTDesktopApp {
             coverage_records: Vec::new(),
             processing_history_pending: None,
             processing_history_request_id: 0,
+            processing_volume_inspection_pending: None,
+            processing_volume_inspection_request_id: 0,
             last_processing_history_refresh: None,
             processing_history_error: None,
 
@@ -256,6 +262,7 @@ impl KDFTDesktopApp {
             bitlocker_dialog: BitLockerDialogState::default(),
             processing_options_dialog: ProcessingOptionsDialogState::default(),
             hex_viewer_state: HexViewerState::default(),
+            evidence_detail_tab: EvidenceDetailTab::HexAscii,
             data_interpreter_state: DataInterpreterState::default(),
             hex_pending: None,
             artifacts_state: ArtifactsViewState::default(),
@@ -337,7 +344,6 @@ impl KDFTDesktopApp {
         self.artifact_pending = None;
         self.inspector_origin = None;
         self.inspector_collapsed = false;
-        self.clear_hex_viewer();
     }
 
     pub fn clear_hex_viewer(&mut self) {
@@ -360,6 +366,7 @@ impl KDFTDesktopApp {
 
     pub fn clear_opened_view(&mut self) {
         self.clear_inspector();
+        self.clear_hex_viewer();
         self.inspector_pinned = false;
         self.artifacts_probe_pending = None;
         self.last_probe_time = None;
@@ -823,6 +830,11 @@ impl KDFTDesktopApp {
                 1,
                 "Folder files and contents".to_string(),
             ),
+            NativeEvidenceKind::CollectedTriage => (
+                "collected_triage".to_string(),
+                1,
+                "Collected Windows triage bundle (KAPE / Binalyze)".to_string(),
+            ),
             NativeEvidenceKind::File => (
                 "single_file".to_string(),
                 1,
@@ -999,12 +1011,8 @@ impl KDFTDesktopApp {
             );
             return;
         }
-        // Inspector and Hex are mutually exclusive work surfaces. A decoded
-        // record inspection must never retain bytes (or a read error) from a
-        // previously selected physical file, even when the requested detail
-        // is already cached and this method returns early below.
         self.inspector_collapsed = false;
-        self.clear_hex_viewer();
+        self.inspector_origin = Some(self.active_tab);
         if self.selected_artifact == Some(selection)
             && self
                 .artifact_detail
@@ -1074,6 +1082,45 @@ impl KDFTDesktopApp {
             context.request_repaint();
         });
         self.browse_pending = Some(receiver);
+    }
+
+    /// Resolve structured partition/LVM roles without blocking the UI thread.
+    /// The processing dialog opens immediately with the already discovered
+    /// plain volume list; this worker only enriches matching geometry.
+    pub fn begin_processing_volume_inspection(&mut self, context: egui::Context, evidence_id: i64) {
+        let Some(case_path) = self.opened_path.clone() else {
+            self.processing_options_dialog.volume_details_loading = false;
+            self.processing_options_dialog.volume_details_error =
+                Some("Open a case before inspecting processing targets.".to_string());
+            return;
+        };
+
+        self.processing_volume_inspection_request_id =
+            self.processing_volume_inspection_request_id.wrapping_add(1);
+        let request_id = self.processing_volume_inspection_request_id;
+        self.processing_options_dialog.volume_details.clear();
+        self.processing_options_dialog.volume_details_loading = true;
+        self.processing_options_dialog.volume_details_error = None;
+        let unlock_manager = self.unlock_manager.clone();
+        let worker_case_path = case_path.clone();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = NativeProcessingService::inspect_evidence(
+                &worker_case_path,
+                evidence_id,
+                Some(&unlock_manager),
+            )
+            .map(|config| config.volumes)
+            .map_err(|error| error.to_string());
+            let _ = sender.send(ProcessingVolumeInspectionWorkerResult {
+                request_id,
+                case_path: worker_case_path,
+                evidence_id,
+                result,
+            });
+            context.request_repaint();
+        });
+        self.processing_volume_inspection_pending = Some(receiver);
     }
 
     pub fn begin_browse_directory(
@@ -1952,6 +1999,34 @@ impl KDFTDesktopApp {
             )
             .map_err(|error| error.to_string());
             let _ = sender.send(ReportWorkerResult::RegistryExported(result));
+            context.request_repaint();
+        });
+        self.report_pending = Some(receiver);
+    }
+
+    pub fn begin_linux_cloud_csv_export(&mut self, context: egui::Context, destination: PathBuf) {
+        if self.report_pending.is_some() {
+            self.report_state.error =
+                Some("Another report or parsed-dataset operation is already running.".to_string());
+            return;
+        }
+        let Some(case_path) = self.opened_path.clone() else {
+            return;
+        };
+        self.report_state.loading = true;
+        self.report_state.loading_message =
+            Some("Exporting normalized Linux and AWS artifacts CSV...".to_string());
+        self.report_state.export_status = None;
+        self.report_state.error = None;
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = NativeLinuxCloudExportService::export_normalized_csv(
+                &case_path,
+                &destination,
+                &LinuxCloudCsvExportOptions::default(),
+            )
+            .map_err(|error| error.to_string());
+            let _ = sender.send(ReportWorkerResult::LinuxCloudExported(result));
             context.request_repaint();
         });
         self.report_pending = Some(receiver);
@@ -2976,6 +3051,45 @@ impl KDFTDesktopApp {
         }
     }
 
+    pub fn poll_processing_volume_inspection_worker(&mut self) {
+        let Some(receiver) = &self.processing_volume_inspection_pending else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(message) => {
+                self.processing_volume_inspection_pending = None;
+                let owns_dialog = message.request_id
+                    == self.processing_volume_inspection_request_id
+                    && self.opened_path.as_ref() == Some(&message.case_path)
+                    && self.processing_options_dialog.visible
+                    && self.processing_options_dialog.evidence_id == message.evidence_id;
+                if !owns_dialog {
+                    return;
+                }
+                self.processing_options_dialog.volume_details_loading = false;
+                match message.result {
+                    Ok(details) => {
+                        self.processing_options_dialog.volume_details = details;
+                        self.processing_options_dialog.volume_details_error = None;
+                    }
+                    Err(error) => {
+                        self.processing_options_dialog.volume_details.clear();
+                        self.processing_options_dialog.volume_details_error = Some(error);
+                    }
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.processing_volume_inspection_pending = None;
+                self.processing_options_dialog.volume_details_loading = false;
+                self.processing_options_dialog.volume_details_error = Some(
+                    "The background volume-role inspection stopped unexpectedly. Existing volume geometry remains selectable."
+                        .to_string(),
+                );
+            }
+        }
+    }
+
     pub fn poll_hex_worker(&mut self) {
         let Some(receiver) = &self.hex_pending else {
             return;
@@ -3388,6 +3502,26 @@ impl KDFTDesktopApp {
                     }
                 }
             }
+            Ok(ReportWorkerResult::LinuxCloudExported(res)) => {
+                self.report_pending = None;
+                self.report_state.loading = false;
+                self.report_state.loading_message = None;
+                match res {
+                    Ok(export) => {
+                        self.report_state.export_status =
+                            Some(format!(
+                            "Exported {} Linux/AWS records ({} Linux, {} AWS) to {} (manifest: {})",
+                            export.rows_exported, export.linux_rows, export.aws_rows,
+                            export.destination.display(), export.manifest_path.display()
+                        ));
+                        self.report_state.error = None;
+                    }
+                    Err(error) => {
+                        self.report_state.error =
+                            Some(format!("Linux/AWS CSV export failed: {error}"))
+                    }
+                }
+            }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.report_pending = None;
@@ -3705,8 +3839,43 @@ impl KDFTDesktopApp {
 
     pub fn render_browse_lower_pane(&mut self, ui: &mut egui::Ui, lower_h: f32, total_w: f32) {
         let ctx = ui.ctx().clone();
+        ui.horizontal(|ui| {
+            for tab in [
+                EvidenceDetailTab::HexAscii,
+                EvidenceDetailTab::TextPreview,
+                EvidenceDetailTab::Strings,
+                EvidenceDetailTab::Properties,
+            ] {
+                let enabled = tab == EvidenceDetailTab::Properties || self.hex_viewer_state.active;
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.selectable_value(&mut self.evidence_detail_tab, tab, tab.label());
+                });
+            }
+        });
+        ui.separator();
+        let content_height = (lower_h - 32.0).max(80.0);
+        match self.evidence_detail_tab {
+            EvidenceDetailTab::Properties => {
+                self.show_browse_properties_tab(ui, content_height, total_w);
+                return;
+            }
+            EvidenceDetailTab::TextPreview => {
+                let action = hex_viewer::show_text_preview(ui, &mut self.hex_viewer_state);
+                self.handle_hex_viewer_action(&ctx, action);
+                return;
+            }
+            EvidenceDetailTab::Strings => {
+                let action = hex_viewer::show_strings(ui, &mut self.hex_viewer_state);
+                self.handle_hex_viewer_action(&ctx, action);
+                return;
+            }
+            EvidenceDetailTab::HexAscii => {}
+        }
+        // Properties now live exclusively in their tab. Keep the byte grid at
+        // full width and do not leave a blank splitter column beside it.
+        self.layout.browse_properties_collapsed = true;
         ui.allocate_ui_with_layout(
-            egui::Vec2::new(total_w, lower_h),
+            egui::Vec2::new(total_w, content_height),
             egui::Layout::left_to_right(egui::Align::Min),
             |lower_ui| {
                 let available_lower_w = lower_ui.available_width();
@@ -3717,10 +3886,7 @@ impl KDFTDesktopApp {
                 };
                 const SPLITTER_W: f32 = 8.0;
                 let hex_w = if self.layout.browse_properties_collapsed {
-                    // Keep the divider inside the visible layout so its
-                    // expand control remains reachable while properties are
-                    // collapsed.
-                    (available_lower_w - SPLITTER_W).max(180.0)
+                    available_lower_w.max(180.0)
                 } else {
                     (available_lower_w - prop_w - SPLITTER_W).max(180.0)
                 };
@@ -3835,16 +4001,18 @@ impl KDFTDesktopApp {
                 );
 
                 // Vertical splitter between Hex and Properties
-                splitter::vertical_splitter(
-                    lower_ui,
-                    "browse_prop_splitter",
-                    &mut self.layout.browse_properties_width,
-                    &mut self.layout.browse_properties_collapsed,
-                    320.0,
-                    180.0,
-                    (available_lower_w - 200.0).max(180.0),
-                    true,
-                );
+                if !self.layout.browse_properties_collapsed {
+                    splitter::vertical_splitter(
+                        lower_ui,
+                        "browse_prop_splitter",
+                        &mut self.layout.browse_properties_width,
+                        &mut self.layout.browse_properties_collapsed,
+                        320.0,
+                        180.0,
+                        (available_lower_w - 200.0).max(180.0),
+                        true,
+                    );
+                }
 
                 // Right pane: Properties
                 if !self.layout.browse_properties_collapsed {
@@ -3973,6 +4141,107 @@ impl KDFTDesktopApp {
         );
     }
 
+    fn show_browse_properties_tab(&mut self, ui: &mut egui::Ui, height: f32, width: f32) {
+        ui.allocate_ui_with_layout(
+            egui::Vec2::new(width, height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.heading("Properties");
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Some(entry) = &self.selected_browser_entry {
+                            egui::Grid::new("selected_item_properties_tab_grid")
+                                .num_columns(2)
+                                .spacing([12.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.strong("Name:");
+                                    ui.label(&entry.name);
+                                    ui.end_row();
+                                    ui.strong("Path:");
+                                    ui.monospace(&entry.path);
+                                    ui.end_row();
+                                    ui.strong("Type:");
+                                    ui.label(if entry.is_dir { "Directory" } else { "File" });
+                                    ui.end_row();
+                                    ui.strong("Size:");
+                                    match entry.size_bytes {
+                                        Some(size) => ui.label(format!(
+                                            "{} ({size} bytes)",
+                                            source_browser::format_size_human(Some(size))
+                                        )),
+                                        None => ui.weak("Not recorded"),
+                                    };
+                                    ui.end_row();
+                                    if let Some(sha) = &entry.sha256 {
+                                        ui.strong("SHA-256:");
+                                        ui.monospace(sha);
+                                        ui.end_row();
+                                    }
+                                    ui.strong("Status:");
+                                    ui.label(if entry.is_deleted {
+                                        "Deleted / Recovered"
+                                    } else {
+                                        "Active"
+                                    });
+                                    ui.end_row();
+                                    for (label, value) in [
+                                        ("Created (UTC):", entry.created_utc.as_deref()),
+                                        ("Modified (UTC):", entry.modified_utc.as_deref()),
+                                        ("Accessed (UTC):", entry.accessed_utc.as_deref()),
+                                    ] {
+                                        ui.strong(label);
+                                        ui.label(value.unwrap_or("Not recorded"));
+                                        ui.end_row();
+                                    }
+                                    if let Some(record) = entry.file_record_number {
+                                        ui.strong("MFT record #:");
+                                        ui.monospace(record.to_string());
+                                        ui.end_row();
+                                    }
+                                    if let Some(offset) = entry.physical_offset {
+                                        ui.strong("Decoded-media offset:");
+                                        ui.monospace(format!("0x{offset:X} ({offset} bytes)"));
+                                        ui.end_row();
+                                    }
+                                    if let Some(entry_id) = entry.canonical_entry_id {
+                                        ui.strong("Case entry ID:");
+                                        ui.monospace(entry_id.to_string());
+                                        ui.end_row();
+                                    }
+                                    if let Some(status) = &entry.reconstruction_status {
+                                        ui.strong("Reconstruction:");
+                                        ui.label(status);
+                                        ui.end_row();
+                                    }
+                                    if let Some(provenance) = &entry.provenance {
+                                        ui.strong("Provenance:");
+                                        ui.label(provenance);
+                                        ui.end_row();
+                                    }
+                                    if let Some(volume) = &self.active_volume_identity {
+                                        ui.strong("Filesystem:");
+                                        ui.label(&volume.filesystem_type);
+                                        ui.end_row();
+                                        ui.strong("Encryption:");
+                                        ui.label(
+                                            volume.encryption_type.as_deref().unwrap_or("None"),
+                                        );
+                                        ui.end_row();
+                                        ui.strong("Partition start:");
+                                        ui.monospace(format!("0x{:X}", volume.partition_start));
+                                        ui.end_row();
+                                    }
+                                });
+                        } else {
+                            ui.weak("Select a file or directory above to view its properties.");
+                        }
+                    });
+            },
+        );
+    }
+
     fn begin_non_browse_hex_page(&mut self, ctx: &egui::Context, offset: u64) {
         let Some(case_path) = self.opened_path.clone() else {
             return;
@@ -3985,39 +4254,26 @@ impl KDFTDesktopApp {
         } else {
             Some(self.hex_viewer_state.logical_path.clone())
         };
-        self.begin_hex_read(
-            ctx.clone(),
-            BoundedByteRequest::simple(
-                case_path,
-                self.hex_viewer_state.evidence_id.unwrap_or(0),
-                self.hex_viewer_state.volume_index,
-                logical_path,
-                self.hex_viewer_state.entry_id,
-                self.hex_viewer_state.source_namespace,
-                offset,
-                512,
-                self.hex_viewer_state.source_namespace == ByteSourceNamespace::AbsoluteDecodedMedia,
-            ),
+        let mut request = BoundedByteRequest::simple(
+            case_path,
+            self.hex_viewer_state.evidence_id.unwrap_or(0),
+            self.hex_viewer_state.volume_index,
+            logical_path,
+            self.hex_viewer_state.entry_id,
+            self.hex_viewer_state.source_namespace,
+            offset,
+            512,
+            self.hex_viewer_state.source_namespace == ByteSourceNamespace::AbsoluteDecodedMedia,
         );
+        request.mapping_entry_id = self.hex_viewer_state.mapping_entry_id;
+        self.begin_hex_read(ctx.clone(), request);
     }
 
-    fn show_non_browse_hex_panel(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.weak("Drag this panel's upper border to resize it.");
-            let label = if self.non_browse_hex_expanded {
-                "Compact pane"
-            } else {
-                "Expand pane"
-            };
-            if ui.button(label).clicked() {
-                self.non_browse_hex_expanded = !self.non_browse_hex_expanded;
-            }
-        });
-        let action = hex_viewer::show(
-            ui,
-            &mut self.hex_viewer_state,
-            &mut self.data_interpreter_state,
-        );
+    fn handle_hex_viewer_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: hex_viewer::HexViewerAction,
+    ) {
         match action {
             hex_viewer::HexViewerAction::NavigateOffset(offset) => {
                 self.begin_non_browse_hex_page(ctx, offset);
@@ -4039,6 +4295,107 @@ impl KDFTDesktopApp {
             hex_viewer::HexViewerAction::Close => self.clear_hex_viewer(),
             hex_viewer::HexViewerAction::None => {}
         }
+    }
+
+    fn begin_artifact_source_bytes(
+        &mut self,
+        ctx: &egui::Context,
+        entry_id: i64,
+        fallback_path: &str,
+        selected_row: Option<&kdft_desktop_core::artifacts::ArtifactRow>,
+    ) -> bool {
+        let Some(row) = selected_row else {
+            return false;
+        };
+        if !artifacts::artifact_has_hex_target(row) {
+            return false;
+        }
+        let Some(case_path) = self.opened_path.clone() else {
+            return false;
+        };
+        let target_entry_id = row.source_entry_id.unwrap_or(entry_id);
+        let target_path = row
+            .source_logical_path
+            .clone()
+            .unwrap_or_else(|| fallback_path.to_string());
+        let target_evidence_id = row.evidence_id;
+        let target_volume_index = row.source_volume_index.unwrap_or(0);
+        let uses_source = target_entry_id != entry_id;
+        self.clear_hex_viewer();
+        self.evidence_detail_tab = EvidenceDetailTab::HexAscii;
+        self.hex_viewer_state.active = true;
+        self.hex_viewer_state.source_namespace = ByteSourceNamespace::LogicalFile;
+        self.hex_viewer_state.evidence_id = Some(target_evidence_id);
+        self.hex_viewer_state.volume_index = target_volume_index;
+        self.hex_viewer_state.entry_id = Some(target_entry_id);
+        self.hex_viewer_state.mapping_entry_id = Some(target_entry_id);
+        self.hex_viewer_state.logical_path = target_path.clone();
+        let mut request = BoundedByteRequest::simple(
+            case_path,
+            target_evidence_id,
+            target_volume_index,
+            Some(target_path.clone()),
+            Some(target_entry_id),
+            ByteSourceNamespace::LogicalFile,
+            0,
+            512,
+            false,
+        );
+        request.mapping_entry_id = Some(target_entry_id);
+        self.begin_hex_read(ctx.clone(), request);
+        self.status = if uses_source {
+            format!(
+                "Loading original source entry #{target_entry_id} in forensic views: {target_path}"
+            )
+        } else {
+            format!("Loading file in forensic views: {target_path}")
+        };
+        true
+    }
+
+    fn show_non_browse_hex_panel(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.weak("Drag this panel's upper border to resize it.");
+            let label = if self.non_browse_hex_expanded {
+                "Compact pane"
+            } else {
+                "Expand pane"
+            };
+            if ui.button(label).clicked() {
+                self.non_browse_hex_expanded = !self.non_browse_hex_expanded;
+            }
+        });
+        ui.horizontal(|ui| {
+            for tab in [
+                EvidenceDetailTab::HexAscii,
+                EvidenceDetailTab::TextPreview,
+                EvidenceDetailTab::Strings,
+                EvidenceDetailTab::Properties,
+            ] {
+                let enabled =
+                    tab != EvidenceDetailTab::Properties || self.selected_artifact.is_some();
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.selectable_value(&mut self.evidence_detail_tab, tab, tab.label());
+                });
+            }
+        });
+        ui.separator();
+        let action = match self.evidence_detail_tab {
+            EvidenceDetailTab::HexAscii => hex_viewer::show(
+                ui,
+                &mut self.hex_viewer_state,
+                &mut self.data_interpreter_state,
+            ),
+            EvidenceDetailTab::TextPreview => {
+                hex_viewer::show_text_preview(ui, &mut self.hex_viewer_state)
+            }
+            EvidenceDetailTab::Strings => hex_viewer::show_strings(ui, &mut self.hex_viewer_state),
+            EvidenceDetailTab::Properties => {
+                self.show_artifact_inspector_panel(ui);
+                hex_viewer::HexViewerAction::None
+            }
+        };
+        self.handle_hex_viewer_action(ctx, action);
     }
 
     fn show_artifact_inspector_panel(&mut self, ui: &mut egui::Ui) {
@@ -4094,6 +4451,7 @@ impl eframe::App for KDFTDesktopApp {
         self.poll_bookmark_worker(&ctx);
         self.poll_processing(&ctx);
         self.poll_processing_history_worker();
+        self.poll_processing_volume_inspection_worker();
         self.poll_hex_worker();
         self.poll_artifacts_worker(&ctx);
         self.poll_search_worker();
@@ -4149,9 +4507,13 @@ impl eframe::App for KDFTDesktopApp {
                     let is_sel = self.active_tab == tab;
                     if ui.selectable_label(is_sel, tab.label()).clicked() && self.active_tab != tab
                     {
+                        let previous_tab = self.active_tab;
                         self.active_tab = tab;
                         if !self.inspector_pinned {
                             self.clear_inspector();
+                            if self.hex_viewer_origin_tab == Some(previous_tab) {
+                                self.clear_hex_viewer();
+                            }
                         }
                         if tab == TopLevelTab::Artifacts && self.opened_path.is_some() {
                             self.begin_artifacts_probe(ctx.clone());
@@ -4236,10 +4598,10 @@ impl eframe::App for KDFTDesktopApp {
         // the bottom of the central layout, hiding the byte grid and controls.
         // A real bottom panel reserves its own viewport and keeps the evidence
         // bytes readable without covering the inspector.
-        if self.hex_viewer_state.active
+        let non_browse_hex_visible = self.hex_viewer_state.active
             && self.active_tab != TopLevelTab::Browse
-            && self.hex_viewer_origin_tab == Some(self.active_tab)
-        {
+            && self.hex_viewer_origin_tab == Some(self.active_tab);
+        if non_browse_hex_visible {
             let (panel_id, default_height) = if self.non_browse_hex_expanded {
                 ("non_browse_hex_viewer_panel_expanded", 560.0)
             } else {
@@ -4256,7 +4618,7 @@ impl eframe::App for KDFTDesktopApp {
         // Artifact details live in a dedicated resizable panel so long records
         // remain readable on Search and Timeline instead of extending below the
         // application viewport.
-        if self.selected_artifact.is_some() && self.inspector_collapsed {
+        if self.selected_artifact.is_some() && self.inspector_collapsed && !non_browse_hex_visible {
             egui::Panel::bottom("artifact_inspector_collapsed_panel")
                 .resizable(false)
                 .min_size(34.0)
@@ -4275,7 +4637,7 @@ impl eframe::App for KDFTDesktopApp {
                         }
                     });
                 });
-        } else if self.selected_artifact.is_some() {
+        } else if self.selected_artifact.is_some() && !non_browse_hex_visible {
             egui::Panel::bottom("artifact_inspector_panel")
                 .resizable(true)
                 .default_size(250.0)
@@ -4330,8 +4692,8 @@ impl eframe::App for KDFTDesktopApp {
                         evidence::EvidenceViewAction::AttachImage => {
                             if let Some(p) = rfd::FileDialog::new()
                                 .add_filter(
-                                    "Forensic Images (*.dd, *.raw, *.img, *.e01)",
-                                    &["dd", "raw", "img", "e01"],
+                                    "Forensic Images (*.E01, *.dd, *.raw, *.img, *.vmdk, *.vhd, *.vhdx, *.vdi)",
+                                    &["e01", "E01", "dd", "raw", "img", "vmdk", "vhd", "vhdx", "vdi"],
                                 )
                                 .pick_file()
                             {
@@ -4392,11 +4754,25 @@ impl eframe::App for KDFTDesktopApp {
                                         item.display_name.clone();
                                     self.processing_options_dialog.evidence_path =
                                         item.source_path_preview.clone();
+                                    self.processing_options_dialog.evidence_source_kind =
+                                        item.source_kind.clone();
+                                    if item.source_kind == "collected_triage" {
+                                        self.processing_options_dialog.preset =
+                                            kdft_desktop_core::processing::ProcessingPreset::CollectedTriage;
+                                        self.processing_options_dialog
+                                            .preset
+                                            .apply(&mut self.processing_options_dialog.groups);
+                                        self.processing_options_dialog.content_capture_enabled =
+                                            false;
+                                        self.processing_options_dialog.capture_limit =
+                                            "Off".to_string();
+                                    }
                                 }
                             }
                             self.processing_options_dialog.volumes = self.browse_volumes.clone();
                             self.processing_options_dialog.selected_volumes =
                                 self.browse_volumes.iter().map(|v| v.index).collect();
+                            self.begin_processing_volume_inspection(ctx.clone(), id);
                         }
                         evidence::EvidenceViewAction::BrowseEvidence(id) => {
                             self.active_tab = TopLevelTab::Browse;
@@ -4652,6 +5028,7 @@ impl eframe::App for KDFTDesktopApp {
                                 sha256,
                             });
                             if !is_dir {
+                                self.evidence_detail_tab = EvidenceDetailTab::HexAscii;
                                 if let Some(case_path) = self.opened_path.clone() {
                                     self.clear_hex_viewer();
                                     self.hex_viewer_state.active = true;
@@ -4676,6 +5053,9 @@ impl eframe::App for KDFTDesktopApp {
                                     request.mapping_entry_id = canonical_entry_id;
                                     self.begin_hex_read(ctx.clone(), request);
                                 }
+                            } else {
+                                self.clear_hex_viewer();
+                                self.evidence_detail_tab = EvidenceDetailTab::Properties;
                             }
                         }
                         source_browser::SourceBrowserAction::OpenEntry {
@@ -4700,6 +5080,7 @@ impl eframe::App for KDFTDesktopApp {
                                     0,
                                 );
                             } else if let Some(case_path) = self.opened_path.clone() {
+                                self.evidence_detail_tab = EvidenceDetailTab::HexAscii;
                                 self.clear_hex_viewer();
                                 self.hex_viewer_state.active = true;
                                 self.hex_viewer_state.source_namespace = ByteSourceNamespace::LogicalFile;
@@ -4890,6 +5271,83 @@ impl eframe::App for KDFTDesktopApp {
                         processing::ProcessingViewAction::CancelProcessing => {
                             if let Some(job) = &self.processing {
                                 job.tracker.request_cancellation();
+                                if let (Some(case_path), Some(job_id)) =
+                                    (self.opened_path.as_ref(), job.tracker.snapshot().job_id)
+                                {
+                                    let _ = kdft_desktop_core::NativeProcessingService::request_safe_cancel(
+                                        case_path,
+                                        job_id,
+                                        Some(&job.tracker),
+                                    );
+                                }
+                            }
+                        }
+                        processing::ProcessingViewAction::CancelPersistedJob(job_id) => {
+                            if let Some(case_path) = self.opened_path.as_ref() {
+                                match kdft_desktop_core::NativeProcessingService::request_safe_cancel(
+                                    case_path,
+                                    job_id,
+                                    None,
+                                ) {
+                                    Ok(_) => {
+                                        self.last_processing_history_refresh =
+                                            Some(std::time::Instant::now());
+                                        self.begin_processing_history_refresh(ctx.clone());
+                                    }
+                                    Err(err) => {
+                                        self.error = Some(format!("Safe cancel failed: {err}"));
+                                    }
+                                }
+                            }
+                        }
+                        processing::ProcessingViewAction::ExportPerformanceJson(job_id) => {
+                            if let Some(case_path) = self.opened_path.clone() {
+                                if let Some(dest) = rfd::FileDialog::new()
+                                    .set_file_name(format!("kdft-job-{job_id}-performance.json"))
+                                    .add_filter("JSON", &["json"])
+                                    .save_file()
+                                {
+                                    match kdft_desktop_core::NativePerformanceExportService::export_job_performance_json(
+                                        &case_path,
+                                        Some(job_id),
+                                        &dest,
+                                    ) {
+                                        Ok(_res) => {
+                                            self.error = None;
+                                            self.processing_history_error = None;
+                                        }
+                                        Err(err) => {
+                                            self.error = Some(format!(
+                                                "Performance JSON export failed: {err}"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        processing::ProcessingViewAction::ExportPerformanceCsv(job_id) => {
+                            if let Some(case_path) = self.opened_path.clone() {
+                                if let Some(dest) = rfd::FileDialog::new()
+                                    .set_file_name(format!("kdft-job-{job_id}-performance.csv"))
+                                    .add_filter("CSV", &["csv"])
+                                    .save_file()
+                                {
+                                    match kdft_desktop_core::NativePerformanceExportService::export_job_performance_csv(
+                                        &case_path,
+                                        Some(job_id),
+                                        &dest,
+                                    ) {
+                                        Ok(_res) => {
+                                            self.error = None;
+                                            self.processing_history_error = None;
+                                        }
+                                        Err(err) => {
+                                            self.error = Some(format!(
+                                                "Performance CSV export failed: {err}"
+                                            ));
+                                        }
+                                    }
+                                }
                             }
                         }
                         processing::ProcessingViewAction::AcknowledgeSummary => {
@@ -5019,14 +5477,15 @@ impl eframe::App for KDFTDesktopApp {
                                 );
                             }
                         }
-                        artifacts::ArtifactsViewAction::InspectEntry { entry_id, path: _ } => {
+                        artifacts::ArtifactsViewAction::InspectEntry { entry_id, path } => {
                             let gen = self.summary.as_ref().map(|s| s.generation).unwrap_or(0);
-                            self.artifacts_state.selected_artifact = self
+                            let selected_row = self
                                 .artifacts_state
                                 .current_rows
                                 .iter()
                                 .find(|r| r.id == entry_id)
                                 .cloned();
+                            self.artifacts_state.selected_artifact = selected_row.clone();
                             self.begin_artifact_detail(
                                 ctx.clone(),
                                 ArtifactSelection {
@@ -5034,13 +5493,16 @@ impl eframe::App for KDFTDesktopApp {
                                     generation: gen,
                                 },
                             );
-                            // A normal row selection loads the SQLite-backed
-                            // Inspector only. Evidence byte recovery can be
-                            // materially slower and belongs to the explicit
-                            // View Hex action (double-click/context menu).
-                            // Clear an older unowned byte view so it cannot be
-                            // mistaken for the newly selected row.
-                            self.clear_hex_viewer();
+                            if !self.begin_artifact_source_bytes(
+                                &ctx,
+                                entry_id,
+                                &path,
+                                selected_row.as_ref(),
+                            ) {
+                                self.clear_hex_viewer();
+                                self.evidence_detail_tab = EvidenceDetailTab::Properties;
+                                self.status = "The selected parsed record has no verified byte-backed source link; showing Properties without fabricating evidence bytes.".to_string();
+                            }
                         }
                         artifacts::ArtifactsViewAction::ViewHex { entry_id, path } => {
                             let selected_row = self
@@ -5049,87 +5511,24 @@ impl eframe::App for KDFTDesktopApp {
                                 .iter()
                                 .find(|row| row.id == entry_id)
                                 .cloned();
-                            let is_decoded_evtx_record = selected_row
-                                .as_ref()
-                                .and_then(|row| row.artifact_kind.as_deref())
-                                .is_some_and(|kind| {
-                                    matches!(kind, "evtx_event_record" | "evtx_external_record")
-                                });
-                            if is_decoded_evtx_record {
-                                let generation =
-                                    self.summary.as_ref().map(|s| s.generation).unwrap_or(0);
+                            let generation =
+                                self.summary.as_ref().map(|s| s.generation).unwrap_or(0);
+                            self.begin_artifact_detail(
+                                ctx.clone(),
+                                ArtifactSelection {
+                                    entry_id,
+                                    generation,
+                                },
+                            );
+                            if !self.begin_artifact_source_bytes(
+                                &ctx,
+                                entry_id,
+                                &path,
+                                selected_row.as_ref(),
+                            ) {
                                 self.clear_hex_viewer();
-                                self.begin_artifact_detail(
-                                    ctx.clone(),
-                                    ArtifactSelection {
-                                        entry_id,
-                                        generation,
-                                    },
-                                );
-                                self.status = "Decoded EVTX records open in Inspector; raw bytes belong to the source .evtx file.".to_string();
-                            } else if selected_row.as_ref().is_some_and(|row| {
-                                !artifacts::artifact_has_hex_target(row)
-                            }) {
-                                let generation =
-                                    self.summary.as_ref().map(|s| s.generation).unwrap_or(0);
-                                self.clear_hex_viewer();
-                                self.begin_artifact_detail(
-                                    ctx.clone(),
-                                    ArtifactSelection {
-                                        entry_id,
-                                        generation,
-                                    },
-                                );
-                                self.status = "This decoded record has no persisted byte-backed source link. Inspector remains open; KDFT will not present synthetic parser JSON as evidence bytes.".to_string();
-                            } else if let Some(case_path) = self.opened_path.clone() {
-                                let target_entry_id = selected_row
-                                    .as_ref()
-                                    .and_then(|row| row.source_entry_id)
-                                    .unwrap_or(entry_id);
-                                let target_path = selected_row
-                                    .as_ref()
-                                    .and_then(|row| row.source_logical_path.clone())
-                                    .unwrap_or(path);
-                                let target_evidence_id = selected_row
-                                    .as_ref()
-                                    .map(|row| row.evidence_id)
-                                    .unwrap_or_else(|| self.selected_evidence_id.unwrap_or(0));
-                                let target_volume_index = selected_row
-                                    .as_ref()
-                                    .and_then(|row| row.source_volume_index)
-                                    .unwrap_or(0);
-                                let uses_source = target_entry_id != entry_id;
-                                // Explicit byte viewing replaces the structured
-                                // Inspector so the two lower work surfaces do
-                                // not compete for the same vertical space.
-                                self.clear_inspector();
-                                self.hex_viewer_state.active = true;
-                                self.hex_viewer_state.source_namespace =
-                                    ByteSourceNamespace::LogicalFile;
-                                self.hex_viewer_state.evidence_id = Some(target_evidence_id);
-                                self.hex_viewer_state.volume_index = target_volume_index;
-                                self.hex_viewer_state.entry_id = Some(target_entry_id);
-                                self.hex_viewer_state.mapping_entry_id = Some(target_entry_id);
-                                self.hex_viewer_state.logical_path = target_path.clone();
-                                self.begin_hex_read(
-                                    ctx.clone(),
-                                    BoundedByteRequest::simple(
-                                        case_path,
-                                        target_evidence_id,
-                                        target_volume_index,
-                                        Some(target_path.clone()),
-                                        Some(target_entry_id),
-                                        ByteSourceNamespace::LogicalFile,
-                                        0,
-                                        512,
-                                        false,
-                                    ),
-                                );
-                                if uses_source {
-                                    self.status = format!(
-                                        "Opening original source entry #{target_entry_id} in Hex & ASCII: {target_path}"
-                                    );
-                                }
+                                self.evidence_detail_tab = EvidenceDetailTab::Properties;
+                                self.status = "This decoded record has no persisted byte-backed source link. Properties remain available; KDFT will not present synthetic parser JSON as evidence bytes.".to_string();
                             }
                         }
                         artifacts::ArtifactsViewAction::BookmarkEntry {
@@ -5953,6 +6352,15 @@ impl eframe::App for KDFTDesktopApp {
                                 );
                             }
                         }
+                        reports::ReportsViewAction::ExportLinuxCloudCsv => {
+                            if let Some(destination) = rfd::FileDialog::new()
+                                .set_file_name("Linux_AWS_Artifacts.csv")
+                                .add_filter("CSV Dataset", &["csv"])
+                                .save_file()
+                            {
+                                self.begin_linux_cloud_csv_export(ctx.clone(), destination);
+                            }
+                        }
                         reports::ReportsViewAction::None => {}
                     }
                 }
@@ -6048,7 +6456,15 @@ impl eframe::App for KDFTDesktopApp {
                     case_path: case_path.clone(),
                     evidence_id,
                     evidence_path: self.processing_options_dialog.evidence_path.clone(),
-                    source_kind: "image".to_string(),
+                    source_kind: if self
+                        .processing_options_dialog
+                        .evidence_source_kind
+                        .is_empty()
+                    {
+                        "image".to_string()
+                    } else {
+                        self.processing_options_dialog.evidence_source_kind.clone()
+                    },
                     preset,
                     volumes: self
                         .processing_options_dialog
@@ -6056,6 +6472,19 @@ impl eframe::App for KDFTDesktopApp {
                         .iter()
                         .map(|v| {
                             let is_unlocked = self.unlock_manager.is_unlocked(evidence_id, v.index);
+                            let included = selected_volumes.contains(&v.index);
+                            if let Some(detail) =
+                                crate::dialogs::processing_options::volume_detail_for(
+                                    &self.processing_options_dialog.volume_details,
+                                    v,
+                                )
+                            {
+                                let mut inclusion = detail.clone();
+                                inclusion.is_bitlocker = v.is_bitlocker;
+                                inclusion.unlocked_for_session = is_unlocked;
+                                inclusion.included = included;
+                                return inclusion;
+                            }
                             kdft_desktop_core::processing::VolumeInclusion {
                                 volume_index: v.index,
                                 name: v.name.clone(),
@@ -6064,7 +6493,8 @@ impl eframe::App for KDFTDesktopApp {
                                 size_bytes: v.size_bytes,
                                 is_bitlocker: v.is_bitlocker,
                                 unlocked_for_session: is_unlocked,
-                                included: selected_volumes.contains(&v.index),
+                                included,
+                                ..Default::default()
                             }
                         })
                         .collect(),

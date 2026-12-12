@@ -15,6 +15,7 @@ pub enum ReportsViewAction {
     ExportEvtxCsv { include_raw_json: bool },
     CancelEvtxExport,
     ExportRegistryCsv { include_raw_metadata_json: bool },
+    ExportLinuxCloudCsv,
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut ReportViewState, has_case: bool) -> ReportsViewAction {
@@ -176,6 +177,21 @@ pub fn show(ui: &mut egui::Ui, state: &mut ReportViewState, has_case: bool) -> R
             ui.weak(
                 "Columns include artifact time/type, hive and source, key/value/type/data, decoded artifact fields, LastWrite, hive-relative offsets, parser provenance, and coverage disclosures.",
             );
+            ui.add_space(8.0);
+            if ui
+                .add_enabled(
+                    !state.loading,
+                    egui::Button::new(
+                        RichText::new("Export Linux & AWS Artifacts CSV...")
+                            .strong()
+                            .color(Color32::from_rgb(0, 180, 255)),
+                    ),
+                )
+                .on_hover_text("Normalized Linux accounts/logs and AWS CloudTrail, GuardDuty, VPC Flow, and value-withheld profile fields; writes CSV plus manifest")
+                .clicked()
+            {
+                action = ReportsViewAction::ExportLinuxCloudCsv;
+            }
         });
 
         if let Some(err) = &state.error {

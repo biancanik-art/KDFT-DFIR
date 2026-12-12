@@ -127,6 +127,7 @@ const CANDIDATE_FILTER_SQL: &str = r#"
             NULLIF(json_extract(metadata_json, '$.local_relative_path'), ''),
             logical_path
         ), '\', '/')) LIKE '%/windows/system32/tasks/%'
+        OR json_extract(metadata_json, '$.triage_parser_family') = 'scheduled_task'
     )
 "#;
 
@@ -244,7 +245,7 @@ fn candidate_filter_sql(filter: Option<WindowsArtifactFilter>) -> String {
         clauses.push("lower(replace(COALESCE(NULLIF(json_extract(metadata_json, '$.source_path_exact'), ''), NULLIF(json_extract(metadata_json, '$.ntfs_path'), ''), NULLIF(json_extract(metadata_json, '$.fat_path'), ''), NULLIF(json_extract(metadata_json, '$.ext_path'), ''), NULLIF(json_extract(metadata_json, '$.local_relative_path'), ''), logical_path), '\\', '/')) LIKE '%.evtx'");
     }
     if f.scheduled_tasks {
-        clauses.push("lower('/' || replace(COALESCE(NULLIF(json_extract(metadata_json, '$.source_path_exact'), ''), NULLIF(json_extract(metadata_json, '$.ntfs_path'), ''), NULLIF(json_extract(metadata_json, '$.fat_path'), ''), NULLIF(json_extract(metadata_json, '$.ext_path'), ''), NULLIF(json_extract(metadata_json, '$.local_relative_path'), ''), logical_path), '\\', '/')) LIKE '%/windows/system32/tasks/%'");
+        clauses.push("(lower('/' || replace(COALESCE(NULLIF(json_extract(metadata_json, '$.source_path_exact'), ''), NULLIF(json_extract(metadata_json, '$.ntfs_path'), ''), NULLIF(json_extract(metadata_json, '$.fat_path'), ''), NULLIF(json_extract(metadata_json, '$.ext_path'), ''), NULLIF(json_extract(metadata_json, '$.local_relative_path'), ''), logical_path), '\\', '/')) LIKE '%/windows/system32/tasks/%' OR json_extract(metadata_json, '$.triage_parser_family') = 'scheduled_task')");
     }
     clauses.push("lower(name) = '$usnjrnl:$j'");
     clauses.push("(lower(COALESCE(json_extract(metadata_json, '$.ntfs_base_name'), '')) = '$usnjrnl' AND lower(COALESCE(json_extract(metadata_json, '$.ntfs_data_stream_name'), '')) = '$j')");
@@ -1630,7 +1631,10 @@ fn normalize_windows_path_for_matching(path: &str) -> String {
 
 fn is_scheduled_task_path(path: &str) -> bool {
     let path = normalize_windows_path_for_matching(path);
-    !is_winsxs_path(&path) && path.contains("/windows/system32/tasks/")
+    !is_winsxs_path(&path)
+        && (path.contains("/windows/system32/tasks/")
+            || path.contains("/scheduledtasks/")
+            || path.contains("/scheduled_tasks/"))
 }
 
 fn is_winsxs_path(path: &str) -> bool {

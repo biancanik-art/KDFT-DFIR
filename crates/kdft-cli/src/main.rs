@@ -18,7 +18,11 @@ use kdft_case::{
     DeepSearchResult, EvidenceKind, GlobalOptionPathUpdate, ImportBrowserHistoryOptions,
     UpdateGlobalOptions,
 };
-use kdft_desktop_core::{NativeProcessingService, ProcessingPreset, ProcessorGroupSelection};
+use kdft_desktop_core::processing::{VolumeInclusion, VolumeRole};
+use kdft_desktop_core::{
+    NativeCollectedTriageExportService, NativePerformanceExportService, NativeProcessingService,
+    ProcessingPreset, ProcessorGroupSelection,
+};
 use serde::Serialize;
 use std::fs;
 use std::io::{self, Write};
@@ -130,6 +134,36 @@ enum EvidenceCommand {
     Process(ProcessEvidenceArgs),
     SignatureAnalysis(SignatureAnalysisArgs),
     List(CasePathArgs),
+    /// List discovered physical partitions, LVM2 PV containers, and LVM logical
+    /// volumes for attached evidence (strictly read-only).
+    Volumes(EvidenceVolumesArgs),
+    /// Inspect or export persisted per-stage processing performance metrics in JSON/CSV (strictly read-only).
+    PerfSummary(EvidencePerfSummaryArgs),
+}
+
+#[derive(Debug, Args)]
+struct EvidencePerfSummaryArgs {
+    #[arg(long)]
+    case: PathBuf,
+    /// Optional job ID; defaults to the most recent job in the case.
+    #[arg(long)]
+    job_id: Option<i64>,
+    #[arg(long)]
+    export_json: Option<PathBuf>,
+    #[arg(long)]
+    export_csv: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct EvidenceVolumesArgs {
+    #[arg(long)]
+    case: PathBuf,
+    #[arg(long)]
+    evidence_id: i64,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -185,6 +219,10 @@ struct ProcessEvidenceArgs {
     /// decoded artifacts. This can be substantially slower and larger.
     #[arg(long, conflicts_with = "metadata_only")]
     registry_full_tree: bool,
+    /// Optional output directory for parser-specific Collected Triage CSV exports.
+    /// Files are written read-only from persisted case rows without altering evidence.
+    #[arg(long)]
+    export_csv_dir: Option<PathBuf>,
     #[arg(long)]
     json: bool,
 }
@@ -194,6 +232,7 @@ enum CliProcessingPreset {
     #[default]
     FullForensic,
     IrTriage,
+    CollectedTriage,
     FilesystemMetadataOnly,
 }
 
@@ -202,6 +241,7 @@ impl From<CliProcessingPreset> for ProcessingPreset {
         match value {
             CliProcessingPreset::FullForensic => ProcessingPreset::FullForensicAnalysis,
             CliProcessingPreset::IrTriage => ProcessingPreset::IncidentResponseTriage,
+            CliProcessingPreset::CollectedTriage => ProcessingPreset::CollectedTriage,
             CliProcessingPreset::FilesystemMetadataOnly => ProcessingPreset::FilesystemMetadataOnly,
         }
     }
@@ -219,6 +259,8 @@ enum CliProcessorGroup {
     ScheduledTasks,
     Srum,
     Identities,
+    Linux,
+    AwsCloud,
     Archives,
     Documents,
     ContentCapture,
@@ -731,6 +773,8 @@ fn cli_processor_selection(
                 CliProcessorGroup::ScheduledTasks => groups.scheduled_tasks = true,
                 CliProcessorGroup::Srum => groups.srum_network = true,
                 CliProcessorGroup::Identities => groups.accounts_identity = true,
+                CliProcessorGroup::Linux => groups.linux_system_artifacts = true,
+                CliProcessorGroup::AwsCloud => groups.aws_cloud_artifacts = true,
                 CliProcessorGroup::Archives => groups.archives_containers = true,
                 CliProcessorGroup::Documents => groups.office_documents = true,
                 CliProcessorGroup::ContentCapture => groups.hashing_content_capture = true,
@@ -745,6 +789,228 @@ fn cli_processor_selection(
         groups.registry_full_tree = true;
     }
     (preset, groups)
+}
+
+const MAX_VOLUME_DIAGNOSTIC_CHARS: usize = 512;
+
+#[derive(Debug, Clone, Serialize)]
+struct EvidenceVolumesReport {
+    evidence_id: i64,
+    source_kind: String,
+    volume_count: usize,
+    volumes: Vec<VolumeInclusion>,
+}
+
+fn bound_diagnostic_text(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let bounded: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{bounded}... [truncated]")
+    } else {
+        bounded
+    }
+}
+
+fn volume_role_human_label(role: VolumeRole) -> &'static str {
+    match role {
+        VolumeRole::PhysicalPartition => "physical partition",
+        VolumeRole::LvmPhysicalVolume => "LVM2 physical-volume container",
+        VolumeRole::LvmLogicalVolume => "LVM logical volume",
+    }
+}
+
+fn execute_evidence_volumes(args: &EvidenceVolumesArgs) -> Result<EvidenceVolumesReport> {
+    let mut config = NativeProcessingService::inspect_evidence(&args.case, args.evidence_id, None)
+        .map_err(|error| {
+            anyhow::anyhow!(bound_diagnostic_text(
+                &format!(
+                    "Volume inspection unavailable for evidence {}: {error:#}",
+                    args.evidence_id
+                ),
+                MAX_VOLUME_DIAGNOSTIC_CHARS,
+            ))
+        })?;
+    for volume in &mut config.volumes {
+        if let Some(lvm) = &mut volume.lvm {
+            if let Some(warning) = &lvm.warning {
+                lvm.warning = Some(bound_diagnostic_text(warning, MAX_VOLUME_DIAGNOSTIC_CHARS));
+            }
+        }
+    }
+    let volume_count = config.volumes.len();
+    Ok(EvidenceVolumesReport {
+        evidence_id: config.evidence_id,
+        source_kind: config.source_kind,
+        volume_count,
+        volumes: config.volumes,
+    })
+}
+
+fn format_evidence_volumes_human(report: &EvidenceVolumesReport) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Evidence #{} ({}): {} discovered volume(s)",
+        report.evidence_id, report.source_kind, report.volume_count
+    );
+    if report.volumes.is_empty() {
+        if report.source_kind == "image" {
+            let _ = writeln!(out, "No partitions or LVM volumes were discovered.");
+        } else {
+            let _ = writeln!(
+                out,
+                "No disk partitions or LVM volumes (source kind '{}' is non-image evidence).",
+                report.source_kind
+            );
+        }
+        return out;
+    }
+
+    for volume in &report.volumes {
+        let role = volume_role_human_label(volume.role);
+        let partition_text = volume
+            .partition_number_one_based
+            .map(|n| format!("#{n}"))
+            .unwrap_or_else(|| "none (whole image)".to_string());
+
+        match volume.role {
+            VolumeRole::LvmLogicalVolume => {
+                let parent_part = volume
+                    .partition_number_one_based
+                    .map(|n| format!("#{n}"))
+                    .unwrap_or_else(|| "unknown".to_string());
+                let _ = writeln!(
+                    out,
+                    "Volume #{} | role: {} | parent partition: {} | name: {}",
+                    volume.volume_index, role, parent_part, volume.name
+                );
+                let _ = writeln!(
+                    out,
+                    "  Filesystem: {} | Logical size: {} bytes",
+                    volume.filesystem, volume.size_bytes
+                );
+                if let Some(lvm) = &volume.lvm {
+                    if lvm.physical_volume_name.is_empty() {
+                        let _ = writeln!(
+                            out,
+                            "  LVM: VG {} / LV {}",
+                            lvm.volume_group_name, lvm.logical_volume_name
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "  LVM: VG {} / LV {} (PV {})",
+                            lvm.volume_group_name,
+                            lvm.logical_volume_name,
+                            lvm.physical_volume_name
+                        );
+                    }
+                    let _ = writeln!(
+                        out,
+                        "  Parent partition: {} | start 0x{:X} ({} bytes), size {} bytes",
+                        parent_part,
+                        lvm.parent_partition_start_offset,
+                        lvm.parent_partition_start_offset,
+                        lvm.parent_partition_size_bytes
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  Browsable: {} | LVM reader supported: {}",
+                        if volume.browsable { "yes" } else { "no" },
+                        if lvm.reader_supported { "yes" } else { "no" }
+                    );
+                    if let Some(warning) = &lvm.warning {
+                        let _ = writeln!(
+                            out,
+                            "  Warning: {}",
+                            bound_diagnostic_text(warning, MAX_VOLUME_DIAGNOSTIC_CHARS)
+                        );
+                    }
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  Browsable: {}",
+                        if volume.browsable { "yes" } else { "no" }
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "  Coordinates: Physical, filesystem-volume, and decoded-media offsets are unavailable for LVM logical bytes because exact LVM extent mapping is not proven."
+                );
+            }
+            VolumeRole::LvmPhysicalVolume => {
+                let _ = writeln!(
+                    out,
+                    "Volume #{} | role: {} | partition: {} | name: {}",
+                    volume.volume_index, role, partition_text, volume.name
+                );
+                let _ = writeln!(
+                    out,
+                    "  Filesystem: {} | Logical size: {} bytes | Physical partition: start 0x{:X} ({} bytes), size {} bytes",
+                    volume.filesystem,
+                    volume.size_bytes,
+                    volume.start_offset,
+                    volume.start_offset,
+                    volume.size_bytes
+                );
+                let _ = writeln!(
+                    out,
+                    "  Browsable: no (LVM2 physical-volume container; inspect its listed logical volumes)"
+                );
+            }
+            VolumeRole::PhysicalPartition => {
+                let _ = writeln!(
+                    out,
+                    "Volume #{} | role: {} | partition: {} | name: {}",
+                    volume.volume_index, role, partition_text, volume.name
+                );
+                let range_label = if volume.partition_number_one_based.is_some() {
+                    "Physical partition"
+                } else {
+                    "Whole-image range"
+                };
+                let _ = writeln!(
+                    out,
+                    "  Filesystem: {} | Logical size: {} bytes | {}: start 0x{:X} ({} bytes), size {} bytes",
+                    volume.filesystem,
+                    volume.size_bytes,
+                    range_label,
+                    volume.start_offset,
+                    volume.start_offset,
+                    volume.size_bytes
+                );
+                if volume.is_locked_bitlocker() {
+                    let _ = writeln!(
+                        out,
+                        "  Access: locked (BitLocker volume is locked and unavailable)"
+                    );
+                } else if volume.is_bitlocker {
+                    let _ = writeln!(
+                        out,
+                        "  Access: BitLocker (unlocked for session) | Browsable: {}",
+                        if volume.browsable { "yes" } else { "no" }
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  Browsable: {}",
+                        if volume.browsable { "yes" } else { "no" }
+                    );
+                }
+                if volume.filesystem == "BTRFS" {
+                    let _ = writeln!(
+                        out,
+                        "  Coordinates: Logical file offsets only; physical offsets are unavailable for Btrfs CoW, compressed, sparse, or fragmented extents."
+                    );
+                }
+            }
+        }
+    }
+
+    out
 }
 
 fn execute_process_evidence(args: &ProcessEvidenceArgs) -> Result<serde_json::Value> {
@@ -768,6 +1034,20 @@ fn execute_process_evidence(args: &ProcessEvidenceArgs) -> Result<serde_json::Va
         }
     };
 
+    let csv_export = if let Some(export_dir) = args.export_csv_dir.as_ref() {
+        if !result.cancelled {
+            Some(NativeCollectedTriageExportService::export_bundle_csvs(
+                &args.case,
+                args.evidence_id,
+                export_dir,
+            )?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let stopped_at_examiner_limit = result.truncated;
     let completed_with_diagnostics =
         !stopped_at_examiner_limit && (result.completed_with_diagnostics || result.partial);
@@ -785,6 +1065,7 @@ fn execute_process_evidence(args: &ProcessEvidenceArgs) -> Result<serde_json::Va
         "processing_preset": preset.as_str(),
         "processor_selection": processors,
         "stage_summaries": result.stage_summaries,
+        "csv_export": csv_export,
     });
     apply_cli_pipeline_status(
         &mut output,
@@ -943,6 +1224,72 @@ fn main() -> Result<()> {
             EvidenceCommand::List(args) => {
                 let evidence = list_evidence(&args.case)?;
                 print_json_or_debug(args.json, &evidence)?;
+            }
+            EvidenceCommand::Volumes(args) => {
+                let report = execute_evidence_volumes(&args)?;
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print!("{}", format_evidence_volumes_human(&report));
+                }
+            }
+            EvidenceCommand::PerfSummary(args) => {
+                let summary = NativePerformanceExportService::summarize_job_performance(
+                    &args.case,
+                    args.job_id,
+                )?;
+                if let Some(json_dest) = args.export_json.as_ref() {
+                    NativePerformanceExportService::export_job_performance_json(
+                        &args.case,
+                        Some(summary.job_id),
+                        json_dest,
+                    )?;
+                }
+                if let Some(csv_dest) = args.export_csv.as_ref() {
+                    NativePerformanceExportService::export_job_performance_csv(
+                        &args.case,
+                        Some(summary.job_id),
+                        csv_dest,
+                    )?;
+                }
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&summary)?);
+                } else {
+                    println!(
+                        "Job #{} ({}, preset={}, status={}): {} stages, elapsed={}ms, discovered={}, completed={}, partial={}, failed={}, skipped={}, rows={}, bytes_read={}",
+                        summary.job_id,
+                        summary.evidence_name,
+                        summary.preset_name.as_deref().unwrap_or("-"),
+                        summary.status,
+                        summary.stages.len(),
+                        summary.total_elapsed_ms,
+                        summary.total_candidates_discovered,
+                        summary.total_candidates_completed,
+                        summary.total_candidates_partial,
+                        summary.total_candidates_failed,
+                        summary.total_candidates_skipped,
+                        summary.total_rows_produced,
+                        summary.total_bytes_read,
+                    );
+                    for stage in &summary.stages {
+                        println!(
+                            "  Stage #{} {}: status={}, elapsed={}ms, disc={}, comp={}, part={}, fail={}, skip={}, rows={}, bytes={}, class={}, stall={}",
+                            stage.stage_index,
+                            stage.processor_name,
+                            stage.status,
+                            stage.elapsed_ms,
+                            stage.candidates_discovered,
+                            stage.candidates_completed,
+                            stage.candidates_partial,
+                            stage.candidates_failed,
+                            stage.candidates_skipped,
+                            stage.rows_produced,
+                            stage.bytes_read,
+                            stage.blocking_candidate_class.as_deref().unwrap_or("-"),
+                            stage.stall_status,
+                        );
+                    }
+                }
             }
         },
         Command::Bookmark { command } => match command {
@@ -1674,6 +2021,597 @@ mod tests {
         }));
 
         let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn cli_parses_evidence_volumes_human_and_json_forms() {
+        let human = Cli::try_parse_from([
+            "kdft",
+            "evidence",
+            "volumes",
+            "--case",
+            "case.kdft",
+            "--evidence-id",
+            "3",
+        ])
+        .expect("parse human evidence volumes");
+        match human.command {
+            Command::Evidence {
+                command: EvidenceCommand::Volumes(args),
+            } => {
+                assert_eq!(args.case, PathBuf::from("case.kdft"));
+                assert_eq!(args.evidence_id, 3);
+                assert!(!args.json);
+            }
+            _ => panic!("expected evidence volumes command"),
+        }
+
+        let json = Cli::try_parse_from([
+            "kdft",
+            "evidence",
+            "volumes",
+            "--case",
+            "case.kdft",
+            "--evidence-id",
+            "7",
+            "--json",
+        ])
+        .expect("parse json evidence volumes");
+        match json.command {
+            Command::Evidence {
+                command: EvidenceCommand::Volumes(args),
+            } => {
+                assert_eq!(args.case, PathBuf::from("case.kdft"));
+                assert_eq!(args.evidence_id, 7);
+                assert!(args.json);
+            }
+            _ => panic!("expected evidence volumes command"),
+        }
+
+        // Command must never accept BitLocker credentials or recovery keys.
+        assert!(Cli::try_parse_from([
+            "kdft",
+            "evidence",
+            "volumes",
+            "--case",
+            "case.kdft",
+            "--evidence-id",
+            "1",
+            "--recovery-key",
+            "000000-000000",
+        ])
+        .is_err());
+    }
+
+    fn sample_volumes_report() -> EvidenceVolumesReport {
+        use kdft_desktop_core::processing::VolumeLvmDetails;
+
+        EvidenceVolumesReport {
+            evidence_id: 2,
+            source_kind: "image".to_string(),
+            volume_count: 4,
+            volumes: vec![
+                VolumeInclusion {
+                    volume_index: 0,
+                    // Misleading display name must never imply an LVM role.
+                    name: "001-lvm-vg0-not-really-lvm".to_string(),
+                    filesystem: "EXT".to_string(),
+                    start_offset: 1_048_576,
+                    size_bytes: 536_870_912,
+                    is_bitlocker: false,
+                    unlocked_for_session: false,
+                    included: true,
+                    browsable: true,
+                    role: VolumeRole::PhysicalPartition,
+                    partition_number_one_based: Some(1),
+                    lvm: None,
+                },
+                VolumeInclusion {
+                    volume_index: 1,
+                    name: "002-lvm2".to_string(),
+                    filesystem: "LVM2".to_string(),
+                    start_offset: 537_919_488,
+                    size_bytes: 21_474_836_480,
+                    is_bitlocker: false,
+                    unlocked_for_session: false,
+                    included: true,
+                    browsable: false,
+                    role: VolumeRole::LvmPhysicalVolume,
+                    partition_number_one_based: Some(2),
+                    lvm: None,
+                },
+                VolumeInclusion {
+                    volume_index: 2,
+                    name: "002-lvm-vg0-lv_root".to_string(),
+                    filesystem: "BTRFS".to_string(),
+                    start_offset: 537_919_488,
+                    size_bytes: 10_737_418_240,
+                    is_bitlocker: false,
+                    unlocked_for_session: false,
+                    included: true,
+                    browsable: true,
+                    role: VolumeRole::LvmLogicalVolume,
+                    partition_number_one_based: Some(2),
+                    lvm: Some(VolumeLvmDetails {
+                        parent_partition_start_offset: 537_919_488,
+                        parent_partition_size_bytes: 21_474_836_480,
+                        volume_group_name: "vg0".to_string(),
+                        physical_volume_name: "pv0".to_string(),
+                        logical_volume_name: "lv_root".to_string(),
+                        logical_volume_id: "lv-uuid-1".to_string(),
+                        reader_supported: true,
+                        warning: Some("sparse extent note".to_string()),
+                    }),
+                },
+                VolumeInclusion {
+                    volume_index: 3,
+                    name: "003-encrypted".to_string(),
+                    filesystem: "BitLocker (Locked)".to_string(),
+                    start_offset: 22_012_755_968,
+                    size_bytes: 4_294_967_296,
+                    is_bitlocker: true,
+                    unlocked_for_session: false,
+                    included: false,
+                    browsable: false,
+                    role: VolumeRole::PhysicalPartition,
+                    partition_number_one_based: Some(3),
+                    lvm: None,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn evidence_volumes_json_has_stable_schema_and_structured_lvm() -> Result<()> {
+        let report = sample_volumes_report();
+        let json = serde_json::to_value(&report)?;
+
+        assert_eq!(json["evidence_id"], 2);
+        assert_eq!(json["source_kind"], "image");
+        assert_eq!(json["volume_count"], 4);
+        let volumes = json["volumes"].as_array().context("volumes array")?;
+        assert_eq!(volumes.len(), 4);
+
+        // Misleading name on physical partition keeps physical_partition role and null lvm.
+        assert_eq!(volumes[0]["volume_index"], 0);
+        assert_eq!(volumes[0]["role"], "physical_partition");
+        assert_eq!(volumes[0]["partition_number_one_based"], 1);
+        assert_eq!(volumes[0]["name"], "001-lvm-vg0-not-really-lvm");
+        assert_eq!(volumes[0]["filesystem"], "EXT");
+        assert_eq!(volumes[0]["start_offset"], 1_048_576);
+        assert_eq!(volumes[0]["size_bytes"], 536_870_912);
+        assert_eq!(volumes[0]["included"], true);
+        assert_eq!(volumes[0]["is_bitlocker"], false);
+        assert_eq!(volumes[0]["unlocked_for_session"], false);
+        assert_eq!(volumes[0]["browsable"], true);
+        assert!(volumes[0]["lvm"].is_null());
+
+        // LVM2 PV container.
+        assert_eq!(volumes[1]["role"], "lvm_physical_volume");
+        assert!(volumes[1]["lvm"].is_null());
+
+        // LVM logical volume with structured LVM metadata.
+        assert_eq!(volumes[2]["volume_index"], 2);
+        assert_eq!(volumes[2]["role"], "lvm_logical_volume");
+        assert_eq!(volumes[2]["partition_number_one_based"], 2);
+        assert_eq!(volumes[2]["lvm"]["volume_group_name"], "vg0");
+        assert_eq!(volumes[2]["lvm"]["logical_volume_name"], "lv_root");
+        assert_eq!(
+            volumes[2]["lvm"]["parent_partition_start_offset"],
+            537_919_488
+        );
+        assert_eq!(
+            volumes[2]["lvm"]["parent_partition_size_bytes"],
+            21_474_836_480_u64
+        );
+        assert_eq!(volumes[2]["lvm"]["reader_supported"], true);
+        assert_eq!(volumes[2]["lvm"]["warning"], "sparse extent note");
+
+        // Locked BitLocker volume exposes only lock booleans, never key/credential fields.
+        let bitlocker_obj = volumes[3].as_object().context("bitlocker object")?;
+        assert_eq!(bitlocker_obj["is_bitlocker"], true);
+        assert_eq!(bitlocker_obj["unlocked_for_session"], false);
+        assert!(!bitlocker_obj.contains_key("recovery_key"));
+        assert!(!bitlocker_obj.contains_key("password"));
+        assert!(!bitlocker_obj.contains_key("credential"));
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_volumes_human_output_covers_roles_parent_coordinates_and_bitlocker() {
+        let report = sample_volumes_report();
+        let text = format_evidence_volumes_human(&report);
+
+        // Distinct explicit roles; misleading volume #0 name remains a physical partition.
+        assert!(
+            text.contains("Volume #0 | role: physical partition | partition: #1 | name: 001-lvm-vg0-not-really-lvm"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "Volume #1 | role: LVM2 physical-volume container | partition: #2 | name: 002-lvm2"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("Volume #2 | role: LVM logical volume | parent partition: #2 | name: 002-lvm-vg0-lv_root"),
+            "{text}"
+        );
+
+        // LV reports VG, LV, parent geometry, browsable/supported state, warning, and unavailable coordinates.
+        assert!(text.contains("LVM: VG vg0 / LV lv_root (PV pv0)"), "{text}");
+        assert!(
+            text.contains(
+                "Parent partition: #2 | start 0x20100000 (537919488 bytes), size 21474836480 bytes"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("Browsable: yes | LVM reader supported: yes"),
+            "{text}"
+        );
+        assert!(text.contains("Warning: sparse extent note"), "{text}");
+        assert!(
+            text.contains("Physical, filesystem-volume, and decoded-media offsets are unavailable for LVM logical bytes"),
+            "{text}"
+        );
+
+        // Locked BitLocker reports only locked/unavailable state and no credential material.
+        assert!(
+            text.contains("Access: locked (BitLocker volume is locked and unavailable)"),
+            "{text}"
+        );
+        assert!(!text.to_ascii_lowercase().contains("recovery key"));
+        assert!(!text.to_ascii_lowercase().contains("password"));
+    }
+
+    #[test]
+    fn evidence_volumes_failure_output_is_clear_and_bounded() -> Result<()> {
+        let long_text = "x".repeat(MAX_VOLUME_DIAGNOSTIC_CHARS + 200);
+        let bounded = bound_diagnostic_text(&long_text, MAX_VOLUME_DIAGNOSTIC_CHARS);
+        assert!(bounded.ends_with("... [truncated]"));
+        assert!(bounded.chars().count() <= MAX_VOLUME_DIAGNOSTIC_CHARS + 20);
+
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("kdft-cli-vol-fail-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&root)?;
+
+        // Missing case returns clear bounded error without creating a file.
+        let missing_case = root.join("missing.kdft");
+        let err = execute_evidence_volumes(&EvidenceVolumesArgs {
+            case: missing_case.clone(),
+            evidence_id: 1,
+            json: false,
+        })
+        .expect_err("missing case must error");
+        let msg = err.to_string();
+        assert!(msg.contains("Volume inspection unavailable"), "{msg}");
+        assert!(msg.chars().count() <= MAX_VOLUME_DIAGNOSTIC_CHARS + 20);
+        assert!(!missing_case.exists());
+
+        // Missing image file for attached image evidence returns clear bounded error.
+        let case_path = root.join("case.kdft");
+        create_case(
+            &case_path,
+            CreateCaseOptions {
+                name: "Missing Image Test".to_string(),
+                examiner_name: None,
+                case_number: None,
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )?;
+        let temp_img = root.join("ephemeral.vmdk");
+        fs::write(&temp_img, b"# Disk DescriptorFile\nversion=1\n")?;
+        let ev_id = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: temp_img.clone(),
+                kind: EvidenceKind::Image,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )?;
+        // Undecodable VMDK descriptor (missing extents) must fail clearly and boundedly.
+        let undecodable_err = execute_evidence_volumes(&EvidenceVolumesArgs {
+            case: case_path.clone(),
+            evidence_id: ev_id,
+            json: true,
+        })
+        .expect_err("undecodable VMDK must fail");
+        let msg = undecodable_err.to_string();
+        assert!(msg.contains("Volume inspection unavailable"), "{msg}");
+        assert!(msg.chars().count() <= MAX_VOLUME_DIAGNOSTIC_CHARS + 20);
+
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_volumes_inspection_is_read_only_and_preserves_case_generation_and_jobs(
+    ) -> Result<()> {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("kdft-cli-vol-ro-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let case_path = root.join("case.kdft");
+        create_case(
+            &case_path,
+            CreateCaseOptions {
+                name: "Read-Only Volumes Inspection".to_string(),
+                examiner_name: Some("Examiner".to_string()),
+                case_number: Some("RO-1".to_string()),
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )?;
+
+        // 1. Non-image folder evidence remains backward-compatible.
+        let folder = root.join("triage-folder");
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join("sample.txt"), b"hello")?;
+        let folder_ev = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: folder.clone(),
+                kind: EvidenceKind::Folder,
+                read_file_system_requested: false,
+                notes: None,
+            },
+        )?;
+
+        // 2. Minimal MBR raw image with one Linux partition holding an EXT magic superblock.
+        let img_path = root.join("disk.img");
+        let partition_start: usize = 2048 * 512;
+        let partition_size: usize = 2048 * 512;
+        let mut disk = vec![0u8; partition_start + partition_size];
+        disk[446 + 4] = 0x83; // Linux partition type
+        disk[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        disk[446 + 12..446 + 16].copy_from_slice(&2048u32.to_le_bytes());
+        disk[510] = 0x55;
+        disk[511] = 0xAA;
+        // EXT magic 0xEF53 at partition_start + 0x438.
+        disk[partition_start + 0x438..partition_start + 0x43A]
+            .copy_from_slice(&0xEF53u16.to_le_bytes());
+        fs::write(&img_path, &disk)?;
+        let image_ev = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: img_path.clone(),
+                kind: EvidenceKind::Image,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )?;
+
+        let case_bytes_before = fs::read(&case_path)?;
+        let ro_conn_before = rusqlite::Connection::open_with_flags(
+            &case_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let generation_before = kdft_case::read_case_generation(&ro_conn_before, None)?;
+        let jobs_before: i64 =
+            ro_conn_before.query_row("SELECT COUNT(*) FROM evidence_jobs", [], |r| r.get(0))?;
+        drop(ro_conn_before);
+        let entries_before = filesystem_entry_count(&case_path)?;
+
+        // Inspect non-image evidence.
+        let folder_report = execute_evidence_volumes(&EvidenceVolumesArgs {
+            case: case_path.clone(),
+            evidence_id: folder_ev,
+            json: true,
+        })?;
+        assert_eq!(folder_report.source_kind, "folder");
+        assert_eq!(folder_report.volume_count, 0);
+        assert!(folder_report.volumes.is_empty());
+
+        // Inspect image evidence.
+        let image_report = execute_evidence_volumes(&EvidenceVolumesArgs {
+            case: case_path.clone(),
+            evidence_id: image_ev,
+            json: false,
+        })?;
+        assert_eq!(image_report.source_kind, "image");
+        assert_eq!(image_report.volume_count, 1);
+        assert_eq!(image_report.volumes[0].volume_index, 0);
+        assert_eq!(image_report.volumes[0].role, VolumeRole::PhysicalPartition);
+        assert_eq!(image_report.volumes[0].partition_number_one_based, Some(1));
+        assert_eq!(image_report.volumes[0].filesystem, "EXT");
+        assert_eq!(image_report.volumes[0].start_offset, partition_start as u64);
+        assert_eq!(image_report.volumes[0].size_bytes, partition_size as u64);
+
+        // Verify zero mutations: case generation, job count, entry count, case bytes, and image bytes are identical.
+        let case_bytes_after = fs::read(&case_path)?;
+        let ro_conn_after = rusqlite::Connection::open_with_flags(
+            &case_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let generation_after = kdft_case::read_case_generation(&ro_conn_after, None)?;
+        let jobs_after: i64 =
+            ro_conn_after.query_row("SELECT COUNT(*) FROM evidence_jobs", [], |r| r.get(0))?;
+        drop(ro_conn_after);
+        let entries_after = filesystem_entry_count(&case_path)?;
+        let disk_after = fs::read(&img_path)?;
+
+        assert_eq!(generation_before, generation_after);
+        assert_eq!(jobs_before, 0);
+        assert_eq!(jobs_after, 0);
+        assert_eq!(entries_before, entries_after);
+        assert_eq!(case_bytes_before, case_bytes_after);
+        assert_eq!(disk, disk_after);
+
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn cli_parses_collected_triage_preset_and_kind() {
+        let add_cli = Cli::try_parse_from([
+            "kdft",
+            "evidence",
+            "add",
+            "--case",
+            "case.kdft",
+            "--path",
+            "C:\\triage\\bundle",
+            "--kind",
+            "collected-triage",
+        ])
+        .expect("parse collected-triage evidence add");
+        match add_cli.command {
+            Command::Evidence {
+                command: EvidenceCommand::Add(args),
+            } => {
+                assert_eq!(
+                    EvidenceKind::parse(&args.kind).expect("parse kind"),
+                    EvidenceKind::CollectedTriage
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let proc_args = parsed_process_args(&["--preset", "collected-triage"]);
+        let (preset, groups) = cli_processor_selection(&proc_args);
+        assert_eq!(preset, ProcessingPreset::CollectedTriage);
+        assert!(!groups.filesystem_metadata);
+        assert!(!groups.deleted_recovery_metadata);
+        assert!(!groups.hashing_content_capture);
+        assert!(groups.windows_event_logs);
+        assert!(groups.windows_registry);
+        assert!(groups.browser_activity);
+        assert!(groups.prefetch);
+        assert!(groups.lnk_jump_lists);
+        assert!(groups.scheduled_tasks);
+        assert!(groups.srum_network);
+    }
+
+    #[test]
+    fn cli_process_collected_triage_runs_end_to_end_and_exports_csvs() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "kdft-cli-collected-triage-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let case_path = root.join("cli_triage.kdft");
+        let bundle = root.join("kape_bundle");
+        let csv_dir = root.join("csv_out");
+        fs::create_dir_all(bundle.join("C/Windows/Prefetch"))?;
+        fs::write(bundle.join("2026-04-01_CopyLog.csv"), b"Source,Dest\r\n")?;
+        let mut pf = vec![0_u8; 304];
+        pf[0..4].copy_from_slice(&26_u32.to_le_bytes());
+        pf[4..8].copy_from_slice(b"SCCA");
+        pf[12..16].copy_from_slice(&304_u32.to_le_bytes());
+        for (idx, u) in "NOTEPAD.EXE".encode_utf16().enumerate() {
+            pf[16 + idx * 2..18 + idx * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        fs::write(
+            bundle.join("C/Windows/Prefetch/NOTEPAD.EXE-12345678.pf"),
+            &pf,
+        )?;
+
+        create_case(
+            &case_path,
+            CreateCaseOptions {
+                name: "CLI Collected Triage".to_string(),
+                examiner_name: None,
+                case_number: None,
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )?;
+        let evidence_id = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: bundle.clone(),
+                kind: EvidenceKind::CollectedTriage,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )?;
+
+        let cli = Cli::try_parse_from([
+            "kdft",
+            "evidence",
+            "process",
+            "--case",
+            case_path.to_str().unwrap(),
+            "--evidence-id",
+            &evidence_id.to_string(),
+            "--preset",
+            "collected-triage",
+            "--export-csv-dir",
+            csv_dir.to_str().unwrap(),
+            "--json",
+        ])?;
+        let proc_args = match cli.command {
+            Command::Evidence {
+                command: EvidenceCommand::Process(args),
+            } => args,
+            other => panic!("unexpected command: {other:?}"),
+        };
+        let output = execute_process_evidence(&proc_args)?;
+        assert_eq!(output["processing_preset"], "collected_triage");
+        assert_eq!(output["cancelled"], false);
+        assert!(csv_dir.join("triage_manifest.csv").is_file());
+        assert!(csv_dir.join("windows_artifacts.csv").is_file());
+        assert!(csv_dir.join("triage_provenance_index.csv").is_file());
+
+        // Also test `kdft evidence perf-summary --export-json ... --export-csv ...`
+        let perf_json = root.join("perf.json");
+        let perf_csv = root.join("perf.csv");
+        let perf_cli = Cli::try_parse_from([
+            "kdft",
+            "evidence",
+            "perf-summary",
+            "--case",
+            case_path.to_str().unwrap(),
+            "--export-json",
+            perf_json.to_str().unwrap(),
+            "--export-csv",
+            perf_csv.to_str().unwrap(),
+            "--json",
+        ])?;
+        match perf_cli.command {
+            Command::Evidence {
+                command: EvidenceCommand::PerfSummary(args),
+            } => {
+                let summary = NativePerformanceExportService::summarize_job_performance(
+                    &args.case,
+                    args.job_id,
+                )?;
+                assert_eq!(summary.preset_name.as_deref(), Some("collected_triage"));
+                assert!(!summary.stages.is_empty());
+                NativePerformanceExportService::export_job_performance_json(
+                    &args.case,
+                    Some(summary.job_id),
+                    args.export_json.as_ref().unwrap(),
+                )?;
+                NativePerformanceExportService::export_job_performance_csv(
+                    &args.case,
+                    Some(summary.job_id),
+                    args.export_csv.as_ref().unwrap(),
+                )?;
+                assert!(perf_json.is_file());
+                assert!(perf_csv.is_file());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 }

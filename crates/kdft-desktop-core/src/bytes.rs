@@ -742,7 +742,7 @@ impl NativeByteService {
         let path = request.path.as_deref().unwrap_or("/");
 
         match source_kind.as_str() {
-            "folder" | "file" => {
+            "folder" | "file" | "collected_triage" => {
                 let (bytes, total_size) = read_local_evidence_bytes(
                     &request.case_path,
                     request.evidence_id,
@@ -776,7 +776,16 @@ impl NativeByteService {
                     .get(request.volume_index)
                     .ok_or_else(|| anyhow!("volume index {} out of range", request.volume_index))?;
 
-                let partition_start = Some(volume.start_offset);
+                let partition_start = volume.lvm.is_none().then_some(volume.start_offset);
+                let lvm_identity = volume
+                    .lvm
+                    .as_ref()
+                    .map(|lvm| format!("{}/{}", lvm.volume_group_name, lvm.logical_volume_name));
+                if let Some(identity) = &lvm_identity {
+                    warnings.push(format!(
+                        "LVM2 logical volume {identity}: decoded-media and physical offsets are unavailable unless the exact LV extent is resolved."
+                    ));
+                }
 
                 let is_bitlocker = volume.filesystem.contains("BitLocker")
                     || volume.bitlocker.is_some()
@@ -812,6 +821,34 @@ impl NativeByteService {
                         absolute_media_offset: None,
                         ntfs_file_record_size: None,
                         provenance: format!("Decrypted BitLocker NTFS path: {path}"),
+                        warnings,
+                    })
+                } else if volume.filesystem == "NTFS" && volume.lvm.is_some() {
+                    let (bytes, total_size) = read_image_directory_bytes(
+                        image_path,
+                        request.volume_index,
+                        path,
+                        request.offset,
+                        length,
+                    )?;
+                    let eof = request.offset.saturating_add(bytes.len() as u64) >= total_size;
+                    Ok(BoundedByteResponse {
+                        request_id: request.request_id,
+                        reader_label: "LVM2 NTFS Reader".to_string(),
+                        namespace: ByteSourceNamespace::LogicalFile,
+                        requested_offset: request.offset,
+                        returned_offset: request.offset,
+                        bytes,
+                        total_logical_size: Some(total_size),
+                        eof,
+                        partition_start: None,
+                        filesystem_offset: None,
+                        absolute_media_offset: None,
+                        ntfs_file_record_size: None,
+                        provenance: format!(
+                            "Live LVM2 NTFS file: {path} ({})",
+                            lvm_identity.as_deref().unwrap_or("unknown LV")
+                        ),
                         warnings,
                     })
                 } else if volume.filesystem == "NTFS" {
@@ -881,7 +918,10 @@ impl NativeByteService {
                         filesystem_offset: None,
                         absolute_media_offset: None,
                         ntfs_file_record_size: None,
-                        provenance: format!("Live FAT file: {path}"),
+                        provenance: match &lvm_identity {
+                            Some(identity) => format!("Live LVM2 FAT file: {path} ({identity})"),
+                            None => format!("Live FAT file: {path}"),
+                        },
                         warnings,
                     })
                 } else if volume.filesystem == "EXT" {
@@ -906,12 +946,96 @@ impl NativeByteService {
                         filesystem_offset: None,
                         absolute_media_offset: None,
                         ntfs_file_record_size: None,
-                        provenance: format!("Live EXT file: {path}"),
+                        provenance: match &lvm_identity {
+                            Some(identity) => format!("Live LVM2 EXT file: {path} ({identity})"),
+                            None => format!("Live EXT file: {path}"),
+                        },
+                        warnings,
+                    })
+                } else if volume.filesystem == "BTRFS" {
+                    // Btrfs bytes are reconstructed logically (CoW, inline,
+                    // compressed and sparse extents). Never derive a
+                    // filesystem/media offset from the logical file offset.
+                    let (bytes, total_size) = read_image_directory_bytes(
+                        image_path,
+                        request.volume_index,
+                        path,
+                        request.offset,
+                        length,
+                    )?;
+                    let eof = request.offset.saturating_add(bytes.len() as u64) >= total_size;
+                    warnings.push(
+                        "Btrfs logical file bytes: physical offset unavailable (extents may be CoW-shared, inline, compressed, sparse, or fragmented)."
+                            .to_string(),
+                    );
+                    Ok(BoundedByteResponse {
+                        request_id: request.request_id,
+                        reader_label: "Read-Only Btrfs Reader".to_string(),
+                        namespace: ByteSourceNamespace::LogicalFile,
+                        requested_offset: request.offset,
+                        returned_offset: request.offset,
+                        bytes,
+                        total_logical_size: Some(total_size),
+                        eof,
+                        partition_start,
+                        filesystem_offset: None,
+                        absolute_media_offset: None,
+                        ntfs_file_record_size: None,
+                        provenance: match &lvm_identity {
+                            Some(identity) => format!(
+                                "Live LVM2 Btrfs file: {path} ({identity}; logical file bytes)"
+                            ),
+                            None => format!(
+                                "Live Btrfs file: {path} (logical file bytes; partition start 0x{:X})",
+                                volume.start_offset
+                            ),
+                        },
+                        warnings,
+                    })
+                } else if volume.filesystem == "XFS" {
+                    let (bytes, total_size) = read_image_directory_bytes(
+                        image_path,
+                        request.volume_index,
+                        path,
+                        request.offset,
+                        length,
+                    )?;
+                    let eof = request.offset.saturating_add(bytes.len() as u64) >= total_size;
+                    warnings.push(
+                        "XFS logical file bytes: physical/decoded-media offsets are unavailable unless exact contiguous extent mapping is proven."
+                            .to_string(),
+                    );
+                    Ok(BoundedByteResponse {
+                        request_id: request.request_id,
+                        reader_label: if lvm_identity.is_some() {
+                            "Read-Only LVM2 XFS Reader".to_string()
+                        } else {
+                            "Read-Only XFS Reader".to_string()
+                        },
+                        namespace: ByteSourceNamespace::LogicalFile,
+                        requested_offset: request.offset,
+                        returned_offset: request.offset,
+                        bytes,
+                        total_logical_size: Some(total_size),
+                        eof,
+                        partition_start,
+                        filesystem_offset: None,
+                        absolute_media_offset: None,
+                        ntfs_file_record_size: None,
+                        provenance: match &lvm_identity {
+                            Some(identity) => format!(
+                                "Live LVM2 XFS file: {path} ({identity}; logical file bytes)"
+                            ),
+                            None => format!(
+                                "Live XFS file: {path} (logical file bytes; partition start 0x{:X})",
+                                volume.start_offset
+                            ),
+                        },
                         warnings,
                     })
                 } else {
                     anyhow::bail!(
-                        "Unsupported filesystem '{}' on volume index {}. Reading bytes requires NTFS, FAT, EXT, or Decrypted BitLocker; no silent fallback is permitted.",
+                        "Unsupported filesystem '{}' on volume index {}. Reading bytes requires NTFS, FAT, EXT, single-device Btrfs, XFS, or Decrypted BitLocker; no silent fallback is permitted.",
                         volume.filesystem,
                         request.volume_index
                     );
@@ -1617,6 +1741,461 @@ pub fn detect_companion_expected_sha256(evidence_path: &Path) -> Option<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Examiner-path known-answer test: a scratch SUSE-style single-device
+    /// Btrfs filesystem in an MBR partition (LBA 2048) inside a sparse VMDK
+    /// is listed, browsed and read through the same desktop-core services the
+    /// GUI uses (volume list -> directory page -> bounded byte read), both
+    /// live and via the indexed entry. Physical/filesystem/media offsets must
+    /// never be fabricated for Btrfs logical file bytes.
+    #[test]
+    fn scratch_btrfs_vmdk_examiner_path_lists_browses_and_reads_bytes_read_only() {
+        use crate::browse::{NativeBrowseService, VolumeAccessState};
+        use crate::workflow::{
+            AttachEvidenceRequest, CreateCaseRequest, NativeEvidenceKind, NativeWorkflowService,
+        };
+        use sha2::Digest;
+        use std::fs;
+
+        const FILE_NAME: &[u8] = b"incident-note.txt";
+        const PAYLOAD: &[u8] = b"KDFT desktop Btrfs examiner-path payload\n";
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let scratch =
+            std::env::temp_dir().join(format!("kdft-desktop-btrfs-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&scratch).expect("create scratch dir");
+        let fixture = kdft_case::test_fixtures::build_partitioned_btrfs_vmdk(
+            &scratch,
+            "KDFT-DESKTOP-BTRFS",
+            FILE_NAME,
+            PAYLOAD,
+        )
+        .expect("build scratch Btrfs VMDK");
+        let vmdk_digest_before = sha2::Sha256::digest(fs::read(&fixture.vmdk_path).unwrap());
+
+        let case_path = scratch.join("btrfs_examiner.kdft");
+        NativeWorkflowService::create_case(CreateCaseRequest {
+            case_path: case_path.clone(),
+            name: "Btrfs Examiner Path".to_string(),
+            examiner_name: Some("Examiner".to_string()),
+            case_number: Some("BTRFS-1".to_string()),
+            case_type: None,
+            description: None,
+            default_export_folder: None,
+            temporary_folder: None,
+            index_folder: None,
+        })
+        .expect("create case");
+        let attached = NativeWorkflowService::attach_evidence(AttachEvidenceRequest {
+            case_path: case_path.clone(),
+            evidence_path: fixture.vmdk_path.clone(),
+            kind: NativeEvidenceKind::Image,
+            read_file_system_requested: true,
+            notes: None,
+            display_timezone: None,
+            display_name: Some("suse-single-device.vmdk".to_string()),
+            integrity_status: None,
+            expected_sha256: None,
+            integrity_details_json: None,
+        })
+        .expect("attach VMDK");
+        let evidence_id = attached.evidence_id;
+
+        // 1. Partition list.
+        let volumes = NativeBrowseService::list_volumes(&case_path, evidence_id).expect("volumes");
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].filesystem, "BTRFS");
+        assert!(volumes[0].browsable);
+        assert!(!volumes[0].is_bitlocker);
+        assert_eq!(volumes[0].start_offset, fixture.partition_start);
+        assert_eq!(volumes[0].start_offset, 2048 * 512);
+        assert_eq!(volumes[0].size_bytes, fixture.filesystem_size);
+
+        // 2. Live directory browse.
+        let page =
+            NativeBrowseService::read_directory_page(&case_path, evidence_id, 0, "/", 0, 100, None)
+                .expect("browse root");
+        assert_eq!(page.access_state, VolumeAccessState::Accessible, "{page:?}");
+        assert!(!page.is_unsupported, "{:?}", page.unsupported_message);
+        assert_eq!(page.filesystem, "BTRFS");
+        let note = page
+            .entries
+            .iter()
+            .find(|entry| entry.name == "incident-note.txt")
+            .expect("Btrfs root lists the known-answer file");
+        assert!(!note.is_dir);
+        assert_eq!(note.logical_path, "/incident-note.txt");
+        assert_eq!(note.size_bytes, Some(PAYLOAD.len() as i64));
+        assert_eq!(note.physical_offset, None, "no fabricated physical offset");
+
+        // 3. Selecting the file immediately yields real logical bytes.
+        let live = NativeByteService::read_bytes(
+            &BoundedByteRequest::simple(
+                case_path.clone(),
+                evidence_id,
+                0,
+                Some(note.logical_path.clone()),
+                None,
+                ByteSourceNamespace::LogicalFile,
+                0,
+                DEFAULT_BYTE_READ_LENGTH,
+                false,
+            ),
+            None,
+        )
+        .expect("live Btrfs byte read");
+        assert_eq!(live.bytes, PAYLOAD);
+        assert_eq!(live.namespace, ByteSourceNamespace::LogicalFile);
+        assert_eq!(live.returned_offset, 0);
+        assert_eq!(live.total_logical_size, Some(PAYLOAD.len() as u64));
+        assert!(live.eof);
+        assert_eq!(live.partition_start, Some(fixture.partition_start));
+        assert_eq!(live.filesystem_offset, None);
+        assert_eq!(live.absolute_media_offset, None);
+        assert!(
+            live.provenance.contains("/incident-note.txt"),
+            "{}",
+            live.provenance
+        );
+        assert!(live.provenance.contains("Btrfs"), "{}", live.provenance);
+        assert!(
+            live.warnings
+                .iter()
+                .any(|warning| warning.contains("physical offset")
+                    && warning.contains("unavailable")),
+            "{:?}",
+            live.warnings
+        );
+
+        // Bounded mid-file window keeps exact logical coordinates.
+        let window = NativeByteService::read_bytes(
+            &BoundedByteRequest::simple(
+                case_path.clone(),
+                evidence_id,
+                0,
+                Some(note.logical_path.clone()),
+                None,
+                ByteSourceNamespace::LogicalFile,
+                5,
+                7,
+                false,
+            ),
+            None,
+        )
+        .expect("bounded Btrfs window");
+        assert_eq!(window.bytes, &PAYLOAD[5..12]);
+        assert_eq!(window.returned_offset, 5);
+        assert!(!window.eof);
+
+        // 4. Indexed path: process, resolve canonical id, read by entry.
+        kdft_case::process_evidence(
+            &case_path,
+            kdft_case::ProcessEvidenceOptions {
+                evidence_id,
+                max_entries: 100,
+            },
+        )
+        .expect("process Btrfs VMDK");
+        let indexed_page =
+            NativeBrowseService::read_directory_page(&case_path, evidence_id, 0, "/", 0, 100, None)
+                .expect("browse root after indexing");
+        let entry_id = indexed_page
+            .entries
+            .iter()
+            .find(|entry| entry.name == "incident-note.txt")
+            .and_then(|entry| entry.canonical_entry_id)
+            .expect("indexed Btrfs entry resolves to canonical id");
+        let indexed = NativeByteService::read_bytes(
+            &BoundedByteRequest::simple(
+                case_path.clone(),
+                evidence_id,
+                0,
+                None,
+                Some(entry_id),
+                ByteSourceNamespace::LogicalFile,
+                0,
+                DEFAULT_BYTE_READ_LENGTH,
+                false,
+            ),
+            None,
+        )
+        .expect("indexed Btrfs byte read");
+        assert_eq!(indexed.bytes, PAYLOAD);
+        assert_eq!(indexed.filesystem_offset, None);
+        assert_eq!(indexed.absolute_media_offset, None);
+
+        // Live read with an indexed mapping identity still must not invent offsets.
+        let mut mapped_request = BoundedByteRequest::simple(
+            case_path.clone(),
+            evidence_id,
+            0,
+            Some("/incident-note.txt".to_string()),
+            None,
+            ByteSourceNamespace::LogicalFile,
+            0,
+            DEFAULT_BYTE_READ_LENGTH,
+            false,
+        );
+        mapped_request.mapping_entry_id = Some(entry_id);
+        let mapped = NativeByteService::read_bytes(&mapped_request, None).expect("mapped read");
+        assert_eq!(mapped.bytes, PAYLOAD);
+        assert_eq!(mapped.partition_start, Some(fixture.partition_start));
+        assert_eq!(mapped.filesystem_offset, None);
+        assert_eq!(mapped.absolute_media_offset, None);
+
+        // Evidence was never modified.
+        let vmdk_digest_after = sha2::Sha256::digest(fs::read(&fixture.vmdk_path).unwrap());
+        assert_eq!(vmdk_digest_before, vmdk_digest_after);
+
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn scratch_xfs_vmdk_and_lvm_xfs_examiner_path_properties_and_coordinates() {
+        use crate::browse::{NativeBrowseService, VolumeAccessState};
+        use crate::protocol::ArtifactDetailQuery;
+        use crate::read_model::DesktopBackend;
+        use crate::workflow::{
+            AttachEvidenceRequest, CreateCaseRequest, NativeEvidenceKind, NativeWorkflowService,
+        };
+        use sha2::Digest;
+        use std::fs;
+
+        const PHYS_NOTE: &[u8] = b"Physical XFS VMDK note payload\n";
+        const PHYS_NESTED: &[u8] = b"NAME=\"Physical XFS\"\nID=phys\n";
+        const LVM_NOTE: &[u8] = b"LVM2 XFS VMDK note payload\n";
+        const LVM_NESTED: &[u8] = b"NAME=\"LVM XFS\"\nID=lvm\n";
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let scratch =
+            std::env::temp_dir().join(format!("kdft-desktop-xfs-{}-{nanos}", std::process::id()));
+        let phys_dir = scratch.join("phys");
+        let lvm_dir = scratch.join("lvm");
+        fs::create_dir_all(&phys_dir).expect("create phys dir");
+        fs::create_dir_all(&lvm_dir).expect("create lvm dir");
+
+        let phys = kdft_case::test_fixtures::build_partitioned_xfs_vmdk(
+            &phys_dir,
+            "PHYS-XFS",
+            PHYS_NOTE,
+            PHYS_NESTED,
+        )
+        .expect("build partitioned XFS VMDK");
+        let lvm =
+            kdft_case::test_fixtures::build_lvm_xfs_vmdk(&lvm_dir, "LVM-XFS", LVM_NOTE, LVM_NESTED)
+                .expect("build LVM XFS VMDK");
+
+        let phys_sha_before = sha2::Sha256::digest(fs::read(&phys.vmdk_path).unwrap());
+        let lvm_sha_before = sha2::Sha256::digest(fs::read(&lvm.vmdk_path).unwrap());
+
+        let case_path = scratch.join("xfs_examiner.kdft");
+        NativeWorkflowService::create_case(CreateCaseRequest {
+            case_path: case_path.clone(),
+            name: "XFS Examiner Path".to_string(),
+            examiner_name: Some("Examiner".to_string()),
+            case_number: Some("XFS-1".to_string()),
+            case_type: None,
+            description: None,
+            default_export_folder: None,
+            temporary_folder: None,
+            index_folder: None,
+        })
+        .expect("create case");
+
+        let phys_ev = NativeWorkflowService::attach_evidence(AttachEvidenceRequest {
+            case_path: case_path.clone(),
+            evidence_path: phys.vmdk_path.clone(),
+            kind: NativeEvidenceKind::Image,
+            read_file_system_requested: true,
+            notes: None,
+            display_timezone: None,
+            display_name: Some("phys-xfs.vmdk".to_string()),
+            integrity_status: None,
+            expected_sha256: None,
+            integrity_details_json: None,
+        })
+        .expect("attach phys XFS")
+        .evidence_id;
+
+        let lvm_ev = NativeWorkflowService::attach_evidence(AttachEvidenceRequest {
+            case_path: case_path.clone(),
+            evidence_path: lvm.vmdk_path.clone(),
+            kind: NativeEvidenceKind::Image,
+            read_file_system_requested: true,
+            notes: None,
+            display_timezone: None,
+            display_name: Some("lvm-xfs.vmdk".to_string()),
+            integrity_status: None,
+            expected_sha256: None,
+            integrity_details_json: None,
+        })
+        .expect("attach LVM XFS")
+        .evidence_id;
+
+        // 1. Physical XFS volume discovery, nested browse, and live read.
+        let phys_vols = NativeBrowseService::list_volumes(&case_path, phys_ev).expect("phys vols");
+        assert_eq!(phys_vols.len(), 1);
+        assert_eq!(phys_vols[0].filesystem, "XFS");
+        assert!(phys_vols[0].browsable);
+        assert_eq!(phys_vols[0].start_offset, phys.partition_start);
+
+        let phys_etc =
+            NativeBrowseService::read_directory_page(&case_path, phys_ev, 0, "/etc", 0, 100, None)
+                .expect("phys /etc");
+        assert_eq!(phys_etc.access_state, VolumeAccessState::Accessible);
+        assert_eq!(phys_etc.filesystem, "XFS");
+        assert!(phys_etc.entries.iter().any(|e| e.name == "os-release"));
+
+        let phys_live = NativeByteService::read_bytes(
+            &BoundedByteRequest::simple(
+                case_path.clone(),
+                phys_ev,
+                0,
+                Some("/etc/os-release".to_string()),
+                None,
+                ByteSourceNamespace::LogicalFile,
+                0,
+                DEFAULT_BYTE_READ_LENGTH,
+                false,
+            ),
+            None,
+        )
+        .expect("phys live XFS read");
+        assert_eq!(phys_live.bytes, PHYS_NESTED);
+        assert_eq!(phys_live.partition_start, Some(phys.partition_start));
+        assert_eq!(phys_live.filesystem_offset, None);
+        assert_eq!(phys_live.absolute_media_offset, None);
+        assert!(
+            phys_live.provenance.contains("XFS"),
+            "{}",
+            phys_live.provenance
+        );
+        assert!(phys_live.warnings.iter().any(|w| w.contains("unavailable")));
+
+        // 2. LVM-backed XFS volume discovery, nested browse, and live read.
+        let lvm_vols = NativeBrowseService::list_volumes(&case_path, lvm_ev).expect("lvm vols");
+        assert_eq!(lvm_vols.len(), 2);
+        assert_eq!(lvm_vols[0].filesystem, "LVM2");
+        assert!(!lvm_vols[0].browsable);
+        assert_eq!(lvm_vols[1].filesystem, "XFS");
+        assert!(lvm_vols[1].browsable);
+
+        let lvm_live = NativeByteService::read_bytes(
+            &BoundedByteRequest::simple(
+                case_path.clone(),
+                lvm_ev,
+                1,
+                Some("/etc/os-release".to_string()),
+                None,
+                ByteSourceNamespace::LogicalFile,
+                0,
+                DEFAULT_BYTE_READ_LENGTH,
+                false,
+            ),
+            None,
+        )
+        .expect("lvm live XFS read");
+        assert_eq!(lvm_live.bytes, LVM_NESTED);
+        // LVM logical volume must NOT report partition_start or physical/media offsets.
+        assert_eq!(lvm_live.partition_start, None);
+        assert_eq!(lvm_live.filesystem_offset, None);
+        assert_eq!(lvm_live.absolute_media_offset, None);
+        assert!(
+            lvm_live.provenance.contains("xfsvg/rootlv"),
+            "{}",
+            lvm_live.provenance
+        );
+
+        // 3. Process both images, confirm canonical entry linking & Properties/Provenance.
+        kdft_case::process_evidence(
+            &case_path,
+            kdft_case::ProcessEvidenceOptions {
+                evidence_id: phys_ev,
+                max_entries: 100,
+            },
+        )
+        .expect("process phys XFS");
+        kdft_case::process_evidence(
+            &case_path,
+            kdft_case::ProcessEvidenceOptions {
+                evidence_id: lvm_ev,
+                max_entries: 100,
+            },
+        )
+        .expect("process LVM XFS");
+
+        let lvm_etc_indexed =
+            NativeBrowseService::read_directory_page(&case_path, lvm_ev, 1, "/etc", 0, 100, None)
+                .expect("lvm /etc indexed");
+        let lvm_entry_id = lvm_etc_indexed
+            .entries
+            .iter()
+            .find(|e| e.name == "os-release")
+            .and_then(|e| e.canonical_entry_id)
+            .expect("LVM XFS entry resolves to unique canonical ID");
+
+        let indexed_bytes = NativeByteService::read_bytes(
+            &BoundedByteRequest::simple(
+                case_path.clone(),
+                lvm_ev,
+                1,
+                None,
+                Some(lvm_entry_id),
+                ByteSourceNamespace::LogicalFile,
+                0,
+                DEFAULT_BYTE_READ_LENGTH,
+                false,
+            ),
+            None,
+        )
+        .expect("indexed LVM XFS read");
+        assert_eq!(indexed_bytes.bytes, LVM_NESTED);
+        assert_eq!(indexed_bytes.filesystem_offset, None);
+        assert_eq!(indexed_bytes.absolute_media_offset, None);
+
+        // Check Properties and Provenance projection via DesktopBackend.
+        let backend = DesktopBackend::open(&case_path).expect("open backend");
+        let conn = Connection::open(&case_path).expect("open case");
+        let generation =
+            kdft_case::read_case_generation(&conn, None).expect("read case generation");
+        drop(conn);
+        let detail = backend
+            .artifact_detail(ArtifactDetailQuery {
+                entry_id: lvm_entry_id,
+                expected_generation: generation,
+            })
+            .expect("artifact detail");
+        assert!(detail
+            .fields
+            .iter()
+            .any(|f| f.name == "xfs_inode_number" && f.value == "133"));
+        assert!(detail
+            .provenance
+            .iter()
+            .any(|p| p.name == "xfs_path" && p.value == "/etc/os-release"));
+        assert!(detail
+            .provenance
+            .iter()
+            .any(|p| p.name == "filesystem_parser" && p.value == "kdft-xfs"));
+
+        // Confirm read-only evidence integrity.
+        assert_eq!(
+            phys_sha_before,
+            sha2::Sha256::digest(fs::read(&phys.vmdk_path).unwrap())
+        );
+        assert_eq!(
+            lvm_sha_before,
+            sha2::Sha256::digest(fs::read(&lvm.vmdk_path).unwrap())
+        );
+
+        let _ = fs::remove_dir_all(&scratch);
+    }
 
     #[test]
     fn coordinate_namespace_labels_are_truthful() {

@@ -363,6 +363,79 @@ mod tests {
     }
 
     #[test]
+    fn processing_volume_inspection_installs_only_the_current_dialog_result() {
+        let case_path = PathBuf::from("C:/cases/current.kdft");
+        let mut app = KDFTDesktopApp::empty();
+        app.opened_path = Some(case_path.clone());
+        app.processing_options_dialog.visible = true;
+        app.processing_options_dialog.evidence_id = 7;
+        app.processing_options_dialog.volume_details_loading = true;
+        app.processing_volume_inspection_request_id = 12;
+
+        let (sender, receiver) = mpsc::channel();
+        app.processing_volume_inspection_pending = Some(receiver);
+        sender
+            .send(ProcessingVolumeInspectionWorkerResult {
+                request_id: 12,
+                case_path,
+                evidence_id: 7,
+                result: Ok(vec![kdft_desktop_core::processing::VolumeInclusion {
+                    volume_index: 2,
+                    name: "root".to_string(),
+                    filesystem: "BTRFS".to_string(),
+                    ..Default::default()
+                }]),
+            })
+            .expect("send current inspection");
+
+        app.poll_processing_volume_inspection_worker();
+        assert!(!app.processing_options_dialog.volume_details_loading);
+        assert!(app.processing_options_dialog.volume_details_error.is_none());
+        assert_eq!(app.processing_options_dialog.volume_details.len(), 1);
+        assert_eq!(app.processing_options_dialog.volume_details[0].name, "root");
+    }
+
+    #[test]
+    fn stale_processing_volume_inspection_cannot_relabel_a_new_dialog() {
+        let case_path = PathBuf::from("C:/cases/current.kdft");
+        let mut app = KDFTDesktopApp::empty();
+        app.opened_path = Some(case_path.clone());
+        app.processing_options_dialog.visible = true;
+        app.processing_options_dialog.evidence_id = 8;
+        app.processing_options_dialog.volume_details_loading = true;
+        app.processing_options_dialog.volume_details =
+            vec![kdft_desktop_core::processing::VolumeInclusion {
+                volume_index: 3,
+                name: "new-dialog".to_string(),
+                ..Default::default()
+            }];
+        app.processing_volume_inspection_request_id = 13;
+
+        let (sender, receiver) = mpsc::channel();
+        app.processing_volume_inspection_pending = Some(receiver);
+        sender
+            .send(ProcessingVolumeInspectionWorkerResult {
+                request_id: 12,
+                case_path,
+                evidence_id: 7,
+                result: Ok(vec![kdft_desktop_core::processing::VolumeInclusion {
+                    volume_index: 2,
+                    name: "stale-dialog".to_string(),
+                    ..Default::default()
+                }]),
+            })
+            .expect("send stale inspection");
+
+        app.poll_processing_volume_inspection_worker();
+        assert_eq!(app.processing_options_dialog.volume_details.len(), 1);
+        assert_eq!(
+            app.processing_options_dialog.volume_details[0].name,
+            "new-dialog"
+        );
+        assert!(app.processing_options_dialog.volume_details_loading);
+    }
+
+    #[test]
     fn deferred_close_requests_cancellation_and_has_a_bounded_grace_period() {
         let mut app = KDFTDesktopApp::empty();
         let tracker = JobProgressTracker::new("close-test", "forensic_analysis", None);
@@ -2069,7 +2142,7 @@ mod tests {
     }
 
     #[test]
-    fn test_embedded_browse_lower_pane_hex_and_properties_layout() {
+    fn test_embedded_browse_lower_pane_uses_separate_forensic_tabs() {
         let (path, mut app, ctx) = setup_desktop_test_case();
 
         // 1. Install a nonempty bounded-byte response
@@ -2110,6 +2183,7 @@ mod tests {
                 app.layout.browse_properties_width = prop_w;
                 app.layout.browse_properties_collapsed = false;
                 app.layout.browse_lower_collapsed = false;
+                app.evidence_detail_tab = EvidenceDetailTab::HexAscii;
 
                 let raw_input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -2143,23 +2217,31 @@ mod tests {
                     "Emitted text must contain ASCII column text at prop_w={prop_w}, lower_h={lower_h}"
                 );
 
-                // Proves Properties is visible
+                // Properties is available as a separate tab and does not
+                // consume the byte grid's width.
                 assert!(
                     all_text.contains("Properties"),
-                    "Properties heading must be visible at prop_w={prop_w}, lower_h={lower_h}"
+                    "Properties tab must be visible at prop_w={prop_w}, lower_h={lower_h}"
                 );
-                assert!(
-                    all_text.contains("hiberfil.sys"),
-                    "Properties pane must render selected file name at prop_w={prop_w}, lower_h={lower_h}"
-                );
-                if lower_h >= 240.0 {
-                    assert!(
-                        all_text.contains("SHA-256:"),
-                        "Properties pane must render SHA-256 at prop_w={prop_w}, lower_h={lower_h}"
-                    );
-                }
             }
         }
+
+        app.evidence_detail_tab = EvidenceDetailTab::Properties;
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw_input, |ui| {
+            app.render_browse_lower_pane(ui, 600.0, 1200.0);
+        });
+        let all_text = collect_rendered_texts(&output.shapes).join(" ");
+        output.textures_delta.clear();
+        assert!(all_text.contains("hiberfil.sys"));
+        assert!(all_text.contains("SHA-256:"));
+        assert!(!all_text.contains("00000000:"));
 
         // Test resize and collapse operations do not discard loaded bytes
         app.layout.browse_properties_collapsed = true;
@@ -2812,6 +2894,7 @@ mod tests {
             evidence_id: 1,
             evidence_name: "Test Evidence".to_string(),
             evidence_path: "E:/test.E01".to_string(),
+            evidence_source_kind: "image".to_string(),
             volumes: vec![
                 EvidenceVolume {
                     index: 0,
@@ -2834,6 +2917,9 @@ mod tests {
                     bitlocker_status: Some("Locked".to_string()),
                 },
             ],
+            volume_details: Vec::new(),
+            volume_details_loading: false,
+            volume_details_error: None,
             selected_volumes: vec![2], // examiner selected ONLY the locked BitLocker volume
             preset: kdft_desktop_core::processing::ProcessingPreset::FullForensicAnalysis,
             groups: kdft_desktop_core::processing::ProcessorGroupSelection::default(),
@@ -2899,6 +2985,7 @@ mod tests {
             evidence_id: 1,
             evidence_name: "Test Evidence".to_string(),
             evidence_path: "E:/test.E01".to_string(),
+            evidence_source_kind: "image".to_string(),
             volumes: vec![
                 EvidenceVolume {
                     index: 0,
@@ -2931,6 +3018,9 @@ mod tests {
                     bitlocker_status: Some("Unlocked".to_string()),
                 },
             ],
+            volume_details: Vec::new(),
+            volume_details_loading: false,
+            volume_details_error: None,
             selected_volumes: vec![2],
             preset: kdft_desktop_core::processing::ProcessingPreset::FullForensicAnalysis,
             groups: kdft_desktop_core::processing::ProcessorGroupSelection::default(),
@@ -3349,6 +3439,7 @@ mod tests {
         app.active_tab = TopLevelTab::Timeline;
         if !app.inspector_pinned {
             app.clear_inspector();
+            app.clear_hex_viewer();
         }
 
         assert_eq!(
@@ -3390,18 +3481,22 @@ mod tests {
             vec![0x4D, 0x5A, 0x90, 0x00]
         );
 
-        // Scenario 3: Closing inspector explicitly clears owner, details, and bytes
+        // Scenario 3: Properties and bytes are independent tabs. Closing
+        // Properties retains the verified byte view.
         app.clear_inspector();
         assert_eq!(app.selected_artifact, None);
         assert!(app.artifact_detail.is_none());
-        assert!(!app.hex_viewer_state.active);
-        assert!(app.hex_viewer_state.loaded_bytes.is_empty());
+        assert!(app.hex_viewer_state.active);
+        assert_eq!(
+            app.hex_viewer_state.loaded_bytes,
+            vec![0x4D, 0x5A, 0x90, 0x00]
+        );
 
         fs::remove_file(path).expect("remove fixture");
     }
 
     #[test]
-    fn cached_inspector_selection_clears_stale_hex_surface_before_early_return() {
+    fn cached_properties_selection_does_not_destroy_independent_byte_view() {
         let path = fixture();
         let opened = open_case(&path).expect("open fixture");
         let mut app = test_app(&path, opened);
@@ -3422,10 +3517,16 @@ mod tests {
         assert_eq!(app.selected_artifact, Some(selection));
         assert!(app.artifact_detail.is_some());
         assert!(app.artifact_pending.is_none());
-        assert!(!app.hex_viewer_state.active);
-        assert!(app.hex_viewer_state.loaded_bytes.is_empty());
-        assert!(app.hex_viewer_state.error.is_none());
-        assert!(app.hex_viewer_origin_tab.is_none());
+        assert!(app.hex_viewer_state.active);
+        assert_eq!(
+            app.hex_viewer_state.loaded_bytes,
+            vec![0x45, 0x6C, 0x66, 0x46]
+        );
+        assert_eq!(
+            app.hex_viewer_state.error.as_deref(),
+            Some("stale byte-read error")
+        );
+        assert_eq!(app.hex_viewer_origin_tab, Some(TopLevelTab::Artifacts));
 
         fs::remove_file(path).expect("remove fixture");
     }

@@ -3,12 +3,14 @@
 //! Background workers and message types for the native desktop workbench.
 
 use crate::state::{ArtifactSelection, OpenedCase};
+use kdft_desktop_core::processing::VolumeInclusion;
 use kdft_desktop_core::{
     artifacts::{
         ArtifactCategoryNode, ArtifactCategoryTreeSnapshot, ArtifactPageSnapshot, ArtifactRow,
     },
     bytes::BoundedByteResponse,
     evtx::{EvtxCsvExport, EvtxCsvExportProgress},
+    linux_cloud::LinuxCloudCsvExport,
     registry::RegistryCsvExport,
     reports::ReportPreview,
     search::DeepSearchResultSummary,
@@ -130,6 +132,14 @@ pub struct ProcessingHistoryWorkerResult {
 }
 
 #[derive(Debug)]
+pub struct ProcessingVolumeInspectionWorkerResult {
+    pub request_id: u64,
+    pub case_path: PathBuf,
+    pub evidence_id: i64,
+    pub result: Result<Vec<VolumeInclusion>, String>,
+}
+
+#[derive(Debug)]
 pub enum HexWorkerResult {
     Loaded(Result<BoundedByteResponse, String>),
 }
@@ -183,6 +193,7 @@ pub enum ReportWorkerResult {
     EvtxProgress(EvtxCsvExportProgress),
     EvtxExported(Result<EvtxCsvExport, String>),
     RegistryExported(Result<RegistryCsvExport, String>),
+    LinuxCloudExported(Result<LinuxCloudCsvExport, String>),
 }
 
 #[derive(Debug)]

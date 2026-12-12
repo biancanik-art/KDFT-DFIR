@@ -7,8 +7,37 @@
 
 use crate::state::ProcessingOptionsDialogState;
 use eframe::egui::{self, Color32, RichText, Window};
-use kdft_desktop_core::processing::{ProcessingPreset, ProcessorGroupSelection};
+use kdft_desktop_core::browse::EvidenceVolume;
+use kdft_desktop_core::processing::{ProcessingPreset, ProcessorGroupSelection, VolumeInclusion};
 use kdft_desktop_core::unlock::TransientUnlockManager;
+
+/// Finds the structured inspection row for a listed volume. Index alone is
+/// not trusted: the exact geometry and filesystem must also match, so a stale
+/// inspection can never relabel a different volume.
+pub fn volume_detail_for<'a>(
+    details: &'a [VolumeInclusion],
+    volume: &EvidenceVolume,
+) -> Option<&'a VolumeInclusion> {
+    details.iter().find(|detail| {
+        detail.volume_index == volume.index
+            && detail.start_offset == volume.start_offset
+            && detail.size_bytes == volume.size_bytes
+            && detail.filesystem == volume.filesystem
+    })
+}
+
+/// Examiner label for one selectable volume. With structured details the role
+/// (physical partition / LVM2 PV container / LVM logical volume) is explicit;
+/// without them the legacy label is kept and makes no LVM claim.
+pub fn volume_label(volume: &EvidenceVolume, detail: Option<&VolumeInclusion>) -> String {
+    match detail {
+        Some(detail) => detail.examiner_label(),
+        None => format!(
+            "Volume #{} - {} ({}, {} bytes)",
+            volume.index, volume.name, volume.filesystem, volume.size_bytes
+        ),
+    }
+}
 
 pub enum ProcessingOptionsAction {
     None,
@@ -44,7 +73,7 @@ pub fn show(
         .open(&mut is_open)
         .collapsible(false)
         .resizable(true)
-        .default_width(520.0)
+        .default_width(620.0)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             ui.heading("Forensic Evidence Processing");
@@ -56,24 +85,33 @@ pub fn show(
             ui.group(|ui| {
                 ui.strong("Target Volumes / Partitions");
                 ui.label("Select volumes to include in analysis:");
+                if state.volume_details_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak(
+                            "Inspecting structured partition and LVM roles in the background…",
+                        );
+                    });
+                } else if let Some(error) = &state.volume_details_error {
+                    ui.colored_label(
+                        Color32::from_rgb(255, 190, 90),
+                        "Structured volume-role inspection was unavailable. Existing volume geometry remains selectable.",
+                    )
+                    .on_hover_text(error);
+                }
                 egui::ScrollArea::vertical()
-                    .max_height(120.0)
+                    .max_height(180.0)
                     .show(ui, |ui| {
                         if state.volumes.is_empty() {
                             ui.weak("No distinct partition volumes detected. Analysis applies to primary source.");
                         } else {
                             for vol in &state.volumes {
+                                let detail = volume_detail_for(&state.volume_details, vol);
                                 let is_unlocked = unlock_mgr
                                     .is_some_and(|m| m.is_unlocked(state.evidence_id, vol.index));
                                 let is_locked_bitlocker = vol.is_bitlocker && !is_unlocked;
                                 let mut checked = state.selected_volumes.contains(&vol.index);
-                                let label = format!(
-                                    "Volume #{} - {} ({}, {} bytes)",
-                                    vol.index,
-                                    vol.name,
-                                    vol.filesystem,
-                                    vol.size_bytes
-                                );
+                                let label = volume_label(vol, detail);
                                 ui.horizontal(|ui| {
                                     if ui.checkbox(&mut checked, label).changed() {
                                         if checked {
@@ -97,6 +135,12 @@ pub fn show(
                                         ui.colored_label(Color32::from_rgb(100, 220, 100), "🔓 BitLocker (Unlocked)");
                                     }
                                 });
+                                for note in detail.map(|d| d.examiner_notes()).unwrap_or_default() {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(24.0);
+                                        ui.add(egui::Label::new(RichText::new(note).small().weak()).wrap());
+                                    });
+                                }
                             }
                         }
                     });
@@ -140,6 +184,12 @@ pub fn show(
                     }
                     if ui.selectable_label(state.preset == ProcessingPreset::IncidentResponseTriage, "IR Triage").clicked() {
                         state.preset = ProcessingPreset::IncidentResponseTriage;
+                        state.preset.apply(&mut state.groups);
+                        state.content_capture_enabled = false;
+                        state.capture_limit = "Off".to_string();
+                    }
+                    if ui.selectable_label(state.preset == ProcessingPreset::CollectedTriage, "Collected Triage").clicked() {
+                        state.preset = ProcessingPreset::CollectedTriage;
                         state.preset.apply(&mut state.groups);
                         state.content_capture_enabled = false;
                         state.capture_limit = "Off".to_string();
@@ -219,6 +269,18 @@ pub fn show(
                         let mut g = state.groups.email;
                         if ui.checkbox(&mut g, "Email & Mailboxes").changed() {
                             state.groups.email = g;
+                            state.preset = ProcessingPreset::Custom;
+                        }
+
+                        let mut g = state.groups.linux_system_artifacts;
+                        if ui.checkbox(&mut g, "Linux System & Logs").changed() {
+                            state.groups.linux_system_artifacts = g;
+                            state.preset = ProcessingPreset::Custom;
+                        }
+
+                        let mut g = state.groups.aws_cloud_artifacts;
+                        if ui.checkbox(&mut g, "AWS Cloud Artifacts").changed() {
+                            state.groups.aws_cloud_artifacts = g;
                             state.preset = ProcessingPreset::Custom;
                         }
                     });
@@ -340,12 +402,17 @@ pub fn show(
                     state.selected_volumes.contains(&vol.index) && vol.is_bitlocker
                 }).count();
                 let multi_bitlocker = selected_bitlocker_count > 1;
-                let can_start = !has_locked_vol
+                let can_start = !state.volume_details_loading
+                    && !has_locked_vol
                     && !multi_bitlocker
                     && (state.volumes.is_empty() || !state.selected_volumes.is_empty());
                 let start_btn = egui::Button::new(RichText::new("Start Processing").strong());
                 let mut response = ui.add_enabled(can_start, start_btn);
-                if has_locked_vol {
+                if state.volume_details_loading {
+                    response = response.on_disabled_hover_text(
+                        "Waiting for structured partition/LVM role inspection to finish.",
+                    );
+                } else if has_locked_vol {
                     response = response.on_disabled_hover_text("Cannot start analysis: unlock selected BitLocker target volume(s) first.");
                 } else if multi_bitlocker {
                     response = response.on_disabled_hover_text("Cannot start analysis: select only one BitLocker volume per job.");
@@ -381,4 +448,99 @@ pub fn show(
     }
 
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kdft_desktop_core::processing::{
+        VolumeLvmDetails, VolumeRole, LVM_LOGICAL_OFFSETS_UNAVAILABLE,
+    };
+
+    fn listed(index: usize, name: &str, filesystem: &str, start: u64, size: u64) -> EvidenceVolume {
+        EvidenceVolume {
+            index,
+            name: name.to_string(),
+            filesystem: filesystem.to_string(),
+            start_offset: start,
+            size_bytes: size,
+            browsable: true,
+            is_bitlocker: false,
+            bitlocker_status: None,
+        }
+    }
+
+    fn lv_detail() -> VolumeInclusion {
+        VolumeInclusion {
+            volume_index: 2,
+            name: "002-lvm-system-root".to_string(),
+            filesystem: "BTRFS".to_string(),
+            start_offset: 135_266_304,
+            size_bytes: 8_388_608,
+            included: true,
+            role: VolumeRole::LvmLogicalVolume,
+            partition_number_one_based: Some(2),
+            lvm: Some(VolumeLvmDetails {
+                parent_partition_start_offset: 135_266_304,
+                parent_partition_size_bytes: 20_000_000_000,
+                volume_group_name: "system".to_string(),
+                logical_volume_name: "root".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn lv_label_states_role_parent_vg_lv_filesystem_and_size() {
+        let volume = listed(2, "002-lvm-system-root", "BTRFS", 135_266_304, 8_388_608);
+        let details = vec![lv_detail()];
+        let detail = volume_detail_for(&details, &volume).expect("matching detail");
+        let label = volume_label(&volume, Some(detail));
+        assert!(label.starts_with("[LVM logical volume]"), "{label}");
+        for needle in [
+            "VG system",
+            "LV root",
+            "parent partition #2",
+            "filesystem BTRFS",
+            "8388608 bytes",
+        ] {
+            assert!(label.contains(needle), "{needle} missing from {label}");
+        }
+        assert!(detail
+            .examiner_notes()
+            .iter()
+            .any(|note| note == LVM_LOGICAL_OFFSETS_UNAVAILABLE));
+    }
+
+    #[test]
+    fn stale_or_mismatched_detail_is_not_applied_and_legacy_label_makes_no_lvm_claim() {
+        let details = vec![lv_detail()];
+        // Same index, different geometry: must not be relabelled as an LV.
+        let other = listed(2, "lvm-looking-name", "EXT", 1_048_576, 4096);
+        assert!(volume_detail_for(&details, &other).is_none());
+        let label = volume_label(&other, None);
+        assert_eq!(label, "Volume #2 - lvm-looking-name (EXT, 4096 bytes)");
+        assert!(!label.contains("LVM logical volume"));
+    }
+
+    #[test]
+    fn collected_triage_preset_is_available_and_skips_inventory_and_content_capture() {
+        let mut groups = ProcessorGroupSelection::default();
+        ProcessingPreset::CollectedTriage.apply(&mut groups);
+        assert_eq!(
+            ProcessingPreset::CollectedTriage.label(),
+            "Collected Triage"
+        );
+        assert!(!groups.filesystem_metadata);
+        assert!(!groups.deleted_recovery_metadata);
+        assert!(!groups.hashing_content_capture);
+        assert!(groups.windows_event_logs);
+        assert!(groups.windows_registry);
+        assert!(groups.browser_activity);
+        assert!(groups.prefetch);
+        assert!(groups.lnk_jump_lists);
+        assert!(groups.scheduled_tasks);
+        assert!(groups.srum_network);
+    }
 }

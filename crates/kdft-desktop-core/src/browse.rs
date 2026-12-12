@@ -172,7 +172,7 @@ impl NativeBrowseService {
                     .collect();
                 Ok(volumes)
             }
-            "folder" | "file" => {
+            "folder" | "file" | "collected_triage" => {
                 let size = evidence.size_bytes.unwrap_or(0);
                 Ok(vec![EvidenceVolume {
                     index: 0,
@@ -455,7 +455,11 @@ impl NativeBrowseService {
                         unsupported_message: None,
                         diagnostics: listing.diagnostics,
                     })
-                } else if volume.filesystem == "FAT" || volume.filesystem == "EXT" {
+                } else if volume.filesystem == "FAT"
+                    || volume.filesystem == "EXT"
+                    || volume.filesystem == "BTRFS"
+                    || volume.filesystem == "XFS"
+                {
                     let dir_res = kdft_case::list_image_directory_page(
                         img_path,
                         volume_index,
@@ -473,11 +477,7 @@ impl NativeBrowseService {
                                 access_state: VolumeAccessState::FilesystemParseError {
                                     error: err.to_string(),
                                 },
-                                reader_label: if volume.filesystem == "EXT" {
-                                    "EXT4 Superblock Reader".to_string()
-                                } else {
-                                    "FAT32 Reader".to_string()
-                                },
+                                reader_label: live_volume_reader_label(volume),
                                 request_id: 0,
                                 path: normalized_path,
                                 entries: Vec::new(),
@@ -509,10 +509,15 @@ impl NativeBrowseService {
                             created_utc: e.created_utc,
                             modified_utc: e.modified_utc,
                             accessed_utc: e.accessed_utc,
-                            provenance: Some(format!(
-                                "Volume {volume_index} ({})",
-                                volume.filesystem
-                            )),
+                            provenance: Some(match &volume.lvm {
+                                Some(lvm) => format!(
+                                    "LVM2 {}/{} ({})",
+                                    lvm.volume_group_name,
+                                    lvm.logical_volume_name,
+                                    volume.filesystem
+                                ),
+                                None => format!("Volume {volume_index} ({})", volume.filesystem),
+                            }),
                             reconstruction_status: None,
                             file_record_number: e.ntfs_file_record_number,
                             physical_offset: e.file_data_physical_offset,
@@ -526,6 +531,33 @@ impl NativeBrowseService {
                         evidence_id,
                         &mut entries,
                     )?;
+                    if volume.filesystem == "EXT" {
+                        resolve_ext_canonical_entry_ids(
+                            case_path,
+                            evidence.case_id,
+                            evidence_id,
+                            volume_index,
+                            &mut entries,
+                        )?;
+                    }
+                    if volume.filesystem == "BTRFS" {
+                        resolve_btrfs_canonical_entry_ids(
+                            case_path,
+                            evidence.case_id,
+                            evidence_id,
+                            volume_index,
+                            &mut entries,
+                        )?;
+                    }
+                    if volume.filesystem == "XFS" {
+                        resolve_xfs_canonical_entry_ids(
+                            case_path,
+                            evidence.case_id,
+                            evidence_id,
+                            volume_index,
+                            &mut entries,
+                        )?;
+                    }
 
                     let next_offset = if truncated {
                         Some(offset.saturating_add(entries.len()))
@@ -538,11 +570,7 @@ impl NativeBrowseService {
                         volume_index,
                         volume_identity: Some(volume_identity),
                         access_state: VolumeAccessState::Accessible,
-                        reader_label: if volume.filesystem == "EXT" {
-                            "EXT4 Superblock Reader".to_string()
-                        } else {
-                            "FAT32 Reader".to_string()
-                        },
+                        reader_label: live_volume_reader_label(volume),
                         request_id: 0,
                         path: normalized_path,
                         entries,
@@ -578,14 +606,14 @@ impl NativeBrowseService {
                         locked_message: None,
                         is_unsupported: true,
                         unsupported_message: Some(format!(
-                            "Unsupported volume filesystem: {}. Browsing requires NTFS, FAT, or EXT.",
+                            "Unsupported volume filesystem: {}. Browsing requires NTFS, FAT, EXT, single-device Btrfs, or XFS.",
                             volume.filesystem
                         )),
                         diagnostics: Vec::new(),
                     })
                 }
             }
-            "folder" | "file" => {
+            "folder" | "file" | "collected_triage" => {
                 let volume_identity = VolumeIdentity::new(
                     evidence.case_id,
                     evidence_id,
@@ -936,6 +964,25 @@ fn open_ro_conn(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+fn live_directory_reader_label(filesystem: &str) -> &'static str {
+    match filesystem {
+        "EXT" => "EXT4 Superblock Reader",
+        "BTRFS" => "Read-Only Btrfs Reader",
+        "XFS" => "Read-Only XFS Reader",
+        _ => "FAT32 Reader",
+    }
+}
+
+fn live_volume_reader_label(volume: &kdft_case::LiveVolume) -> String {
+    match &volume.lvm {
+        Some(lvm) => format!(
+            "Read-Only LVM2 {} Reader ({}/{})",
+            volume.filesystem, lvm.volume_group_name, lvm.logical_volume_name
+        ),
+        None => live_directory_reader_label(&volume.filesystem).to_string(),
+    }
+}
+
 pub fn read_evidence_record(case_path: &Path, evidence_id: i64) -> Result<EvidenceRecord> {
     let conn = open_ro_conn(case_path)?;
     let case_id: i64 = conn.query_row("SELECT id FROM cases ORDER BY id LIMIT 1", [], |row| {
@@ -980,6 +1027,143 @@ fn resolve_canonical_entry_ids(
         let mut rows = stmt.query(params![case_id, evidence_id, entry.logical_path])?;
         if let Some(row) = rows.next()? {
             entry.canonical_entry_id = Some(row.get(0)?);
+        }
+    }
+    Ok(())
+}
+
+/// EXT index rows use an internal volume prefix while live Browse paths are
+/// filesystem-relative. Resolve by the exact recorded EXT path and stable
+/// volume index; requiring exactly one match prevents cross-LV attribution
+/// when several LVM logical volumes contain the same path.
+fn resolve_ext_canonical_entry_ids(
+    case_path: &Path,
+    case_id: i64,
+    evidence_id: i64,
+    volume_index_zero_based: usize,
+    entries: &mut [BrowseEntry],
+) -> Result<()> {
+    if entries
+        .iter()
+        .all(|entry| entry.canonical_entry_id.is_some())
+    {
+        return Ok(());
+    }
+    let conn = open_ro_conn(case_path)?;
+    let volume_index = i64::try_from(volume_index_zero_based).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(
+        "SELECT id FROM filesystem_entries
+         WHERE case_id = ?1 AND evidence_id = ?2
+           AND json_extract(metadata_json, '$.filesystem_parser') = 'ext4'
+           AND json_extract(metadata_json, '$.artifact_kind') = 'filesystem_entry'
+           AND json_extract(metadata_json, '$.volume_index_zero_based') = ?3
+           AND json_extract(metadata_json, '$.ext_path') = ?4
+         LIMIT 2",
+    )?;
+    for entry in entries
+        .iter_mut()
+        .filter(|entry| entry.canonical_entry_id.is_none())
+    {
+        let ids = stmt
+            .query_map(
+                params![case_id, evidence_id, volume_index, entry.logical_path],
+                |row| row.get::<_, i64>(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if let [only] = ids.as_slice() {
+            entry.canonical_entry_id = Some(*only);
+        }
+    }
+    Ok(())
+}
+
+/// Btrfs index rows live under a volume-prefixed internal logical path, while
+/// live Browse paths are volume-relative. Link them through the recorded
+/// Btrfs source path and exact discovered volume index. This remains unique
+/// when multiple LVM logical volumes contain the same path; no fabricated
+/// physical start offset is needed. A link is only made when exactly one row
+/// matches, so a lossy-name collision never attributes bytes to the wrong inode.
+fn resolve_btrfs_canonical_entry_ids(
+    case_path: &Path,
+    case_id: i64,
+    evidence_id: i64,
+    volume_index_zero_based: usize,
+    entries: &mut [BrowseEntry],
+) -> Result<()> {
+    if entries
+        .iter()
+        .all(|entry| entry.canonical_entry_id.is_some())
+    {
+        return Ok(());
+    }
+    let conn = open_ro_conn(case_path)?;
+    let volume_index = i64::try_from(volume_index_zero_based).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(
+        "SELECT id FROM filesystem_entries
+         WHERE case_id = ?1 AND evidence_id = ?2
+           AND json_extract(metadata_json, '$.filesystem_parser') = 'rust-fs-btrfs'
+           AND json_extract(metadata_json, '$.artifact_kind') = 'filesystem_entry'
+           AND json_extract(metadata_json, '$.volume_index_zero_based') = ?3
+           AND json_extract(metadata_json, '$.btrfs_path') = ?4
+         LIMIT 2",
+    )?;
+    for entry in entries
+        .iter_mut()
+        .filter(|entry| entry.canonical_entry_id.is_none())
+    {
+        let ids = stmt
+            .query_map(
+                params![case_id, evidence_id, volume_index, entry.logical_path],
+                |row| row.get::<_, i64>(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if let [only] = ids.as_slice() {
+            entry.canonical_entry_id = Some(*only);
+        }
+    }
+    Ok(())
+}
+
+/// XFS index rows live under a volume-prefixed internal logical path, while
+/// live Browse paths are volume-relative. Link them through the recorded XFS
+/// source path and exact discovered volume index, requiring a unique match so
+/// cross-volume or cross-LV paths never collide.
+fn resolve_xfs_canonical_entry_ids(
+    case_path: &Path,
+    case_id: i64,
+    evidence_id: i64,
+    volume_index_zero_based: usize,
+    entries: &mut [BrowseEntry],
+) -> Result<()> {
+    if entries
+        .iter()
+        .all(|entry| entry.canonical_entry_id.is_some())
+    {
+        return Ok(());
+    }
+    let conn = open_ro_conn(case_path)?;
+    let volume_index = i64::try_from(volume_index_zero_based).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(
+        "SELECT id FROM filesystem_entries
+         WHERE case_id = ?1 AND evidence_id = ?2
+           AND json_extract(metadata_json, '$.filesystem_parser') = 'kdft-xfs'
+           AND json_extract(metadata_json, '$.artifact_kind') = 'filesystem_entry'
+           AND json_extract(metadata_json, '$.volume_index_zero_based') = ?3
+           AND json_extract(metadata_json, '$.xfs_path') = ?4
+         LIMIT 2",
+    )?;
+    for entry in entries
+        .iter_mut()
+        .filter(|entry| entry.canonical_entry_id.is_none())
+    {
+        let ids = stmt
+            .query_map(
+                params![case_id, evidence_id, volume_index, entry.logical_path],
+                |row| row.get::<_, i64>(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if let [only] = ids.as_slice() {
+            entry.canonical_entry_id = Some(*only);
         }
     }
     Ok(())

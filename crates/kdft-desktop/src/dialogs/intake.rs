@@ -78,6 +78,9 @@ pub fn show(
                         NativeEvidenceKind::Folder => {
                             ui.colored_label(Color32::from_rgb(0, 200, 100), "Local Directory / Folder");
                         }
+                        NativeEvidenceKind::CollectedTriage => {
+                            ui.colored_label(Color32::from_rgb(0, 210, 160), "Collected Triage Bundle (KAPE / Binalyze)");
+                        }
                         NativeEvidenceKind::File => {
                             ui.colored_label(Color32::from_rgb(220, 220, 100), "Single File Evidence");
                         }

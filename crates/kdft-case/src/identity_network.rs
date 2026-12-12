@@ -608,7 +608,8 @@ pub(crate) fn known_credential_store_type(
     if matches!(filename.as_str(), "sam" | "security")
         && (normalized.ends_with(&format!("/windows/system32/config/{filename}"))
             || normalized.ends_with(&format!("/winnt/system32/config/{filename}"))
-            || normalized.ends_with(&format!("/windows/system32/config/regback/{filename}")))
+            || normalized.ends_with(&format!("/windows/system32/config/regback/{filename}"))
+            || normalized.ends_with(&format!("/registry/{filename}")))
     {
         Some(recognized(
             "Windows account credential database",

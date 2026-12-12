@@ -744,7 +744,8 @@ fn registry_candidates(case_path: &Path, evidence_id: i64) -> Result<Vec<HiveCan
                     NULLIF(json_extract(metadata_json, '$.local_relative_path'), ''),
                     logical_path
                 ),
-                size_bytes
+                size_bytes,
+                json_extract(metadata_json, '$.triage_parser_family')
          FROM filesystem_entries
          WHERE case_id = ?1 AND evidence_id = ?2
            AND (entry_kind = 'file' OR (entry_kind = 'directory' AND json_extract(metadata_json, '$.artifact_kind') = 'registry_hive'))
@@ -754,21 +755,26 @@ fn registry_candidates(case_path: &Path, evidence_id: i64) -> Result<Vec<HiveCan
          ORDER BY id",
     )?;
     let rows = statement.query_map(params![case_id, evidence_id], |row| {
-        Ok(HiveCandidate {
-            entry_id: row.get(0)?,
-            source_job_id: row.get(1)?,
-            logical_path: row.get(2)?,
-            name: row.get(3)?,
-            exact_path: row.get(4)?,
-            size: row
-                .get::<_, Option<i64>>(5)?
-                .and_then(|s| u64::try_from(s).ok()),
-        })
+        Ok((
+            HiveCandidate {
+                entry_id: row.get(0)?,
+                source_job_id: row.get(1)?,
+                logical_path: row.get(2)?,
+                name: row.get(3)?,
+                exact_path: row.get(4)?,
+                size: row
+                    .get::<_, Option<i64>>(5)?
+                    .and_then(|s| u64::try_from(s).ok()),
+            },
+            row.get::<_, Option<String>>(6)?,
+        ))
     })?;
     let mut candidates = Vec::new();
     for row in rows {
-        let candidate = row?;
-        if is_supported_hive_path(&candidate.name, &candidate.exact_path) {
+        let (candidate, triage_family) = row?;
+        if triage_family.as_deref() == Some("registry_hive")
+            || is_supported_hive_path(&candidate.name, &candidate.exact_path)
+        {
             candidates.push(candidate);
         }
     }
@@ -814,25 +820,29 @@ fn srum_candidates(case_path: &Path, evidence_id: i64) -> Result<Vec<SrumCandida
                NULLIF(json_extract(metadata_json, '$.source_path_exact'), ''),
                NULLIF(json_extract(metadata_json, '$.ntfs_path'), ''),
                logical_path
-           )
+           ),
+           json_extract(metadata_json, '$.triage_parser_family')
          FROM filesystem_entries
          WHERE case_id = ?1 AND evidence_id = ?2 AND entry_kind = 'file'
            AND is_deleted = 0 AND lower(name) = 'srudb.dat'",
     )?;
     let rows = statement.query_map(params![case_id, evidence_id], |row| {
         let signed_size = row.get::<_, Option<i64>>(3)?;
-        Ok(SrumCandidate {
-            entry_id: row.get(0)?,
-            source_job_id: row.get(1)?,
-            name: row.get(2)?,
-            size: signed_size.and_then(|size| u64::try_from(size).ok()),
-            exact_path: row.get(4)?,
-        })
+        Ok((
+            SrumCandidate {
+                entry_id: row.get(0)?,
+                source_job_id: row.get(1)?,
+                name: row.get(2)?,
+                size: signed_size.and_then(|size| u64::try_from(size).ok()),
+                exact_path: row.get(4)?,
+            },
+            row.get::<_, Option<String>>(5)?,
+        ))
     })?;
     let mut candidates = Vec::new();
     for row in rows {
-        let candidate = row?;
-        if is_srum_source_path(&candidate.exact_path) {
+        let (candidate, triage_family) = row?;
+        if triage_family.as_deref() == Some("srum") || is_srum_source_path(&candidate.exact_path) {
             candidates.push(candidate);
         }
     }

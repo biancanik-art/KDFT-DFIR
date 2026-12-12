@@ -9,7 +9,9 @@ use crate::unlock::{TransientUnlockManager, BITLOCKER_LOCKED_FILESYSTEM};
 use anyhow::{anyhow, bail, Context, Result};
 use kdft_case::progress::{JobProgressState, JobProgressTracker};
 use kdft_case::{
-    active_case_id, list_image_volumes, parse_archive_artifacts, parse_document_artifacts,
+    active_case_id,
+    linux_cloud_artifacts::{parse_linux_cloud_artifacts, LinuxCloudArtifactFilter},
+    list_image_volumes, parse_archive_artifacts, parse_document_artifacts,
     parse_embedded_mailboxes, parse_identity_artifacts,
     windows_artifacts::{
         parse_windows_artifacts_with_bitlocker_and_filter, parse_windows_artifacts_with_filter,
@@ -23,7 +25,7 @@ use kdft_case::{
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -88,6 +90,28 @@ pub struct ProcessorExecutionRecord {
     pub items_discovered: usize,
     pub items_indexed: usize,
     pub diagnostics_json: Option<String>,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub candidates_completed: usize,
+    #[serde(default)]
+    pub candidates_partial: usize,
+    #[serde(default)]
+    pub candidates_failed: usize,
+    #[serde(default)]
+    pub candidates_skipped: usize,
+    #[serde(default)]
+    pub rows_produced: usize,
+    #[serde(default)]
+    pub bytes_read: u64,
+    #[serde(default)]
+    pub current_rate_per_sec: Option<f64>,
+    #[serde(default)]
+    pub last_terminal_progress_at: Option<String>,
+    #[serde(default)]
+    pub blocking_candidate_class: Option<String>,
+    #[serde(default)]
+    pub stall_status: String,
 }
 
 /// Persisted execution record of a processing job.
@@ -120,6 +144,7 @@ pub enum ProcessingPreset {
     #[default]
     FullForensicAnalysis,
     IncidentResponseTriage,
+    CollectedTriage,
     FilesystemMetadataOnly,
     Custom,
 }
@@ -129,6 +154,7 @@ impl ProcessingPreset {
         match self {
             Self::FullForensicAnalysis => "Full forensic analysis",
             Self::IncidentResponseTriage => "Incident-response triage",
+            Self::CollectedTriage => "Collected Triage",
             Self::FilesystemMetadataOnly => "Filesystem metadata only",
             Self::Custom => "Custom",
         }
@@ -138,6 +164,7 @@ impl ProcessingPreset {
         match self {
             Self::FullForensicAnalysis => "full_forensic",
             Self::IncidentResponseTriage => "ir_triage",
+            Self::CollectedTriage => "collected_triage",
             Self::FilesystemMetadataOnly => "filesystem_metadata_only",
             Self::Custom => "custom",
         }
@@ -152,7 +179,10 @@ impl ProcessingPreset {
                 "All implemented artifact modules, including mail, documents, archives, and bounded 64 KiB content-head capture."
             }
             Self::IncidentResponseTriage => {
-                "High-value IR artifacts: filesystem/deleted metadata, targeted Registry, EVTX, browsers, execution/persistence, SRUM, and identities. Skips mail, documents, archives, and content-head capture."
+                "Targeted allocated-file inventory plus high-value Windows, Linux, and AWS IR artifacts. Skips deleted-space recovery, mail, documents, archives, and content-head capture."
+            }
+            Self::CollectedTriage => {
+                "Fast read-only triage bundle mode for KAPE and Binalyze folders. Builds a bounded candidate manifest and runs native EVTX, Registry, browser, Prefetch, LNK/Jump List, Scheduled Task, SRUM, and Identity parsers while skipping full filesystem inventory, deleted-record carving, and raw-sector work."
             }
             Self::FilesystemMetadataOnly => {
                 "Filesystem and deleted/recovery metadata only; no Registry, event-log, browser, document, archive, or content-head parsing."
@@ -180,15 +210,17 @@ impl ProcessingPreset {
                 groups.scheduled_tasks = false;
                 groups.srum_network = false;
                 groups.accounts_identity = false;
+                groups.linux_system_artifacts = false;
+                groups.aws_cloud_artifacts = false;
                 groups.archives_containers = false;
                 groups.office_documents = false;
                 groups.sqlite_databases = false;
                 groups.pictures_media = false;
                 groups.hashing_content_capture = false;
             }
-            Self::IncidentResponseTriage => {
-                groups.filesystem_metadata = true;
-                groups.deleted_recovery_metadata = true;
+            Self::CollectedTriage => {
+                groups.filesystem_metadata = false;
+                groups.deleted_recovery_metadata = false;
                 groups.windows_registry = true;
                 groups.registry_full_tree = false;
                 groups.windows_event_logs = true;
@@ -199,6 +231,29 @@ impl ProcessingPreset {
                 groups.scheduled_tasks = true;
                 groups.srum_network = true;
                 groups.accounts_identity = true;
+                groups.linux_system_artifacts = false;
+                groups.aws_cloud_artifacts = false;
+                groups.archives_containers = false;
+                groups.office_documents = false;
+                groups.sqlite_databases = false;
+                groups.pictures_media = false;
+                groups.hashing_content_capture = false;
+            }
+            Self::IncidentResponseTriage => {
+                groups.filesystem_metadata = true;
+                groups.deleted_recovery_metadata = false;
+                groups.windows_registry = true;
+                groups.registry_full_tree = false;
+                groups.windows_event_logs = true;
+                groups.browser_activity = true;
+                groups.email = false;
+                groups.lnk_jump_lists = true;
+                groups.prefetch = true;
+                groups.scheduled_tasks = true;
+                groups.srum_network = true;
+                groups.accounts_identity = true;
+                groups.linux_system_artifacts = true;
+                groups.aws_cloud_artifacts = true;
                 groups.archives_containers = false;
                 groups.office_documents = false;
                 groups.sqlite_databases = false;
@@ -218,6 +273,8 @@ impl ProcessingPreset {
                 groups.scheduled_tasks = true;
                 groups.srum_network = true;
                 groups.accounts_identity = true;
+                groups.linux_system_artifacts = true;
+                groups.aws_cloud_artifacts = true;
                 groups.archives_containers = true;
                 groups.office_documents = true;
                 groups.sqlite_databases = true;
@@ -247,6 +304,12 @@ pub struct ProcessorGroupSelection {
     pub scheduled_tasks: bool,
     pub srum_network: bool,
     pub accounts_identity: bool,
+    /// Parse Linux host, account, audit, authentication, and system-log sources.
+    #[serde(default)]
+    pub linux_system_artifacts: bool,
+    /// Parse AWS CloudTrail, GuardDuty, VPC Flow Logs, and redacted profile metadata.
+    #[serde(default)]
+    pub aws_cloud_artifacts: bool,
     pub archives_containers: bool,
     pub office_documents: bool,
     pub sqlite_databases: bool,
@@ -269,6 +332,8 @@ impl Default for ProcessorGroupSelection {
             scheduled_tasks: true,
             srum_network: true,
             accounts_identity: true,
+            linux_system_artifacts: true,
+            aws_cloud_artifacts: true,
             archives_containers: true,
             office_documents: true,
             sqlite_databases: true,
@@ -280,7 +345,63 @@ impl Default for ProcessorGroupSelection {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Examiner-facing role of one discovered volume. Derived only from the
+/// structured reader output (`LiveVolume::lvm` and the detected filesystem
+/// identifier), never from a display-name string.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeRole {
+    #[default]
+    PhysicalPartition,
+    LvmPhysicalVolume,
+    LvmLogicalVolume,
+}
+
+impl VolumeRole {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::PhysicalPartition => "Physical partition",
+            Self::LvmPhysicalVolume => "LVM2 physical-volume container",
+            Self::LvmLogicalVolume => "LVM logical volume",
+        }
+    }
+}
+
+/// Structured LVM identity carried from `kdft_case::LiveLvmInfo`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeLvmDetails {
+    pub parent_partition_start_offset: u64,
+    pub parent_partition_size_bytes: u64,
+    pub volume_group_name: String,
+    #[serde(default)]
+    pub physical_volume_name: String,
+    pub logical_volume_name: String,
+    #[serde(default)]
+    pub logical_volume_id: String,
+    #[serde(default)]
+    pub reader_supported: bool,
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
+impl From<&kdft_case::LiveLvmInfo> for VolumeLvmDetails {
+    fn from(info: &kdft_case::LiveLvmInfo) -> Self {
+        Self {
+            parent_partition_start_offset: info.parent_partition_start_offset,
+            parent_partition_size_bytes: info.parent_partition_size_bytes,
+            volume_group_name: info.volume_group_name.clone(),
+            physical_volume_name: info.physical_volume_name.clone(),
+            logical_volume_name: info.logical_volume_name.clone(),
+            logical_volume_id: info.logical_volume_id.clone(),
+            reader_supported: info.reader_supported,
+            warning: info.warning.clone(),
+        }
+    }
+}
+
+pub const LVM_LOGICAL_OFFSETS_UNAVAILABLE: &str = "Decoded-media and physical offsets are unavailable for this LVM logical volume: its bytes are LV-logical and exact LVM extent mapping has not been proven.";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VolumeInclusion {
     pub volume_index: usize,
     pub name: String,
@@ -291,12 +412,167 @@ pub struct VolumeInclusion {
     #[serde(default)]
     pub unlocked_for_session: bool,
     pub included: bool,
+    #[serde(default)]
+    pub browsable: bool,
+    #[serde(default)]
+    pub role: VolumeRole,
+    #[serde(default)]
+    pub partition_number_one_based: Option<usize>,
+    #[serde(default)]
+    pub lvm: Option<VolumeLvmDetails>,
 }
 
 impl VolumeInclusion {
     pub fn is_locked_bitlocker(&self) -> bool {
         self.is_bitlocker && !self.unlocked_for_session
     }
+
+    /// Builds an inclusion row from structured reader output.
+    pub fn from_live_volume(
+        volume_index: usize,
+        volume: &kdft_case::LiveVolume,
+        is_bitlocker: bool,
+        unlocked_for_session: bool,
+        included: bool,
+    ) -> Self {
+        let lvm = volume.lvm.as_ref().map(VolumeLvmDetails::from);
+        let role = if lvm.is_some() {
+            VolumeRole::LvmLogicalVolume
+        } else if volume.filesystem == "LVM2" {
+            VolumeRole::LvmPhysicalVolume
+        } else {
+            VolumeRole::PhysicalPartition
+        };
+        Self {
+            volume_index,
+            name: volume.name.clone(),
+            filesystem: volume.filesystem.clone(),
+            start_offset: volume.start_offset,
+            size_bytes: volume.size_bytes,
+            is_bitlocker,
+            unlocked_for_session,
+            included,
+            browsable: volume.browsable && (!is_bitlocker || unlocked_for_session),
+            role,
+            partition_number_one_based: volume.partition_number_one_based,
+            lvm,
+        }
+    }
+
+    fn partition_number_text(&self) -> String {
+        self.partition_number_one_based
+            .map(|number| format!("#{number}"))
+            .unwrap_or_else(|| "none (whole image)".to_string())
+    }
+
+    /// One-line examiner label; the role is always stated explicitly.
+    pub fn examiner_label(&self) -> String {
+        match (self.role, self.lvm.as_ref()) {
+            (VolumeRole::LvmLogicalVolume, Some(lvm)) => format!(
+                "[{}] Volume #{} - VG {} / LV {} (parent partition {}, filesystem {}, logical size {} bytes)",
+                self.role.label(),
+                self.volume_index,
+                lvm.volume_group_name,
+                lvm.logical_volume_name,
+                self.partition_number_text(),
+                self.filesystem,
+                self.size_bytes
+            ),
+            _ => format!(
+                "[{}] Volume #{} - {} (partition {}, {}, {} bytes)",
+                self.role.label(),
+                self.volume_index,
+                self.name,
+                self.partition_number_text(),
+                self.filesystem,
+                self.size_bytes
+            ),
+        }
+    }
+
+    /// Additional examiner notes shown under the label.
+    pub fn examiner_notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        match self.role {
+            VolumeRole::LvmLogicalVolume => {
+                if let Some(lvm) = &self.lvm {
+                    notes.push(format!(
+                        "Parent PV container: partition {} at decoded-media offset 0x{:X}, {} bytes; processing enters through this exact parent geometry.",
+                        self.partition_number_text(),
+                        lvm.parent_partition_start_offset,
+                        lvm.parent_partition_size_bytes
+                    ));
+                    if !lvm.reader_supported {
+                        notes.push("Filesystem reader for this logical volume is not supported.".to_string());
+                    }
+                    if let Some(warning) = &lvm.warning {
+                        notes.push(format!("Reader warning: {warning}"));
+                    }
+                }
+                notes.push(LVM_LOGICAL_OFFSETS_UNAVAILABLE.to_string());
+            }
+            VolumeRole::LvmPhysicalVolume => notes.push(format!(
+                "LVM2 container at decoded-media offset 0x{:X}; its logical volumes are listed separately.",
+                self.start_offset
+            )),
+            VolumeRole::PhysicalPartition => {}
+        }
+        notes
+    }
+}
+
+/// Resolves each selected volume to the physical target KDFT will process and
+/// drops repeated geometries, so several LVs on one PV (or an LV plus its PV)
+/// produce exactly one physical target.
+fn unique_processing_targets<'a>(
+    selected: &[&'a VolumeInclusion],
+    discovered_volumes: &[kdft_case::LiveVolume],
+) -> Vec<(&'a VolumeInclusion, (Option<u32>, u64, u64, bool))> {
+    let mut seen = HashSet::new();
+    selected
+        .iter()
+        .filter_map(|volume| {
+            let geometry = resolve_processing_target_geometry(volume, discovered_volumes);
+            seen.insert((geometry.0, geometry.1, geometry.2))
+                .then_some((*volume, geometry))
+        })
+        .collect()
+}
+
+fn resolve_processing_target_geometry(
+    selected: &VolumeInclusion,
+    discovered_volumes: &[kdft_case::LiveVolume],
+) -> (Option<u32>, u64, u64, bool) {
+    // Prefer the structured LVM identity captured at inspection time; fall
+    // back to the re-discovered volume list for older configurations.
+    if let Some(lvm) = &selected.lvm {
+        let partition_table_index = selected
+            .partition_number_one_based
+            .and_then(|number| number.checked_sub(1))
+            .map(|index| index as u32)
+            .or(Some(selected.volume_index as u32));
+        return (
+            partition_table_index,
+            lvm.parent_partition_start_offset,
+            lvm.parent_partition_size_bytes,
+            true,
+        );
+    }
+    let discovered = discovered_volumes.get(selected.volume_index);
+    let lvm = discovered.and_then(|volume| volume.lvm.as_ref());
+    let partition_table_index = lvm
+        .and_then(|_| discovered.and_then(|volume| volume.partition_number_one_based))
+        .and_then(|number| number.checked_sub(1))
+        .map(|index| index as u32)
+        .or(Some(selected.volume_index as u32));
+    (
+        partition_table_index,
+        lvm.map(|info| info.parent_partition_start_offset)
+            .unwrap_or(selected.start_offset),
+        lvm.map(|info| info.parent_partition_size_bytes)
+            .unwrap_or(selected.size_bytes),
+        lvm.is_some(),
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -472,6 +748,11 @@ impl Drop for ActiveWorkerReservation {
 }
 
 /// Reconciles dangling 'running', 'active', or 'cancelrequested' jobs whose in-memory worker is no longer alive.
+///
+/// Checks exact `(case_path, evidence_id, job_id)` ownership (and startup
+/// reservation sentinel `0`) so a genuinely live worker in this process is
+/// never interrupted, while genuinely orphaned jobs from a prior process crash
+/// or abrupt restart are safely marked `interrupted`.
 pub fn reconcile_orphaned_jobs_in_case(case_path: &Path) -> Result<usize> {
     let mut conn = kdft_case::open_existing_case(case_path)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -487,7 +768,9 @@ pub fn reconcile_orphaned_jobs_in_case(case_path: &Path) -> Result<usize> {
 
     let mut count = 0;
     for (job_id, evidence_id) in rows {
-        if !is_active_worker_registered(case_path, evidence_id) {
+        let live_job_id = active_worker_job_id(case_path, evidence_id);
+        let is_live_worker = live_job_id == Some(job_id) || live_job_id == Some(0);
+        if !is_live_worker {
             tx.execute(
                 "UPDATE evidence_jobs
                  SET status = 'interrupted',
@@ -512,17 +795,68 @@ pub fn reconcile_orphaned_jobs_in_case(case_path: &Path) -> Result<usize> {
                  WHERE job_id = ?1 AND status = 'queued'",
                 [job_id],
             )?;
-            tx.execute(
-                "UPDATE processing_plans
-                 SET status = 'interrupted'
-                 WHERE evidence_id = ?1 AND status IN ('running', 'active')",
-                [evidence_id],
-            )?;
+            if live_job_id.is_none() {
+                tx.execute(
+                    "UPDATE processing_plans
+                     SET status = 'interrupted'
+                     WHERE evidence_id = ?1 AND status IN ('running', 'active')",
+                    [evidence_id],
+                )?;
+            }
             count += 1;
         }
     }
     tx.commit()?;
     Ok(count)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_stage_telemetry(
+    snapshot: &kdft_case::progress::JobProgressSnapshot,
+    candidates_discovered: usize,
+    candidates_completed: usize,
+    candidates_partial: usize,
+    candidates_failed: usize,
+    candidates_skipped: usize,
+    rows_produced: usize,
+    default_candidate_class: &str,
+) -> kdft_case::ProcessorExecutionTelemetry {
+    let terminal = candidates_completed
+        .saturating_add(candidates_partial)
+        .saturating_add(candidates_failed)
+        .saturating_add(candidates_skipped);
+    let current_rate_per_sec = snapshot.rate_per_second.or_else(|| {
+        if snapshot.stage_elapsed_ms > 0 && terminal > 0 {
+            let rate = terminal as f64 / (snapshot.stage_elapsed_ms as f64 / 1_000.0);
+            rate.is_finite().then_some(rate)
+        } else {
+            None
+        }
+    });
+    let last_terminal_progress_at = snapshot.last_terminal_progress_utc.clone().or_else(|| {
+        (terminal > 0)
+            .then(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    });
+    let blocking_candidate_class = snapshot
+        .blocking_candidate_class
+        .clone()
+        .or_else(|| Some(default_candidate_class.to_string()));
+    kdft_case::ProcessorExecutionTelemetry {
+        elapsed_ms: snapshot.stage_elapsed_ms,
+        candidates_discovered,
+        candidates_completed,
+        candidates_partial,
+        candidates_failed,
+        candidates_skipped,
+        rows_produced: rows_produced.max(snapshot.stage_rows_produced as usize),
+        bytes_read: snapshot
+            .stage_bytes_read
+            .max(snapshot.stage_logical_bytes_recovered),
+        current_rate_per_sec,
+        last_terminal_progress_at,
+        blocking_candidate_class,
+        stall_status: snapshot.stall_status.as_str().to_string(),
+    }
 }
 
 /// Centralized lifecycle coordinator guaranteeing truthful, durable terminal persistence.
@@ -607,6 +941,27 @@ impl JobLifecycleCoordinator {
         terminal_items: usize,
         diagnostics: &serde_json::Value,
     ) -> Result<()> {
+        let telemetry = kdft_case::ProcessorExecutionTelemetry {
+            candidates_discovered: items_discovered,
+            candidates_completed: terminal_items,
+            rows_produced: terminal_items,
+            stall_status: "healthy".to_string(),
+            ..Default::default()
+        };
+        self.finish_stage_with_telemetry(processor_name, status, &telemetry, diagnostics)
+    }
+
+    /// Finalizes a processor stage with full persisted performance telemetry
+    /// (elapsed duration, candidate terminal disposition counts, rows produced,
+    /// bytes read, current rate, last terminal progress UTC, blocking class,
+    /// and stall status).
+    pub fn finish_stage_with_telemetry(
+        &mut self,
+        processor_name: &str,
+        status: &str,
+        telemetry: &kdft_case::ProcessorExecutionTelemetry,
+        diagnostics: &serde_json::Value,
+    ) -> Result<()> {
         // `partial` and `truncated` are job/result-level outcomes. The
         // processor_executions schema represents both as a successful stage
         // with explicit diagnostics, while the master job remains partial.
@@ -621,19 +976,58 @@ impl JobLifecycleCoordinator {
             .ok_or_else(|| {
                 anyhow!("Processor '{processor_name}' was not recorded in the execution plan")
             })?;
+        let mut enriched_diag = diagnostics.clone();
+        if let Some(obj) = enriched_diag.as_object_mut() {
+            obj.insert(
+                "telemetry".to_string(),
+                serde_json::to_value(telemetry).unwrap_or_default(),
+            );
+        }
         let conn = kdft_case::open_existing_case(&self.case_path)?;
-        kdft_case::update_processor_execution_status(
+        kdft_case::update_processor_execution_telemetry(
             &conn,
             exec_id,
             persisted_status,
-            items_discovered,
-            terminal_items,
-            diagnostics,
+            telemetry,
+            &enriched_diag,
         )?;
         if self.current_running_stage.as_deref() == Some(processor_name) {
             self.current_running_stage = None;
         }
         Ok(())
+    }
+
+    /// Persists an in-flight stage telemetry heartbeat so running or
+    /// interrupted stages still expose bytes read, rows produced, blocking
+    /// class, stall state, and last terminal progress time.
+    pub fn record_stage_heartbeat(
+        &self,
+        processor_name: &str,
+        snapshot: &kdft_case::progress::JobProgressSnapshot,
+        default_candidate_class: &str,
+    ) -> Result<()> {
+        let Some(&exec_id) = self.stage_executions.get(processor_name) else {
+            return Ok(());
+        };
+        let outcomes = snapshot.stage_outcome_counts;
+        let discovered = snapshot
+            .total_items
+            .map(|v| v as usize)
+            .unwrap_or_else(|| snapshot.processed_items as usize);
+        let telemetry = build_stage_telemetry(
+            snapshot,
+            discovered,
+            outcomes.completed as usize + outcomes.up_to_date as usize,
+            outcomes.partial as usize,
+            outcomes.failed as usize,
+            outcomes.unsupported as usize
+                + outcomes.cancelled as usize
+                + snapshot.stage_skipped_count as usize,
+            snapshot.stage_rows_produced as usize,
+            default_candidate_class,
+        );
+        let conn = kdft_case::open_existing_case(&self.case_path)?;
+        kdft_case::update_processor_execution_heartbeat(&conn, exec_id, &telemetry)
     }
 
     pub fn finalize(
@@ -787,12 +1181,23 @@ pub struct NativeProcessingService;
 
 impl NativeProcessingService {
     /// Inspects evidence partitions and initializes an analysis configuration.
+    ///
+    /// Strictly read-only: opens the case database with `SQLITE_OPEN_READ_ONLY`
+    /// and never modifies the case, creates a job, or touches the evidence.
     pub fn inspect_evidence(
         case_path: &Path,
         evidence_id: i64,
         unlock_mgr: Option<&TransientUnlockManager>,
     ) -> Result<NativeAnalysisConfig> {
-        let conn = Connection::open(case_path)?;
+        if !case_path.exists() {
+            bail!("case does not exist: {}", case_path.display());
+        }
+        let conn = Connection::open_with_flags(
+            case_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("opening case {}", case_path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let (source_kind, source_path): (String, String) = conn
             .query_row(
                 "SELECT source_kind, source_path FROM evidence_sources WHERE id = ?1",
@@ -804,46 +1209,152 @@ impl NativeProcessingService {
 
         let mut volumes = Vec::new();
         if source_kind == "image" {
-            if let Ok(vols) = list_image_volumes(Path::new(&source_path)) {
-                for (idx, vol) in vols.into_iter().enumerate() {
-                    let is_bitlocker = vol.bitlocker.is_some()
-                        || vol.filesystem.to_lowercase().contains("bitlocker")
-                        || vol.filesystem == BITLOCKER_LOCKED_FILESYSTEM;
-                    let is_unlocked = unlock_mgr.is_some_and(|m| m.is_unlocked(evidence_id, idx));
-                    volumes.push(VolumeInclusion {
-                        volume_index: idx,
-                        name: vol.name,
-                        filesystem: vol.filesystem,
-                        start_offset: vol.start_offset,
-                        size_bytes: vol.size_bytes,
-                        is_bitlocker,
-                        unlocked_for_session: is_unlocked,
-                        included: !is_bitlocker || is_unlocked,
-                    });
-                }
+            let image_path = Path::new(&source_path);
+            if !image_path.exists() {
+                bail!(
+                    "evidence image file does not exist: {}",
+                    image_path.display()
+                );
+            }
+            let vols = list_image_volumes(image_path).with_context(|| {
+                format!(
+                    "inspecting volumes for evidence {evidence_id} ({})",
+                    image_path.display()
+                )
+            })?;
+            for (idx, vol) in vols.into_iter().enumerate() {
+                let is_bitlocker = vol.bitlocker.is_some()
+                    || vol.filesystem.to_lowercase().contains("bitlocker")
+                    || vol.filesystem == BITLOCKER_LOCKED_FILESYSTEM;
+                let is_unlocked = unlock_mgr.is_some_and(|m| m.is_unlocked(evidence_id, idx));
+                volumes.push(VolumeInclusion::from_live_volume(
+                    idx,
+                    &vol,
+                    is_bitlocker,
+                    is_unlocked,
+                    !is_bitlocker || is_unlocked,
+                ));
             }
         }
+
+        let (preset, mut processors) = if source_kind == "collected_triage" {
+            let mut groups = ProcessorGroupSelection::default();
+            ProcessingPreset::CollectedTriage.apply(&mut groups);
+            (ProcessingPreset::CollectedTriage, groups)
+        } else {
+            (
+                ProcessingPreset::FullForensicAnalysis,
+                ProcessorGroupSelection::default(),
+            )
+        };
+        preset.apply(&mut processors);
 
         Ok(NativeAnalysisConfig {
             case_path: case_path.to_path_buf(),
             evidence_id,
             evidence_path: source_path,
             source_kind,
-            preset: ProcessingPreset::FullForensicAnalysis,
+            preset,
             volumes,
-            processors: ProcessorGroupSelection::default(),
+            processors,
             max_entries: 0, // 0 = unlimited
         })
+    }
+
+    /// Safe examiner-initiated cancellation that guarantees a durable state
+    /// transition and never destroys a prior committed canonical generation.
+    ///
+    /// - If a live worker is running for `job_id`, signals cooperative
+    ///   cancellation on `tracker` and persists `status = 'cancelrequested'` so
+    ///   the worker exits cleanly at its next safe boundary and commits
+    ///   terminal `'cancelled'`.
+    /// - If no live worker owns `job_id` in this process, atomically commits
+    ///   durable terminal `'cancelled'` on the job, plan, and active/queued
+    ///   stages so the job can never remain stuck as `'running'`.
+    pub fn request_safe_cancel(
+        case_path: &Path,
+        job_id: i64,
+        tracker: Option<&JobProgressTracker>,
+    ) -> Result<ProcessingJobState> {
+        if let Some(t) = tracker {
+            t.request_cancellation();
+        }
+        let mut conn = kdft_case::open_existing_case(case_path)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(i64, String)> = match tx.query_row(
+            "SELECT evidence_id, status FROM evidence_jobs WHERE id = ?1",
+            [job_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(err) => return Err(err.into()),
+        };
+        let Some((evidence_id, current_status)) = row else {
+            bail!("Cannot cancel Job #{job_id}: job record not found");
+        };
+        let parsed_state = ProcessingJobState::from_status_str(&current_status);
+        if !matches!(
+            parsed_state,
+            ProcessingJobState::Queued
+                | ProcessingJobState::Running
+                | ProcessingJobState::CancelRequested
+        ) {
+            tx.commit()?;
+            return Ok(parsed_state);
+        }
+
+        let live_worker = active_worker_job_id(case_path, evidence_id) == Some(job_id);
+        if live_worker && tracker.is_some() {
+            tx.execute(
+                "UPDATE evidence_jobs
+                 SET status = 'cancelrequested'
+                 WHERE id = ?1 AND status IN ('running', 'active', 'queued')",
+                [job_id],
+            )?;
+            tx.commit()?;
+            return Ok(ProcessingJobState::CancelRequested);
+        }
+
+        // No live worker in this process: safely commit terminal 'cancelled'
+        // without touching any previously committed filesystem_entries rows.
+        tx.execute(
+            "UPDATE processor_executions
+             SET status = 'cancelled',
+                 completed_at = COALESCE(completed_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                 diagnostics_json = json_object('cancelled', true, 'reason', 'Cancelled by examiner request')
+             WHERE job_id = ?1 AND status IN ('running', 'queued')",
+            [job_id],
+        )?;
+        tx.execute(
+            "UPDATE processing_plans
+             SET status = 'cancelled'
+             WHERE evidence_id = ?1 AND status IN ('running', 'active')",
+            [evidence_id],
+        )?;
+        tx.execute(
+            "UPDATE evidence_jobs
+             SET status = 'cancelled',
+                 finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP),
+                 error = COALESCE(error, 'Cancelled by examiner request')
+             WHERE id = ?1",
+            [job_id],
+        )?;
+        tx.commit()?;
+        Ok(ProcessingJobState::Canceled)
     }
 
     fn parse_browser_activity_for_evidence(
         case_path: &Path,
         evidence_id: i64,
         dynamic_bitlocker: Option<(usize, &crate::unlock::TransientBitLockerCredential)>,
-    ) -> Result<usize> {
+        tracker: &JobProgressTracker,
+    ) -> Result<(usize, usize, usize, usize, usize)> {
         let candidates = kdft_case::find_browser_profile_candidates(case_path, evidence_id)?;
+        let discovered = candidates.len();
+        tracker.record_queued_candidates(discovered as u64);
         if candidates.is_empty() {
-            return Ok(0);
+            return Ok((0, 0, 0, 0, 0));
         }
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -854,13 +1365,24 @@ impl NativeProcessingService {
             std::process::id(),
             unique
         ));
-        let mut total_records = 0;
+        let mut total_records = 0_usize;
+        let mut completed_profiles = 0_usize;
+        let mut failed_profiles = 0_usize;
+        let mut skipped_profiles = 0_usize;
         for (idx, candidate) in candidates.iter().enumerate() {
+            if kdft_case::progress::is_cancellation_requested_active() {
+                skipped_profiles += candidates.len().saturating_sub(idx);
+                break;
+            }
+            tracker.set_current_work(
+                kdft_case::progress::JobProgressPhase::Parsing,
+                "browser_profile",
+                candidate.profile_path.clone(),
+            );
             let staging_folder = temp_base.join(format!("profile-{}", idx));
             let _ = std::fs::create_dir_all(&staging_folder);
-            let vol_idx = candidate.volume_index_zero_based.unwrap_or(0);
             let export_result = if let Some((bl_vol, cred)) = dynamic_bitlocker {
-                if bl_vol == vol_idx {
+                if candidate.volume_index_zero_based == Some(bl_vol) {
                     let ctx = kdft_case::BitLockerProcessingContext {
                         volume_index: bl_vol,
                         credential: cred.as_case_credential(),
@@ -869,7 +1391,7 @@ impl NativeProcessingService {
                         case_path,
                         evidence_id,
                         &candidate.profile_path,
-                        vol_idx,
+                        bl_vol,
                         &staging_folder,
                         ctx,
                     )
@@ -878,7 +1400,7 @@ impl NativeProcessingService {
                         case_path,
                         evidence_id,
                         &candidate.profile_path,
-                        Some(vol_idx),
+                        candidate.volume_index_zero_based,
                         &staging_folder,
                     )
                 }
@@ -887,32 +1409,76 @@ impl NativeProcessingService {
                     case_path,
                     evidence_id,
                     &candidate.profile_path,
-                    Some(vol_idx),
+                    candidate.volume_index_zero_based,
                     &staging_folder,
                 )
             };
 
-            if let Ok(files_exported) = export_result {
-                if files_exported > 0 {
+            match export_result {
+                Ok(files_exported) if files_exported > 0 => {
+                    if let Ok(read_dir) = std::fs::read_dir(&staging_folder) {
+                        let bytes: u64 = read_dir
+                            .flatten()
+                            .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+                            .sum();
+                        tracker.record_bytes_read(bytes);
+                    }
                     let import_opts = kdft_case::ImportBrowserArtifactsIntoEvidenceOptions {
                         evidence_id,
                         history_path: staging_folder.clone(),
                         max_visits: 0,
                         source_profile_path: candidate.profile_path.clone(),
-                        volume_index_zero_based: Some(vol_idx),
+                        volume_index_zero_based: candidate.volume_index_zero_based,
                         legacy_evidence_name: None,
                     };
-                    if let Ok(res) =
-                        kdft_case::import_browser_artifacts_into_evidence(case_path, import_opts)
+                    match kdft_case::import_browser_artifacts_into_evidence(case_path, import_opts)
                     {
-                        total_records += res.entries_indexed;
+                        Ok(res) => {
+                            total_records += res.entries_indexed;
+                            completed_profiles += 1;
+                            tracker.record_candidate_terminal_outcome(
+                                kdft_case::progress::ProgressTerminalOutcome::Completed,
+                                Some("browser_profile"),
+                                Some(candidate.profile_path.clone()),
+                            );
+                        }
+                        Err(_) => {
+                            failed_profiles += 1;
+                            tracker.record_candidate_terminal_outcome(
+                                kdft_case::progress::ProgressTerminalOutcome::Failed,
+                                Some("browser_profile"),
+                                Some(candidate.profile_path.clone()),
+                            );
+                        }
                     }
+                }
+                Ok(_) => {
+                    skipped_profiles += 1;
+                    tracker.record_candidate_terminal_outcome(
+                        kdft_case::progress::ProgressTerminalOutcome::Unsupported,
+                        Some("browser_profile"),
+                        Some(candidate.profile_path.clone()),
+                    );
+                }
+                Err(_) => {
+                    failed_profiles += 1;
+                    tracker.record_candidate_terminal_outcome(
+                        kdft_case::progress::ProgressTerminalOutcome::Failed,
+                        Some("browser_profile"),
+                        Some(candidate.profile_path.clone()),
+                    );
                 }
             }
             let _ = std::fs::remove_dir_all(&staging_folder);
         }
         let _ = std::fs::remove_dir_all(&temp_base);
-        Ok(total_records)
+        Ok((
+            discovered,
+            completed_profiles,
+            failed_profiles,
+            skipped_profiles,
+            total_records,
+        ))
     }
 
     /// Executes multi-stage forensic analysis.
@@ -923,6 +1489,17 @@ impl NativeProcessingService {
     ) -> Result<NativeAnalysisResult> {
         tracker.set_evidence_id(config.evidence_id);
         let mut stage_summaries = Vec::new();
+
+        let is_collected_triage = config.preset == ProcessingPreset::CollectedTriage
+            || config.source_kind == "collected_triage";
+        if is_collected_triage
+            && !matches!(config.source_kind.as_str(), "collected_triage" | "folder")
+        {
+            bail!(
+                "Collected Triage preset applies only to collected_triage or folder evidence (got '{}')",
+                config.source_kind
+            );
+        }
 
         let selected_vols: Vec<_> = config.volumes.iter().filter(|v| v.included).collect();
         if config.source_kind == "image" && !config.volumes.is_empty() && selected_vols.is_empty() {
@@ -968,47 +1545,71 @@ impl NativeProcessingService {
             })
         });
 
-        let target_volumes: Vec<kdft_case::VolumeTarget> = selected_vols
-            .iter()
-            .map(|v| {
-                let is_bitlocker = v.is_bitlocker
-                    || v.filesystem.to_lowercase().contains("bitlocker")
-                    || v.filesystem == BITLOCKER_LOCKED_FILESYSTEM;
-                let is_unlocked = is_bitlocker
-                    && unlock_mgr
-                        .and_then(|manager| {
-                            manager.get_credential(config.evidence_id, v.volume_index)
-                        })
-                        .is_some();
-                kdft_case::VolumeTarget {
-                    evidence_id: config.evidence_id,
-                    discovered_volume_id: format!("vol-{}", v.volume_index),
-                    partition_table_index: Some(v.volume_index as u32),
-                    partition_start_offset: v.start_offset,
-                    partition_length: v.size_bytes,
-                    partition_type: None,
-                    partition_guid: None,
-                    filesystem_kind: Some(v.filesystem.clone()),
-                    filesystem_label: Some(v.name.clone()),
-                    encryption_kind: if is_bitlocker {
-                        "bitlocker".to_string()
-                    } else {
-                        "none".to_string()
-                    },
-                    encryption_state: if is_bitlocker {
-                        if is_unlocked {
-                            "unlocked_for_session".to_string()
+        // The examiner-facing list includes both the physical LVM2 container
+        // and its expanded logical volumes. Processing still enters through
+        // the physical partition and expands the selected PV read-only, so an
+        // LV selection must resolve back to its exact parent geometry. Never
+        // submit an LV's logical length as though it were a contiguous disk
+        // partition: that would fail geometry validation and, worse, imply a
+        // physical mapping that LVM has not proven.
+        let discovered_volumes = if config.source_kind == "image" {
+            list_image_volumes(Path::new(&config.evidence_path)).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let target_volumes: Vec<kdft_case::VolumeTarget> =
+            unique_processing_targets(&selected_vols, &discovered_volumes)
+                .into_iter()
+                .map(|(v, geometry)| {
+                    let is_bitlocker = v.is_bitlocker
+                        || v.filesystem.to_lowercase().contains("bitlocker")
+                        || v.filesystem == BITLOCKER_LOCKED_FILESYSTEM;
+                    let is_unlocked = is_bitlocker
+                        && unlock_mgr
+                            .and_then(|manager| {
+                                manager.get_credential(config.evidence_id, v.volume_index)
+                            })
+                            .is_some();
+                    let (
+                        partition_table_index,
+                        partition_start_offset,
+                        partition_length,
+                        is_lvm_logical,
+                    ) = geometry;
+
+                    kdft_case::VolumeTarget {
+                        evidence_id: config.evidence_id,
+                        discovered_volume_id: format!("vol-{}", v.volume_index),
+                        partition_table_index,
+                        partition_start_offset,
+                        partition_length,
+                        partition_type: None,
+                        partition_guid: None,
+                        filesystem_kind: Some(if is_lvm_logical {
+                            "LVM2".to_string()
                         } else {
-                            "locked".to_string()
-                        }
-                    } else {
-                        "unencrypted".to_string()
-                    },
-                    unlocked_for_session: is_unlocked,
-                    discovery_generation: 1,
-                }
-            })
-            .collect();
+                            v.filesystem.clone()
+                        }),
+                        filesystem_label: Some(v.name.clone()),
+                        encryption_kind: if is_bitlocker {
+                            "bitlocker".to_string()
+                        } else {
+                            "none".to_string()
+                        },
+                        encryption_state: if is_bitlocker {
+                            if is_unlocked {
+                                "unlocked_for_session".to_string()
+                            } else {
+                                "locked".to_string()
+                            }
+                        } else {
+                            "unencrypted".to_string()
+                        },
+                        unlocked_for_session: is_unlocked,
+                        discovery_generation: 1,
+                    }
+                })
+                .collect();
 
         // Reserve ownership before opening the job-creation transaction. A
         // concurrent Start request must fail before either request can commit
@@ -1105,8 +1706,12 @@ impl NativeProcessingService {
 
             // 4. Record execution rows for all requested stages in 'queued' status.
             let mut requested_stages: Vec<(&'static str, usize)> = Vec::new();
-            requested_stages.push(("filesystem_inventory", 1));
-            if config.processors.windows_registry {
+            if is_collected_triage {
+                requested_stages.push(("collected_triage_manifest", 1));
+            } else {
+                requested_stages.push(("filesystem_inventory", 1));
+            }
+            if config.processors.windows_registry || config.processors.srum_network {
                 requested_stages.push(("windows_registry", 2));
             }
             if config.processors.windows_event_logs
@@ -1132,6 +1737,9 @@ impl NativeProcessingService {
             if config.processors.email {
                 requested_stages.push(("email", 8));
             }
+            if config.processors.linux_system_artifacts || config.processors.aws_cloud_artifacts {
+                requested_stages.push(("linux_cloud_artifacts", 9));
+            }
 
             let mut stage_map = HashMap::new();
             for (proc_name, stage_idx) in requested_stages {
@@ -1152,6 +1760,7 @@ impl NativeProcessingService {
         };
 
         tracker.set_job_id(master_job_id);
+        let total_stages = stage_executions.len();
         let mut coordinator = JobLifecycleCoordinator::new(
             config.case_path.clone(),
             config.evidence_id,
@@ -1169,96 +1778,233 @@ impl NativeProcessingService {
         let pipeline_res = kdft_case::progress::with_job_progress(
             tracker,
             || -> Result<NativeAnalysisResult> {
-                // Stage 1: Filesystem Walk
-                coordinator.start_stage("filesystem_inventory")?;
-                tracker.start_stage(
-                    if config.processors.hashing_content_capture {
-                        "Filesystem inventory and content capture"
-                    } else {
-                        "Filesystem metadata inventory"
-                    },
-                    1,
-                    Some(8),
-                    "entries",
-                    if config.max_entries > 0 {
-                        Some(config.max_entries as u64)
-                    } else {
-                        None
-                    },
-                );
-
-                let profile = ProcessingProfile {
-                    capture_content: config.processors.hashing_content_capture,
-                    parse_emails: config.processors.email,
-                    parse_browsers: config.processors.browser_activity,
-                };
-
-                let bitlocker_ctx = dynamic_bitlocker.as_ref().map(|(vol_idx, cred)| {
-                    kdft_case::BitLockerProcessingContext {
-                        volume_index: *vol_idx,
-                        credential: cred.as_case_credential(),
-                    }
-                });
-
-                tracker.set_auto_advance_database_entries(true);
+                // Stage 1: Collected Triage Manifest OR Filesystem Walk
                 let job_ctx = kdft_case::ForensicJobContext {
                     existing_job_id: Some(master_job_id),
                     retain_job_running: true,
                 };
-                let base_res = kdft_case::process_evidence_with_targets_and_job_context(
-                    &config.case_path,
-                    ProcessEvidenceOptions {
-                        evidence_id: config.evidence_id,
-                        max_entries: config.max_entries,
-                    },
-                    profile,
-                    bitlocker_ctx,
-                    if target_volumes.is_empty() {
-                        None
-                    } else {
-                        Some(&target_volumes)
-                    },
-                    Some(job_ctx),
-                );
-                tracker.set_auto_advance_database_entries(false);
-
-                let base_res = match base_res {
-                    Ok(r) => {
-                        let diag = serde_json::json!({
-                            "truncated": r.truncated,
-                            "partial": r.partial_artifact_coverage,
-                        });
-                        coordinator.finish_stage(
-                            "filesystem_inventory",
-                            &r.status,
-                            r.entries_indexed,
-                            &diag,
-                        )?;
-                        r
-                    }
-                    Err(e) => {
-                        tracker.record_error(None);
-                        tracker.finish(JobProgressState::Failed);
-                        let orig_err = e.context("Stage 1 filesystem processing failed");
-                        if let Err(fin_err) =
-                            coordinator.finalize(JobProgressState::Failed, true, Some(&orig_err))
-                        {
-                            return Err(anyhow!(
-                                "{orig_err}; secondary persistence failure: {fin_err}"
-                            ));
+                let (base_res, triage_manifest) = if is_collected_triage {
+                    coordinator.start_stage("collected_triage_manifest")?;
+                    tracker.start_stage(
+                        "Collected triage discovery & candidate manifest",
+                        1,
+                        Some(total_stages),
+                        "triage candidates",
+                        if config.max_entries > 0 {
+                            Some(config.max_entries as u64)
+                        } else {
+                            None
+                        },
+                    );
+                    tracker.set_candidate_class("triage_candidate");
+                    let triage_res = kdft_case::process_collected_triage_evidence_with_job_context(
+                        &config.case_path,
+                        ProcessEvidenceOptions {
+                            evidence_id: config.evidence_id,
+                            max_entries: config.max_entries,
+                        },
+                        Some(job_ctx),
+                    );
+                    match triage_res {
+                        Ok((r, manifest)) => {
+                            let snap = tracker.snapshot();
+                            let (telemetry, diag) = if let Some(ref m) = manifest {
+                                let discovered = m.candidates.len();
+                                let mut telemetry = build_stage_telemetry(
+                                    &snap,
+                                    discovered,
+                                    m.selected_count,
+                                    0,
+                                    0,
+                                    m.unsupported_count + m.skipped_count,
+                                    r.entries_indexed,
+                                    "triage_candidate",
+                                );
+                                telemetry.bytes_read =
+                                    telemetry.bytes_read.max(m.magic_bytes_read_total);
+                                (
+                                    telemetry,
+                                    serde_json::json!({
+                                        "triage_bundle_layout": m.detection.layout.as_str(),
+                                        "triage_bundle_confidence": m.detection.confidence.as_str(),
+                                        "collected_host": m.detection.collected_host,
+                                        "collected_host_source": m.detection.collected_host_source,
+                                        "entries_visited": m.entries_visited,
+                                        "directories_visited": m.directories_visited,
+                                        "magic_probes_performed": m.magic_probes_performed,
+                                        "magic_bytes_read_total": m.magic_bytes_read_total,
+                                        "selected_candidates": m.selected_count,
+                                        "unsupported_candidates": m.unsupported_count,
+                                        "skipped_candidates": m.skipped_count,
+                                        "duplicate_candidates": m.duplicate_candidate_count,
+                                        "family_counts": m.family_counts,
+                                        "truncated": r.truncated || m.truncated,
+                                        "partial": r.partial_artifact_coverage,
+                                    }),
+                                )
+                            } else {
+                                let telemetry = build_stage_telemetry(
+                                    &snap,
+                                    r.entries_indexed,
+                                    r.entries_indexed,
+                                    0,
+                                    0,
+                                    0,
+                                    r.entries_indexed,
+                                    "triage_candidate",
+                                );
+                                (
+                                    telemetry,
+                                    serde_json::json!({
+                                        "truncated": r.truncated,
+                                        "partial": r.partial_artifact_coverage,
+                                    }),
+                                )
+                            };
+                            coordinator.finish_stage_with_telemetry(
+                                "collected_triage_manifest",
+                                &r.status,
+                                &telemetry,
+                                &diag,
+                            )?;
+                            if let Some(ref m) = manifest {
+                                stage_summaries.push(format!(
+                                    "Collected triage manifest ({}, confidence: {}, host: {}): {} selected, {} unsupported, {} skipped, {} duplicate candidates (status: {})",
+                                    m.detection.layout.display_label(),
+                                    m.detection.confidence.as_str(),
+                                    m.detection.collected_host,
+                                    m.selected_count,
+                                    m.unsupported_count,
+                                    m.skipped_count,
+                                    m.duplicate_candidate_count,
+                                    r.status
+                                ));
+                            } else {
+                                stage_summaries.push(format!(
+                                    "Collected triage manifest: {} entries staged (status: {})",
+                                    r.entries_indexed, r.status
+                                ));
+                            }
+                            (r, manifest)
                         }
-                        return Err(orig_err);
+                        Err(e) => {
+                            tracker.record_error(None);
+                            tracker.finish(JobProgressState::Failed);
+                            let orig_err = e.context("Stage 1 collected triage manifest failed");
+                            if let Err(fin_err) = coordinator.finalize(
+                                JobProgressState::Failed,
+                                true,
+                                Some(&orig_err),
+                            ) {
+                                return Err(anyhow!(
+                                    "{orig_err}; secondary persistence failure: {fin_err}"
+                                ));
+                            }
+                            return Err(orig_err);
+                        }
                     }
+                } else {
+                    coordinator.start_stage("filesystem_inventory")?;
+                    tracker.start_stage(
+                        if config.processors.hashing_content_capture {
+                            "Filesystem inventory and content capture"
+                        } else {
+                            "Filesystem metadata inventory"
+                        },
+                        1,
+                        Some(total_stages),
+                        "entries",
+                        if config.max_entries > 0 {
+                            Some(config.max_entries as u64)
+                        } else {
+                            None
+                        },
+                    );
+
+                    let profile = ProcessingProfile {
+                        capture_content: config.processors.hashing_content_capture,
+                        parse_emails: config.processors.email,
+                        parse_browsers: config.processors.browser_activity,
+                        targeted_triage: config.preset == ProcessingPreset::IncidentResponseTriage,
+                    };
+
+                    let bitlocker_ctx = dynamic_bitlocker.as_ref().map(|(vol_idx, cred)| {
+                        kdft_case::BitLockerProcessingContext {
+                            volume_index: *vol_idx,
+                            credential: cred.as_case_credential(),
+                        }
+                    });
+
+                    tracker.set_candidate_class("filesystem_entry");
+                    tracker.set_auto_advance_database_entries(true);
+                    let base_res = kdft_case::process_evidence_with_targets_and_job_context(
+                        &config.case_path,
+                        ProcessEvidenceOptions {
+                            evidence_id: config.evidence_id,
+                            max_entries: config.max_entries,
+                        },
+                        profile,
+                        bitlocker_ctx,
+                        if target_volumes.is_empty() {
+                            None
+                        } else {
+                            Some(&target_volumes)
+                        },
+                        Some(job_ctx),
+                    );
+                    tracker.set_auto_advance_database_entries(false);
+
+                    let base_res = match base_res {
+                        Ok(r) => {
+                            let snap = tracker.snapshot();
+                            let telemetry = build_stage_telemetry(
+                                &snap,
+                                r.attempt_entries_indexed.max(r.entries_indexed),
+                                r.entries_indexed,
+                                usize::from(r.partial_artifact_coverage),
+                                snap.stage_error_count as usize,
+                                snap.stage_skipped_count as usize,
+                                r.entries_indexed,
+                                "filesystem_entry",
+                            );
+                            let diag = serde_json::json!({
+                                "truncated": r.truncated,
+                                "partial": r.partial_artifact_coverage,
+                            });
+                            coordinator.finish_stage_with_telemetry(
+                                "filesystem_inventory",
+                                &r.status,
+                                &telemetry,
+                                &diag,
+                            )?;
+                            r
+                        }
+                        Err(e) => {
+                            tracker.record_error(None);
+                            tracker.finish(JobProgressState::Failed);
+                            let orig_err = e.context("Stage 1 filesystem processing failed");
+                            if let Err(fin_err) = coordinator.finalize(
+                                JobProgressState::Failed,
+                                true,
+                                Some(&orig_err),
+                            ) {
+                                return Err(anyhow!(
+                                    "{orig_err}; secondary persistence failure: {fin_err}"
+                                ));
+                            }
+                            return Err(orig_err);
+                        }
+                    };
+                    stage_summaries.push(format!(
+                        "Filesystem inventory: {} entries indexed (status: {})",
+                        base_res.entries_indexed, base_res.status
+                    ));
+                    (base_res, None)
                 };
 
                 let is_cancelled =
                     base_res.status == "cancelled" || tracker.is_cancellation_requested();
                 let is_truncated = base_res.truncated;
-
-                stage_summaries.push(format!(
-                    "Filesystem inventory: {} entries indexed (status: {})",
-                    base_res.entries_indexed, base_res.status
-                ));
 
                 if is_cancelled || is_truncated {
                     let terminal = if is_cancelled {
@@ -1297,10 +2043,11 @@ impl NativeProcessingService {
                     tracker.start_stage(
                         "Windows Registry & SRUM System Resource Usage",
                         2,
-                        Some(8),
+                        Some(total_stages),
                         "hives",
                         None,
                     );
+                    tracker.set_candidate_class("registry_hive_or_srum");
                     let registry_scope = if config.processors.registry_full_tree {
                         RegistryProcessingScope::FullTree
                     } else {
@@ -1324,7 +2071,8 @@ impl NativeProcessingService {
                             registry_scope,
                         )
                     };
-                    let (status, discovered, terminal, diag) = match reg_res {
+                    let snap = tracker.snapshot();
+                    let (status, telemetry, diag) = match reg_res {
                         Ok(res) => {
                             stage_summaries.push(if registry_scope
                                 == RegistryProcessingScope::FullTree
@@ -1361,10 +2109,22 @@ impl NativeProcessingService {
                             } else {
                                 "completed"
                             };
+                            let rows_produced = res.generic_keys_indexed
+                                + res.generic_values_indexed
+                                + res.targeted_artifacts_indexed();
+                            let telemetry = build_stage_telemetry(
+                                &snap,
+                                res.discovered_sources(),
+                                res.hives_parsed + res.srum_sources_validated,
+                                0,
+                                res.hives_failed + res.srum_sources_failed,
+                                res.hives_cancelled + res.srum_sources_cancelled,
+                                rows_produced,
+                                "registry_hive_or_srum",
+                            );
                             (
                                 stage_status,
-                                res.discovered_sources(),
-                                res.terminal_sources(),
+                                telemetry,
                                 serde_json::json!({
                                     "derived_registry_values": res.generic_values_indexed,
                                     "registry_scope": res.registry_scope,
@@ -1389,17 +2149,24 @@ impl NativeProcessingService {
                             stage_summaries.push(format!("Registry & SRUM note: {e}"));
                             (
                                 "failed",
-                                0,
-                                0,
+                                build_stage_telemetry(
+                                    &snap,
+                                    0,
+                                    0,
+                                    0,
+                                    1,
+                                    0,
+                                    0,
+                                    "registry_hive_or_srum",
+                                ),
                                 serde_json::json!({ "error": e.to_string() }),
                             )
                         }
                     };
-                    coordinator.finish_stage_with_counts(
+                    coordinator.finish_stage_with_telemetry(
                         "windows_registry",
                         status,
-                        discovered,
-                        terminal,
+                        &telemetry,
                         &diag,
                     )?;
                 }
@@ -1415,10 +2182,11 @@ impl NativeProcessingService {
                     tracker.start_stage(
                         "Windows Artifacts & Event Logs",
                         3,
-                        Some(8),
+                        Some(total_stages),
                         "artifacts",
                         None,
                     );
+                    tracker.set_candidate_class("windows_artifact_source");
                     let filter = WindowsArtifactFilter {
                         lnk_jump_lists: config.processors.lnk_jump_lists,
                         prefetch: config.processors.prefetch,
@@ -1443,7 +2211,8 @@ impl NativeProcessingService {
                             filter,
                         )
                     };
-                    let (status, discovered, terminal, diag) = match win_res {
+                    let snap = tracker.snapshot();
+                    let (status, telemetry, diag) = match win_res {
                         Ok(res) => {
                             stage_summaries.push(format!(
                                 "Windows artifacts: {} derived entries",
@@ -1471,14 +2240,24 @@ impl NativeProcessingService {
                             } else {
                                 "completed"
                             };
+                            let completed = res
+                                .parsed_sources
+                                .saturating_sub(res.partial_sources)
+                                .saturating_add(res.up_to_date_sources_skipped)
+                                as usize;
+                            let telemetry = build_stage_telemetry(
+                                &snap,
+                                res.supported_source_count as usize,
+                                completed,
+                                res.partial_sources as usize,
+                                res.failed_sources as usize,
+                                res.cancelled_sources as usize,
+                                res.derived_entries as usize,
+                                "windows_artifact_source",
+                            );
                             (
                                 stage_stat,
-                                res.supported_source_count as usize,
-                                (res.up_to_date_sources_skipped
-                                    + res.parsed_sources
-                                    + res.failed_sources
-                                    + res.cancelled_sources)
-                                    as usize,
+                                telemetry,
                                 serde_json::json!({
                                     "derived_entries": res.derived_entries,
                                     "sources_discovered": res.supported_source_count,
@@ -1497,17 +2276,24 @@ impl NativeProcessingService {
                             stage_summaries.push(format!("Windows artifacts note: {e}"));
                             (
                                 "failed",
-                                0,
-                                0,
+                                build_stage_telemetry(
+                                    &snap,
+                                    0,
+                                    0,
+                                    0,
+                                    1,
+                                    0,
+                                    0,
+                                    "windows_artifact_source",
+                                ),
                                 serde_json::json!({ "error": e.to_string() }),
                             )
                         }
                     };
-                    coordinator.finish_stage_with_counts(
+                    coordinator.finish_stage_with_telemetry(
                         "windows_artifacts",
                         status,
-                        discovered,
-                        terminal,
+                        &telemetry,
                         &diag,
                     )?;
                 }
@@ -1515,45 +2301,105 @@ impl NativeProcessingService {
                 // Stage 4: Web Browser Activity
                 if config.processors.browser_activity && !tracker.is_cancellation_requested() {
                     coordinator.start_stage("browser_activity")?;
-                    tracker.start_stage("Web Browser Activity", 4, Some(8), "profiles", None);
+                    tracker.start_stage(
+                        "Web Browser Activity",
+                        4,
+                        Some(total_stages),
+                        "profiles",
+                        None,
+                    );
+                    tracker.set_candidate_class("browser_profile");
                     let b_res = Self::parse_browser_activity_for_evidence(
                         &config.case_path,
                         config.evidence_id,
                         dynamic_bitlocker.as_ref().map(|(v, c)| (*v, c)),
+                        tracker,
                     );
-                    let (status, count, diag) = match b_res {
-                        Ok(records_count) => {
+                    let snap = tracker.snapshot();
+                    let (status, telemetry, diag) = match b_res {
+                        Ok((discovered, completed, failed, skipped, records_count)) => {
                             stage_summaries
                                 .push(format!("Browser: {records_count} activity records indexed"));
+                            let status = if failed > 0 && completed == 0 {
+                                any_stage_failed = true;
+                                "failed"
+                            } else if failed > 0 {
+                                any_stage_diagnostics = true;
+                                "partial"
+                            } else {
+                                "completed"
+                            };
                             (
-                                "completed",
-                                records_count,
-                                serde_json::json!({ "records_indexed": records_count }),
+                                status,
+                                build_stage_telemetry(
+                                    &snap,
+                                    discovered,
+                                    completed,
+                                    0,
+                                    failed,
+                                    skipped,
+                                    records_count,
+                                    "browser_profile",
+                                ),
+                                serde_json::json!({
+                                    "profiles_discovered": discovered,
+                                    "profiles_completed": completed,
+                                    "profiles_failed": failed,
+                                    "profiles_skipped": skipped,
+                                    "records_indexed": records_count,
+                                }),
                             )
                         }
                         Err(e) => {
                             any_stage_failed = true;
                             stage_summaries.push(format!("Browser note: {e}"));
-                            ("failed", 0, serde_json::json!({ "error": e.to_string() }))
+                            (
+                                "failed",
+                                build_stage_telemetry(&snap, 0, 0, 0, 1, 0, 0, "browser_profile"),
+                                serde_json::json!({ "error": e.to_string() }),
+                            )
                         }
                     };
-                    coordinator.finish_stage("browser_activity", status, count, &diag)?;
+                    coordinator.finish_stage_with_telemetry(
+                        "browser_activity",
+                        status,
+                        &telemetry,
+                        &diag,
+                    )?;
                 }
 
                 // Stage 5: Accounts and Identity
                 if config.processors.accounts_identity && !tracker.is_cancellation_requested() {
                     coordinator.start_stage("accounts_identity")?;
-                    tracker.start_stage("Accounts and Identity", 5, Some(8), "accounts", None);
+                    tracker.start_stage(
+                        "Accounts and Identity",
+                        5,
+                        Some(total_stages),
+                        "accounts",
+                        None,
+                    );
+                    tracker.set_candidate_class("identity_hive");
                     let id_res = parse_identity_artifacts(&config.case_path, config.evidence_id);
-                    let (status, count, diag) = match id_res {
+                    let snap = tracker.snapshot();
+                    let (status, telemetry, diag) = match id_res {
                         Ok(res) => {
+                            let rows = res.local_accounts_indexed + res.user_profiles_indexed;
                             stage_summaries.push(format!(
                                 "Identity: {} local accounts, {} profiles",
                                 res.local_accounts_indexed, res.user_profiles_indexed
                             ));
                             (
                                 "completed",
-                                res.local_accounts_indexed + res.user_profiles_indexed,
+                                build_stage_telemetry(
+                                    &snap,
+                                    rows,
+                                    rows,
+                                    0,
+                                    0,
+                                    0,
+                                    rows,
+                                    "identity_hive",
+                                ),
                                 serde_json::json!({
                                     "local_accounts": res.local_accounts_indexed,
                                     "user_profiles": res.user_profiles_indexed,
@@ -1562,10 +2408,19 @@ impl NativeProcessingService {
                         }
                         Err(e) => {
                             any_stage_failed = true;
-                            ("failed", 0, serde_json::json!({ "error": e.to_string() }))
+                            (
+                                "failed",
+                                build_stage_telemetry(&snap, 0, 0, 0, 1, 0, 0, "identity_hive"),
+                                serde_json::json!({ "error": e.to_string() }),
+                            )
                         }
                     };
-                    coordinator.finish_stage("accounts_identity", status, count, &diag)?;
+                    coordinator.finish_stage_with_telemetry(
+                        "accounts_identity",
+                        status,
+                        &telemetry,
+                        &diag,
+                    )?;
                 }
 
                 // Stage 6: Documents and Office
@@ -1574,12 +2429,14 @@ impl NativeProcessingService {
                     tracker.start_stage(
                         "Office & Document Metadata",
                         6,
-                        Some(8),
+                        Some(total_stages),
                         "documents",
                         None,
                     );
+                    tracker.set_candidate_class("document_file");
                     let doc_res = parse_document_artifacts(&config.case_path, config.evidence_id);
-                    let (status, count, diag) = match doc_res {
+                    let snap = tracker.snapshot();
+                    let (status, telemetry, diag) = match doc_res {
                         Ok(res) => {
                             stage_summaries.push(format!(
                                 "Documents: {} parsed, {} segments",
@@ -1587,7 +2444,16 @@ impl NativeProcessingService {
                             ));
                             (
                                 "completed",
-                                res.segments_indexed,
+                                build_stage_telemetry(
+                                    &snap,
+                                    res.documents_parsed,
+                                    res.documents_parsed,
+                                    0,
+                                    0,
+                                    0,
+                                    res.segments_indexed,
+                                    "document_file",
+                                ),
                                 serde_json::json!({
                                     "documents_parsed": res.documents_parsed,
                                     "segments_indexed": res.segments_indexed,
@@ -1596,42 +2462,81 @@ impl NativeProcessingService {
                         }
                         Err(e) => {
                             any_stage_failed = true;
-                            ("failed", 0, serde_json::json!({ "error": e.to_string() }))
+                            (
+                                "failed",
+                                build_stage_telemetry(&snap, 0, 0, 0, 1, 0, 0, "document_file"),
+                                serde_json::json!({ "error": e.to_string() }),
+                            )
                         }
                     };
-                    coordinator.finish_stage("documents", status, count, &diag)?;
+                    coordinator.finish_stage_with_telemetry(
+                        "documents",
+                        status,
+                        &telemetry,
+                        &diag,
+                    )?;
                 }
 
                 // Stage 7: Archives and Containers
                 if config.processors.archives_containers && !tracker.is_cancellation_requested() {
                     coordinator.start_stage("archives")?;
-                    tracker.start_stage("Archives and Containers", 7, Some(8), "archives", None);
+                    tracker.start_stage(
+                        "Archives and Containers",
+                        7,
+                        Some(total_stages),
+                        "archives",
+                        None,
+                    );
+                    tracker.set_candidate_class("archive_container");
                     let arc_res = parse_archive_artifacts(&config.case_path, config.evidence_id);
-                    let (status, count, diag) = match arc_res {
+                    let snap = tracker.snapshot();
+                    let (status, telemetry, diag) = match arc_res {
                         Ok(res) => {
                             stage_summaries
                                 .push(format!("Archives: {} members indexed", res.members_indexed));
                             (
                                 "completed",
-                                res.members_indexed,
+                                build_stage_telemetry(
+                                    &snap,
+                                    res.members_indexed,
+                                    res.members_indexed,
+                                    0,
+                                    0,
+                                    0,
+                                    res.members_indexed,
+                                    "archive_container",
+                                ),
                                 serde_json::json!({ "members_indexed": res.members_indexed }),
                             )
                         }
                         Err(e) => {
                             any_stage_failed = true;
-                            ("failed", 0, serde_json::json!({ "error": e.to_string() }))
+                            (
+                                "failed",
+                                build_stage_telemetry(&snap, 0, 0, 0, 1, 0, 0, "archive_container"),
+                                serde_json::json!({ "error": e.to_string() }),
+                            )
                         }
                     };
-                    coordinator.finish_stage("archives", status, count, &diag)?;
+                    coordinator
+                        .finish_stage_with_telemetry("archives", status, &telemetry, &diag)?;
                 }
 
                 // Stage 8: Embedded Mailboxes
                 if config.processors.email && !tracker.is_cancellation_requested() {
                     coordinator.start_stage("email")?;
-                    tracker.start_stage("Embedded Mailboxes", 8, Some(8), "mailboxes", None);
+                    tracker.start_stage(
+                        "Embedded Mailboxes",
+                        8,
+                        Some(total_stages),
+                        "mailboxes",
+                        None,
+                    );
+                    tracker.set_candidate_class("mailbox_container");
                     let eml_res =
                         parse_embedded_mailboxes(&config.case_path, config.evidence_id, 0);
-                    let (status, count, diag) = match eml_res {
+                    let snap = tracker.snapshot();
+                    let (status, telemetry, diag) = match eml_res {
                         Ok(res) => {
                             stage_summaries.push(format!(
                                 "Mailboxes: {} entries indexed",
@@ -1639,16 +2544,125 @@ impl NativeProcessingService {
                             ));
                             (
                                 "completed",
-                                res.entries_indexed,
+                                build_stage_telemetry(
+                                    &snap,
+                                    res.entries_indexed,
+                                    res.entries_indexed,
+                                    0,
+                                    0,
+                                    0,
+                                    res.entries_indexed,
+                                    "mailbox_container",
+                                ),
                                 serde_json::json!({ "entries_indexed": res.entries_indexed }),
                             )
                         }
                         Err(e) => {
                             any_stage_failed = true;
-                            ("failed", 0, serde_json::json!({ "error": e.to_string() }))
+                            (
+                                "failed",
+                                build_stage_telemetry(&snap, 0, 0, 0, 1, 0, 0, "mailbox_container"),
+                                serde_json::json!({ "error": e.to_string() }),
+                            )
                         }
                     };
-                    coordinator.finish_stage("email", status, count, &diag)?;
+                    coordinator.finish_stage_with_telemetry("email", status, &telemetry, &diag)?;
+                }
+
+                // Stage 9: native Linux and AWS triage artifacts. One bounded
+                // source pass serves both independently selectable families.
+                if (config.processors.linux_system_artifacts
+                    || config.processors.aws_cloud_artifacts)
+                    && !tracker.is_cancellation_requested()
+                {
+                    coordinator.start_stage("linux_cloud_artifacts")?;
+                    tracker.start_stage(
+                        "Linux and AWS Artifacts",
+                        9,
+                        Some(total_stages),
+                        "sources",
+                        None,
+                    );
+                    tracker.set_candidate_class("linux_cloud_source");
+                    let parse_result = parse_linux_cloud_artifacts(
+                        &config.case_path,
+                        config.evidence_id,
+                        LinuxCloudArtifactFilter {
+                            linux_system_artifacts: config.processors.linux_system_artifacts,
+                            aws_cloud_artifacts: config.processors.aws_cloud_artifacts,
+                        },
+                    );
+                    let snap = tracker.snapshot();
+                    let (status, telemetry, diag) = match parse_result {
+                        Ok(result) => {
+                            let status = if result.sources_failed > 0 || result.truncated {
+                                any_stage_diagnostics = true;
+                                "partial"
+                            } else {
+                                "completed"
+                            };
+                            stage_summaries.push(format!(
+                                "Linux/AWS: {} Linux and {} AWS records indexed from {} source(s)",
+                                result.linux_records_indexed,
+                                result.aws_records_indexed,
+                                result.sources_parsed
+                            ));
+                            let telemetry = build_stage_telemetry(
+                                &snap,
+                                result.sources_parsed + result.sources_failed,
+                                result.sources_parsed,
+                                0,
+                                result.sources_failed,
+                                0,
+                                result.records_indexed,
+                                "linux_cloud_source",
+                            );
+                            (status, telemetry, serde_json::json!(result))
+                        }
+                        Err(error) => {
+                            any_stage_failed = true;
+                            (
+                                "failed",
+                                build_stage_telemetry(
+                                    &snap,
+                                    0,
+                                    0,
+                                    0,
+                                    1,
+                                    0,
+                                    0,
+                                    "linux_cloud_source",
+                                ),
+                                serde_json::json!({"error": error.to_string()}),
+                            )
+                        }
+                    };
+                    coordinator.finish_stage_with_telemetry(
+                        "linux_cloud_artifacts",
+                        status,
+                        &telemetry,
+                        &diag,
+                    )?;
+                }
+
+                // Stamp collected-host & triage-bundle provenance onto all
+                // derived parser rows so every EVTX, Registry, Prefetch, LNK,
+                // Jump List, Scheduled Task, SRUM, Browser, and Identity row
+                // retains the collected host and relative source path.
+                if let Some(ref manifest) = triage_manifest {
+                    if !tracker.is_cancellation_requested() {
+                        if let Err(err) =
+                            kdft_case::collected_triage::stamp_collected_triage_provenance(
+                                &config.case_path,
+                                config.evidence_id,
+                                manifest,
+                            )
+                        {
+                            any_stage_diagnostics = true;
+                            stage_summaries
+                                .push(format!("Collected triage provenance stamping note: {err}"));
+                        }
+                    }
                 }
 
                 let terminal = if tracker.is_cancellation_requested() {
@@ -1704,10 +2718,70 @@ impl NativeProcessingService {
     }
 
     /// Lists recorded processor execution stages for a specific job from `processor_executions`.
+    /// Backward-compatible with older case schemas that predate the extended telemetry columns.
     pub fn list_processor_executions_for_job(
         conn: &rusqlite::Connection,
         job_id: i64,
     ) -> Result<Vec<ProcessorExecutionRecord>> {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, job_id, processor_name, stage_index, status, started_at, completed_at,
+                    items_discovered, items_indexed, diagnostics_json,
+                    elapsed_ms, candidates_completed, candidates_partial, candidates_failed,
+                    candidates_skipped, rows_produced, bytes_read, current_rate_per_sec,
+                    last_terminal_progress_at, blocking_candidate_class, stall_status
+             FROM processor_executions
+             WHERE job_id = ?1
+             ORDER BY stage_index ASC, id ASC",
+        ) {
+            let rows = stmt.query_map([job_id], |row| {
+                Ok(ProcessorExecutionRecord {
+                    id: row.get(0)?,
+                    job_id: row.get(1)?,
+                    processor_name: row.get(2)?,
+                    stage_index: row.get(3)?,
+                    status: row.get(4)?,
+                    started_at: row.get(5)?,
+                    completed_at: row.get(6)?,
+                    items_discovered: row.get::<_, i64>(7).map(|v| v.max(0) as usize).unwrap_or(0),
+                    items_indexed: row.get::<_, i64>(8).map(|v| v.max(0) as usize).unwrap_or(0),
+                    diagnostics_json: row.get(9)?,
+                    elapsed_ms: row.get::<_, i64>(10).map(|v| v.max(0) as u64).unwrap_or(0),
+                    candidates_completed: row
+                        .get::<_, i64>(11)
+                        .map(|v| v.max(0) as usize)
+                        .unwrap_or(0),
+                    candidates_partial: row
+                        .get::<_, i64>(12)
+                        .map(|v| v.max(0) as usize)
+                        .unwrap_or(0),
+                    candidates_failed: row
+                        .get::<_, i64>(13)
+                        .map(|v| v.max(0) as usize)
+                        .unwrap_or(0),
+                    candidates_skipped: row
+                        .get::<_, i64>(14)
+                        .map(|v| v.max(0) as usize)
+                        .unwrap_or(0),
+                    rows_produced: row
+                        .get::<_, i64>(15)
+                        .map(|v| v.max(0) as usize)
+                        .unwrap_or(0),
+                    bytes_read: row.get::<_, i64>(16).map(|v| v.max(0) as u64).unwrap_or(0),
+                    current_rate_per_sec: row.get(17)?,
+                    last_terminal_progress_at: row.get(18)?,
+                    blocking_candidate_class: row.get(19)?,
+                    stall_status: row
+                        .get::<_, Option<String>>(20)?
+                        .unwrap_or_else(|| "healthy".to_string()),
+                })
+            })?;
+            let mut list = Vec::new();
+            for entry in rows.flatten() {
+                list.push(entry);
+            }
+            return Ok(list);
+        }
+
         let mut stmt = match conn.prepare(
             "SELECT id, job_id, processor_name, stage_index, status, started_at, completed_at, items_discovered, items_indexed, diagnostics_json
              FROM processor_executions
@@ -1718,28 +2792,29 @@ impl NativeProcessingService {
             Err(_) => return Ok(Vec::new()),
         };
         let rows = stmt.query_map([job_id], |row| {
-            let id: i64 = row.get(0)?;
-            let job_id: i64 = row.get(1)?;
-            let processor_name: String = row.get(2)?;
-            let stage_index: u32 = row.get(3)?;
-            let status: String = row.get(4)?;
-            let started_at: Option<String> = row.get(5)?;
-            let completed_at: Option<String> = row.get(6)?;
-            let items_discovered: usize =
-                row.get::<_, i64>(7).map(|v| v.max(0) as usize).unwrap_or(0);
-            let items_indexed: usize = row.get::<_, i64>(8).map(|v| v.max(0) as usize).unwrap_or(0);
-            let diagnostics_json: Option<String> = row.get(9)?;
+            let items_indexed = row.get::<_, i64>(8).map(|v| v.max(0) as usize).unwrap_or(0);
             Ok(ProcessorExecutionRecord {
-                id,
-                job_id,
-                processor_name,
-                stage_index,
-                status,
-                started_at,
-                completed_at,
-                items_discovered,
+                id: row.get(0)?,
+                job_id: row.get(1)?,
+                processor_name: row.get(2)?,
+                stage_index: row.get(3)?,
+                status: row.get(4)?,
+                started_at: row.get(5)?,
+                completed_at: row.get(6)?,
+                items_discovered: row.get::<_, i64>(7).map(|v| v.max(0) as usize).unwrap_or(0),
                 items_indexed,
-                diagnostics_json,
+                diagnostics_json: row.get(9)?,
+                elapsed_ms: 0,
+                candidates_completed: items_indexed,
+                candidates_partial: 0,
+                candidates_failed: 0,
+                candidates_skipped: 0,
+                rows_produced: items_indexed,
+                bytes_read: 0,
+                current_rate_per_sec: None,
+                last_terminal_progress_at: None,
+                blocking_candidate_class: None,
+                stall_status: "healthy".to_string(),
             })
         })?;
         let mut list = Vec::new();
@@ -1889,7 +2964,9 @@ impl NativeProcessingService {
             if let Some(key) = proc_key {
                 let exec_entry = execution_map.get(key).or_else(|| {
                     if key == "filesystem_walk" {
-                        execution_map.get("filesystem_inventory")
+                        execution_map
+                            .get("filesystem_inventory")
+                            .or_else(|| execution_map.get("collected_triage_manifest"))
                     } else {
                         None
                     }
@@ -2153,6 +3230,28 @@ impl NativeProcessingService {
             id_count,
         ));
 
+        let linux_count = count_main("Linux Artifacts").max(diagnostic_count(
+            "linux_cloud_artifacts",
+            &["linux_records_indexed"],
+        ));
+        records.push(resolve_coverage(
+            "Linux System & Logs",
+            "Linux accounts, host configuration, audit, authentication, and system logs",
+            Some("linux_cloud_artifacts"),
+            linux_count,
+        ));
+
+        let aws_count = count_main("AWS Cloud Artifacts").max(diagnostic_count(
+            "linux_cloud_artifacts",
+            &["aws_records_indexed"],
+        ));
+        records.push(resolve_coverage(
+            "AWS Cloud Artifacts",
+            "CloudTrail, GuardDuty, VPC Flow Logs, and value-withheld AWS profiles",
+            Some("linux_cloud_artifacts"),
+            aws_count,
+        ));
+
         records.push(ProcessorCoverageRecord {
             group_name: "SQLite Databases".to_string(),
             scope: "Arbitrary SQLite schema recovery".to_string(),
@@ -2195,6 +3294,251 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lvm_logical_selection_resolves_to_parent_partition_geometry() {
+        let selected = VolumeInclusion {
+            volume_index: 2,
+            name: "rootvg/rootlv".to_string(),
+            filesystem: "EXT".to_string(),
+            start_offset: 1_048_576,
+            size_bytes: 8_388_608,
+            is_bitlocker: false,
+            unlocked_for_session: false,
+            included: true,
+            ..Default::default()
+        };
+        let discovered = vec![
+            kdft_case::LiveVolume {
+                index: 0,
+                volume_index_zero_based: 0,
+                partition_number_one_based: Some(1),
+                name: "001-boot".to_string(),
+                filesystem: "EXT".to_string(),
+                start_offset: 1_048_576,
+                size_bytes: 134_217_728,
+                browsable: true,
+                bitlocker: None,
+                lvm: None,
+            },
+            kdft_case::LiveVolume {
+                index: 1,
+                volume_index_zero_based: 1,
+                partition_number_one_based: Some(2),
+                name: "002-lvm2".to_string(),
+                filesystem: "LVM2".to_string(),
+                start_offset: 135_266_304,
+                size_bytes: 20_000_000_000,
+                browsable: false,
+                bitlocker: None,
+                lvm: None,
+            },
+            kdft_case::LiveVolume {
+                index: 2,
+                volume_index_zero_based: 2,
+                partition_number_one_based: Some(2),
+                name: "002-lvm-rootvg-rootlv".to_string(),
+                filesystem: "EXT".to_string(),
+                start_offset: 135_266_304,
+                size_bytes: 8_388_608,
+                browsable: true,
+                bitlocker: None,
+                lvm: Some(kdft_case::LiveLvmInfo {
+                    parent_partition_start_offset: 135_266_304,
+                    parent_partition_size_bytes: 20_000_000_000,
+                    volume_group_name: "rootvg".to_string(),
+                    physical_volume_name: "pv0".to_string(),
+                    logical_volume_name: "rootlv".to_string(),
+                    logical_volume_id: "lv-root".to_string(),
+                    reader_supported: true,
+                    warning: None,
+                }),
+            },
+        ];
+
+        assert_eq!(
+            resolve_processing_target_geometry(&selected, &discovered),
+            (Some(1), 135_266_304, 20_000_000_000, true)
+        );
+    }
+
+    fn lvm_fixture_volumes() -> Vec<kdft_case::LiveVolume> {
+        let lv = |index: usize, lv_name: &str, size: u64| kdft_case::LiveVolume {
+            index,
+            volume_index_zero_based: index,
+            partition_number_one_based: Some(2),
+            // Deliberately misleading display name: roles and LVM fields must
+            // come from structured data, never from this string.
+            name: "001-boot-not-lvm".to_string(),
+            filesystem: "BTRFS".to_string(),
+            start_offset: 135_266_304,
+            size_bytes: size,
+            browsable: true,
+            bitlocker: None,
+            lvm: Some(kdft_case::LiveLvmInfo {
+                parent_partition_start_offset: 135_266_304,
+                parent_partition_size_bytes: 20_000_000_000,
+                volume_group_name: "system".to_string(),
+                physical_volume_name: "pv0".to_string(),
+                logical_volume_name: lv_name.to_string(),
+                logical_volume_id: format!("id-{lv_name}"),
+                reader_supported: true,
+                warning: None,
+            }),
+        };
+        vec![
+            kdft_case::LiveVolume {
+                index: 0,
+                volume_index_zero_based: 0,
+                partition_number_one_based: Some(1),
+                name: "lvm-root".to_string(),
+                filesystem: "EXT".to_string(),
+                start_offset: 1_048_576,
+                size_bytes: 134_217_728,
+                browsable: true,
+                bitlocker: None,
+                lvm: None,
+            },
+            kdft_case::LiveVolume {
+                index: 1,
+                volume_index_zero_based: 1,
+                partition_number_one_based: Some(2),
+                name: "002".to_string(),
+                filesystem: "LVM2".to_string(),
+                start_offset: 135_266_304,
+                size_bytes: 20_000_000_000,
+                browsable: false,
+                bitlocker: None,
+                lvm: None,
+            },
+            lv(2, "root", 8_388_608),
+            lv(3, "home", 4_194_304),
+        ]
+    }
+
+    #[test]
+    fn volume_roles_and_lvm_fields_come_from_structured_reader_output() {
+        let live = lvm_fixture_volumes();
+        let rows: Vec<_> = live
+            .iter()
+            .enumerate()
+            .map(|(i, v)| VolumeInclusion::from_live_volume(i, v, false, false, true))
+            .collect();
+        assert_eq!(rows[0].role, VolumeRole::PhysicalPartition);
+        assert!(
+            rows[0].lvm.is_none(),
+            "display name 'lvm-root' must not imply LVM"
+        );
+        assert_eq!(rows[1].role, VolumeRole::LvmPhysicalVolume);
+        assert_eq!(rows[2].role, VolumeRole::LvmLogicalVolume);
+        let lvm = rows[2].lvm.as_ref().expect("structured LVM details");
+        assert_eq!(lvm.volume_group_name, "system");
+        assert_eq!(lvm.logical_volume_name, "root");
+        assert_eq!(lvm.parent_partition_start_offset, 135_266_304);
+        assert_eq!(rows[2].partition_number_one_based, Some(2));
+
+        assert!(rows[0]
+            .examiner_label()
+            .starts_with("[Physical partition] Volume #0"));
+        assert!(rows[0].examiner_notes().is_empty());
+        assert!(rows[1]
+            .examiner_label()
+            .starts_with("[LVM2 physical-volume container] Volume #1"));
+        let label = rows[2].examiner_label();
+        assert_eq!(
+            label,
+            "[LVM logical volume] Volume #2 - VG system / LV root (parent partition #2, filesystem BTRFS, logical size 8388608 bytes)"
+        );
+        assert!(!label.contains("001-boot-not-lvm"));
+        let notes = rows[2].examiner_notes();
+        assert!(notes.iter().any(|n| n.contains("partition #2")
+            && n.contains("0x8100000")
+            && n.contains("20000000000 bytes")));
+        assert!(notes.iter().any(|n| n == LVM_LOGICAL_OFFSETS_UNAVAILABLE));
+    }
+
+    #[test]
+    fn legacy_volume_inclusion_json_deserializes_with_defaults_and_round_trips() {
+        let legacy = r#"{"volume_index":1,"name":"p1","filesystem":"NTFS","start_offset":1048576,
+            "size_bytes":4096,"is_bitlocker":false,"included":true}"#;
+        let parsed: VolumeInclusion = serde_json::from_str(legacy).expect("legacy JSON");
+        assert_eq!(parsed.role, VolumeRole::PhysicalPartition);
+        assert_eq!(parsed.partition_number_one_based, None);
+        assert!(parsed.lvm.is_none());
+        assert!(!parsed.unlocked_for_session);
+        assert!(!parsed.browsable);
+
+        let live = lvm_fixture_volumes();
+        let lv = VolumeInclusion::from_live_volume(3, &live[3], false, false, true);
+        assert!(lv.browsable);
+        let json = serde_json::to_value(&lv).expect("serialize");
+        assert_eq!(json["role"], "lvm_logical_volume");
+        assert_eq!(json["browsable"], true);
+        assert_eq!(json["lvm"]["volume_group_name"], "system");
+        let back: VolumeInclusion = serde_json::from_value(json).expect("round trip");
+        assert_eq!(back.role, VolumeRole::LvmLogicalVolume);
+        assert!(back.browsable);
+        assert_eq!(back.lvm, lv.lvm);
+        assert_eq!(back.partition_number_one_based, Some(2));
+    }
+
+    #[test]
+    fn inspect_evidence_is_strictly_read_only_and_reports_missing_sources() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let root =
+            std::env::temp_dir().join(format!("kdft-inspect-ro-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create temp dir");
+
+        // Nonexistent case must fail without creating an empty SQLite file.
+        let missing_case = root.join("does-not-exist.kdft");
+        let err = NativeProcessingService::inspect_evidence(&missing_case, 1, None)
+            .expect_err("missing case must fail");
+        assert!(err.to_string().contains("case does not exist"), "{err:#}");
+        assert!(
+            !missing_case.exists(),
+            "read-only inspect_evidence must not create missing case file"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn structured_lv_selection_maps_to_parent_without_rediscovery() {
+        let live = lvm_fixture_volumes();
+        let lv = VolumeInclusion::from_live_volume(2, &live[2], false, false, true);
+        // No discovered list (e.g. evidence temporarily unavailable): the
+        // structured parent geometry is still authoritative.
+        assert_eq!(
+            resolve_processing_target_geometry(&lv, &[]),
+            (Some(1), 135_266_304, 20_000_000_000, true)
+        );
+        let physical = VolumeInclusion::from_live_volume(0, &live[0], false, false, true);
+        assert_eq!(
+            resolve_processing_target_geometry(&physical, &live),
+            (Some(0), 1_048_576, 134_217_728, false)
+        );
+    }
+
+    #[test]
+    fn duplicate_lv_selections_under_one_pv_yield_one_physical_target() {
+        let live = lvm_fixture_volumes();
+        let rows: Vec<_> = live
+            .iter()
+            .enumerate()
+            .map(|(i, v)| VolumeInclusion::from_live_volume(i, v, false, false, true))
+            .collect();
+        // Both LVs, the same LV twice, and the physical partition.
+        let selected = vec![&rows[2], &rows[3], &rows[2], &rows[0]];
+        let targets = unique_processing_targets(&selected, &live);
+        assert_eq!(targets.len(), 2, "{targets:?}");
+        assert_eq!(targets[0].0.volume_index, 2);
+        assert_eq!(targets[0].1, (Some(1), 135_266_304, 20_000_000_000, true));
+        assert_eq!(targets[1].0.volume_index, 0);
+        assert_eq!(targets[1].1, (Some(0), 1_048_576, 134_217_728, false));
+    }
+
+    #[test]
     fn presets_configure_processor_groups_truthfully() {
         let mut groups = ProcessorGroupSelection::default();
         ProcessingPreset::FilesystemMetadataOnly.apply(&mut groups);
@@ -2208,7 +3552,7 @@ mod tests {
         assert!(groups.hashing_content_capture);
         assert!(ProcessingPreset::IncidentResponseTriage
             .scope_summary()
-            .contains("Skips mail, documents, archives"));
+            .contains("Skips deleted-space recovery, mail, documents, archives"));
         assert!(ProcessingPreset::FullForensicAnalysis
             .timing_disclosure()
             .contains("No pre-run ETA"));
@@ -2333,6 +3677,7 @@ mod tests {
                     is_bitlocker: false,
                     unlocked_for_session: false,
                     included: false,
+                    ..Default::default()
                 },
                 VolumeInclusion {
                     volume_index: 2,
@@ -2343,6 +3688,7 @@ mod tests {
                     is_bitlocker: true,
                     unlocked_for_session: false,
                     included: true,
+                    ..Default::default()
                 },
             ],
             processors: ProcessorGroupSelection::default(),
@@ -2397,6 +3743,7 @@ mod tests {
                 is_bitlocker: true,
                 unlocked_for_session: true,
                 included: true,
+                ..Default::default()
             }],
             processors: ProcessorGroupSelection::default(),
             max_entries: 0,
@@ -2446,6 +3793,7 @@ mod tests {
                 // manager no longer has a session (for example after relock).
                 unlocked_for_session: true,
                 included: true,
+                ..Default::default()
             }],
             processors: ProcessorGroupSelection::default(),
             max_entries: 0,
@@ -2486,6 +3834,7 @@ mod tests {
                     is_bitlocker: true,
                     unlocked_for_session: true,
                     included: true,
+                    ..Default::default()
                 },
                 VolumeInclusion {
                     volume_index: 3,
@@ -2496,6 +3845,7 @@ mod tests {
                     is_bitlocker: true,
                     unlocked_for_session: true,
                     included: true,
+                    ..Default::default()
                 },
             ],
             processors: ProcessorGroupSelection::default(),
@@ -2544,6 +3894,7 @@ mod tests {
                 is_bitlocker: false,
                 unlocked_for_session: false,
                 included: false,
+                ..Default::default()
             }],
             processors: ProcessorGroupSelection::default(),
             max_entries: 0,
@@ -2836,6 +4187,7 @@ mod tests {
                 is_bitlocker: false,
                 unlocked_for_session: false,
                 included: true,
+                ..Default::default()
             }],
             processors: ProcessorGroupSelection::default(),
             max_entries: 0,
@@ -3144,6 +4496,7 @@ mod tests {
                 is_bitlocker: false,
                 unlocked_for_session: false,
                 included: true,
+                ..Default::default()
             }],
             processors: ProcessorGroupSelection::default(),
             max_entries: 0,
@@ -3505,6 +4858,7 @@ mod tests {
                 is_bitlocker: false,
                 unlocked_for_session: false,
                 included: true,
+                ..Default::default()
             }],
             processors: ProcessorGroupSelection::default(),
             max_entries: 0,
@@ -3727,5 +5081,1136 @@ mod tests {
 
         drop(conn);
         let _ = std::fs::remove_file(case_path);
+    }
+
+    fn write_fixture_file(root: &Path, rel: &str, bytes: &[u8]) {
+        let target = root.join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).expect("create fixture parent");
+        }
+        std::fs::write(&target, bytes).expect("write fixture");
+    }
+
+    fn triage_valid_evtx_bytes() -> Vec<u8> {
+        let mut bytes = vec![0_u8; 4096];
+        bytes[0..8].copy_from_slice(b"ElfFile\0");
+        bytes[32..36].copy_from_slice(&128_u32.to_le_bytes());
+        bytes[36..38].copy_from_slice(&1_u16.to_le_bytes());
+        bytes[38..40].copy_from_slice(&3_u16.to_le_bytes());
+        bytes[40..42].copy_from_slice(&4096_u16.to_le_bytes());
+        bytes
+    }
+
+    fn triage_valid_prefetch_bytes(exe_name: &str) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 304];
+        bytes[0..4].copy_from_slice(&26_u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(b"SCCA");
+        bytes[12..16].copy_from_slice(&304_u32.to_le_bytes());
+        for (idx, unit) in exe_name.encode_utf16().enumerate() {
+            let off = 16 + idx * 2;
+            bytes[off..off + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn triage_valid_lnk_bytes() -> Vec<u8> {
+        let mut bytes = vec![0_u8; 128];
+        bytes[0..4].copy_from_slice(&0x4C_u32.to_le_bytes());
+        bytes[4..20].copy_from_slice(&[
+            0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x46,
+        ]);
+        bytes[20..24].copy_from_slice(&0x80_u32.to_le_bytes());
+        bytes[52..56].copy_from_slice(&1024_u32.to_le_bytes());
+        bytes[60..64].copy_from_slice(&1_u32.to_le_bytes());
+        bytes
+    }
+
+    fn triage_valid_srum_bytes() -> Vec<u8> {
+        let mut bytes = vec![0_u8; 512];
+        bytes[4..8].copy_from_slice(&[0xEF, 0xCD, 0xAB, 0x89]);
+        bytes
+    }
+
+    fn triage_valid_task_xml(cmd: &str) -> Vec<u8> {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Author>CORP\Admin</Author></RegistrationInfo>
+  <Actions Context="Author"><Exec><Command>{cmd}</Command></Exec></Actions>
+</Task>"#
+        )
+        .into_bytes()
+    }
+
+    fn create_triage_chromium_history_db(path: &Path, url: &str, title: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create history parent");
+        }
+        let conn = rusqlite::Connection::open(path).expect("create sqlite history");
+        conn.execute_batch(
+            "CREATE TABLE urls(
+                id INTEGER PRIMARY KEY,
+                url LONGVARCHAR,
+                title LONGVARCHAR,
+                visit_count INTEGER DEFAULT 0 NOT NULL,
+                typed_count INTEGER DEFAULT 0 NOT NULL,
+                last_visit_time INTEGER NOT NULL,
+                hidden INTEGER DEFAULT 0 NOT NULL
+             );
+             CREATE TABLE visits(
+                id INTEGER PRIMARY KEY,
+                url INTEGER NOT NULL,
+                visit_time INTEGER NOT NULL,
+                from_visit INTEGER,
+                transition INTEGER DEFAULT 0 NOT NULL,
+                segment_id INTEGER,
+                visit_duration INTEGER DEFAULT 0 NOT NULL
+             );
+             CREATE TABLE keyword_search_terms(
+                keyword_id INTEGER NOT NULL,
+                url_id INTEGER NOT NULL,
+                term LONGVARCHAR NOT NULL,
+                normalized_term LONGVARCHAR NOT NULL
+             );
+             CREATE TABLE downloads(
+                id INTEGER PRIMARY KEY,
+                current_path LONGVARCHAR,
+                target_path LONGVARCHAR,
+                start_time INTEGER,
+                end_time INTEGER,
+                received_bytes INTEGER,
+                total_bytes INTEGER,
+                state INTEGER,
+                danger_type INTEGER,
+                interrupt_reason INTEGER,
+                referrer LONGVARCHAR,
+                tab_url LONGVARCHAR,
+                mime_type LONGVARCHAR
+             );",
+        )
+        .expect("create history tables");
+        conn.execute(
+            "INSERT INTO urls(id, url, title, visit_count, typed_count, last_visit_time, hidden)
+             VALUES (1, ?1, ?2, 2, 1, 13300000020000000, 0)",
+            rusqlite::params![url, title],
+        )
+        .expect("insert url");
+        conn.execute(
+            "INSERT INTO visits(id, url, visit_time, from_visit, transition, segment_id, visit_duration)
+             VALUES (1, 1, 13300000020000000, 0, 805306368, 0, 1000000)",
+            [],
+        )
+        .expect("insert visit");
+    }
+
+    fn build_synthetic_kape_bundle(root: &Path) {
+        write_fixture_file(
+            root,
+            "2026-04-01T080000_ConsoleLog.txt",
+            b"KAPE version 1.3.0.2\r\nComputer name: WKSTN-KAPE-01\r\n",
+        );
+        write_fixture_file(
+            root,
+            "2026-04-01T080000_CopyLog.csv",
+            b"SourceFile,DestinationFile\r\n",
+        );
+        write_fixture_file(
+            root,
+            "WKSTN-KAPE-01/C/Windows/System32/winevt/Logs/Security.evtx",
+            &triage_valid_evtx_bytes(),
+        );
+        // Malformed EVTX to verify parser partial failure handling
+        write_fixture_file(
+            root,
+            "WKSTN-KAPE-01/C/Windows/System32/winevt/Logs/Broken.evtx",
+            b"ElfFile\0CORRUPTED_TRUNCATED_EVTX",
+        );
+        write_fixture_file(
+            root,
+            "WKSTN-KAPE-01/C/Windows/Prefetch/CMD.EXE-12345678.pf",
+            &triage_valid_prefetch_bytes("CMD.EXE"),
+        );
+        write_fixture_file(
+            root,
+            "WKSTN-KAPE-01/C/Users/Alice/AppData/Roaming/Microsoft/Windows/Recent/report.lnk",
+            &triage_valid_lnk_bytes(),
+        );
+        // Malformed LNK to exercise partial failure without losing valid LNK/Prefetch
+        write_fixture_file(
+            root,
+            "WKSTN-KAPE-01/C/Users/Alice/AppData/Roaming/Microsoft/Windows/Recent/corrupt.lnk",
+            b"\x4C\x00\x00\x00\x01\x14\x02\x00\x00\x00\x00\x00\xC0\x00\x00\x00\x00\x00\x00\x46TRUNC",
+        );
+        write_fixture_file(
+            root,
+            "WKSTN-KAPE-01/C/Windows/System32/Tasks/NightlyUpdater",
+            &triage_valid_task_xml(r"C:\ProgramData\updater.exe"),
+        );
+        create_triage_chromium_history_db(
+            &root.join(
+                "WKSTN-KAPE-01/C/Users/Alice/AppData/Local/Google/Chrome/User Data/Default/History",
+            ),
+            "https://intranet.example.test/incident",
+            "Incident Portal",
+        );
+        write_fixture_file(
+            root,
+            "WKSTN-KAPE-01/C/Windows/System32/sru/SRUDB.dat",
+            &triage_valid_srum_bytes(),
+        );
+        // Malformed Registry hive + companion transaction log
+        let mut corrupt_hive = vec![0_u8; 512];
+        corrupt_hive[0..4].copy_from_slice(b"regf");
+        write_fixture_file(
+            root,
+            "WKSTN-KAPE-01/C/Windows/System32/config/SOFTWARE",
+            &corrupt_hive,
+        );
+        write_fixture_file(
+            root,
+            "WKSTN-KAPE-01/C/Windows/System32/config/SOFTWARE.LOG1",
+            b"hvLE00000000",
+        );
+        // Unsupported artifacts recorded truthfully
+        write_fixture_file(root, "WKSTN-KAPE-01/C/$MFT", b"FILE0000");
+        write_fixture_file(root, "WKSTN-KAPE-01/C/Windows/Logs/trace.etl", b"ETW!");
+        // Unrelated noise files that must NOT be indexed in Collected Triage mode
+        let noise = vec![b'N'; 2048];
+        for i in 0..120 {
+            write_fixture_file(
+                root,
+                &format!("WKSTN-KAPE-01/C/Program Files/Noise/file_{i:03}.dat"),
+                &noise,
+            );
+        }
+    }
+
+    fn build_synthetic_binalyze_bundle(root: &Path) {
+        write_fixture_file(
+            root,
+            "Endpoint.json",
+            br#"{"caseName":"AIR-2026-42","hostname":"SRV-BINALYZE-02","os":"Windows Server"}"#,
+        );
+        write_fixture_file(
+            root,
+            "Triage/EventLogs/Security.evtx",
+            &triage_valid_evtx_bytes(),
+        );
+        write_fixture_file(
+            root,
+            "Triage/Prefetch/PING.EXE-11223344.pf",
+            &triage_valid_prefetch_bytes("PING.EXE"),
+        );
+        write_fixture_file(
+            root,
+            "Triage/ScheduledTasks/HealthCheck",
+            &triage_valid_task_xml(r"C:\Windows\System32\ping.exe"),
+        );
+        create_triage_chromium_history_db(
+            &root.join("Triage/Browsers/Chrome/Default/History"),
+            "https://air.example.test/case-42",
+            "AIR Case 42",
+        );
+        write_fixture_file(root, "Triage/SRUM/SRUDB.dat", &triage_valid_srum_bytes());
+        write_fixture_file(
+            root,
+            "Triage/Unsupported/WebCacheV01.dat",
+            &triage_valid_srum_bytes(),
+        );
+    }
+
+    #[test]
+    fn collected_triage_preset_skips_inventory_carving_and_raw_work() {
+        let mut groups = ProcessorGroupSelection::default();
+        ProcessingPreset::CollectedTriage.apply(&mut groups);
+        assert_eq!(
+            ProcessingPreset::CollectedTriage.label(),
+            "Collected Triage"
+        );
+        assert_eq!(
+            ProcessingPreset::CollectedTriage.as_str(),
+            "collected_triage"
+        );
+        assert!(!groups.filesystem_metadata);
+        assert!(!groups.deleted_recovery_metadata);
+        assert!(!groups.hashing_content_capture);
+        assert!(!groups.email);
+        assert!(!groups.archives_containers);
+        assert!(!groups.office_documents);
+        assert!(!groups.registry_full_tree);
+        assert!(groups.windows_registry);
+        assert!(groups.windows_event_logs);
+        assert!(groups.browser_activity);
+        assert!(groups.lnk_jump_lists);
+        assert!(groups.prefetch);
+        assert!(groups.scheduled_tasks);
+        assert!(groups.srum_network);
+        assert!(groups.accounts_identity);
+    }
+
+    #[test]
+    fn collected_triage_kape_bundle_end_to_end_partial_failures_and_csv_exports() {
+        let root = std::env::temp_dir().join(format!(
+            "kdft-collected-triage-kape-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let bundle_dir = root.join("kape_bundle");
+        let neighbor_dir = root.join("neighbor_outside");
+        let case_path = root.join("kape_triage.kdft");
+        let export_dir = root.join("csv_exports");
+
+        build_synthetic_kape_bundle(&bundle_dir);
+        write_fixture_file(
+            &neighbor_dir,
+            "Windows/Prefetch/NEIGHBOR.EXE-AABBCCDD.pf",
+            &triage_valid_prefetch_bytes("NEIGHBOR.EXE"),
+        );
+
+        kdft_case::create_case(
+            &case_path,
+            kdft_case::CreateCaseOptions {
+                name: "KAPE Triage Test".to_string(),
+                examiner_name: None,
+                case_number: None,
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )
+        .expect("create case");
+        let evidence_id = kdft_case::add_evidence(
+            &case_path,
+            kdft_case::AddEvidenceOptions {
+                path: bundle_dir.clone(),
+                kind: kdft_case::EvidenceKind::CollectedTriage,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )
+        .expect("attach collected_triage evidence");
+
+        let config = NativeProcessingService::inspect_evidence(&case_path, evidence_id, None)
+            .expect("inspect collected_triage evidence");
+        assert_eq!(config.source_kind, "collected_triage");
+        assert_eq!(config.preset, ProcessingPreset::CollectedTriage);
+
+        let tracker = JobProgressTracker::new("triage-kape-test", "analysis", None);
+        let started = std::time::Instant::now();
+        let result = NativeProcessingService::execute_analysis(&config, &tracker, None)
+            .expect("execute collected triage analysis");
+        let elapsed = started.elapsed();
+        eprintln!(
+            "[TIMING] KAPE synthetic bundle (120 noise + 11 artifacts) processed in {:?}",
+            elapsed
+        );
+
+        assert!(!result.cancelled);
+        assert!(result
+            .stage_summaries
+            .iter()
+            .any(|s| s.contains("Collected triage manifest") && s.contains("WKSTN-KAPE-01")));
+
+        let conn = rusqlite::Connection::open(&case_path).expect("open case");
+        let stages =
+            NativeProcessingService::list_processor_executions_for_job(&conn, result.job_id)
+                .expect("list stages");
+        assert!(
+            stages
+                .iter()
+                .any(|s| s.processor_name == "collected_triage_manifest"),
+            "stage 1 must be collected_triage_manifest, not filesystem_inventory"
+        );
+        assert!(
+            !stages
+                .iter()
+                .any(|s| s.processor_name == "filesystem_inventory"),
+            "Collected Triage must skip full filesystem_inventory"
+        );
+        let stage1 = stages
+            .iter()
+            .find(|s| s.processor_name == "collected_triage_manifest")
+            .expect("manifest stage");
+        assert!(stage1.items_discovered >= 10);
+        assert_eq!(stage1.items_indexed, stage1.items_discovered);
+
+        // Noise files and neighbor files must never be indexed.
+        let noise_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM filesystem_entries WHERE logical_path LIKE '%Noise%' OR logical_path LIKE '%NEIGHBOR%'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count noise");
+        assert_eq!(
+            noise_count, 0,
+            "unrelated noise and neighbor files must not be indexed"
+        );
+
+        // Valid artifacts parsed despite malformed Broken.evtx / corrupt.lnk / corrupt SOFTWARE hive.
+        let derived_kinds: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+                     FROM filesystem_entries
+                     WHERE evidence_id = ?1 AND json_valid(metadata_json) = 1",
+                )
+                .expect("prepare kinds");
+            stmt.query_map([evidence_id], |r| r.get(0))
+                .expect("query kinds")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect kinds")
+        };
+        assert!(
+            derived_kinds
+                .iter()
+                .any(|k| k == "collected_triage_manifest"),
+            "manifest row missing: {derived_kinds:?}"
+        );
+        assert!(
+            derived_kinds
+                .iter()
+                .any(|k| k == "triage_unsupported_candidate"),
+            "unsupported candidates missing: {derived_kinds:?}"
+        );
+        assert!(
+            derived_kinds.iter().any(|k| k.contains("prefetch")),
+            "Prefetch derived row missing: {derived_kinds:?}"
+        );
+        assert!(
+            derived_kinds
+                .iter()
+                .any(|k| k.contains("shell_link") || k.contains("lnk")),
+            "LNK derived row missing: {derived_kinds:?}"
+        );
+        assert!(
+            derived_kinds.iter().any(|k| k.contains("scheduled_task")),
+            "Scheduled Task derived row missing: {derived_kinds:?}"
+        );
+        assert!(
+            derived_kinds.iter().any(|k| k.starts_with("browser_")),
+            "Browser derived row missing: {derived_kinds:?}"
+        );
+
+        // Every row carries collected_host provenance!
+        let missing_host: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM filesystem_entries
+                 WHERE evidence_id = ?1
+                   AND json_valid(metadata_json) = 1
+                   AND COALESCE(json_extract(metadata_json, '$.collected_host'), '') != 'WKSTN-KAPE-01'",
+                [evidence_id],
+                |r| r.get(0),
+            )
+            .expect("check collected_host");
+        assert_eq!(
+            missing_host, 0,
+            "every KDFT entry for collected_triage evidence must preserve collected_host"
+        );
+        drop(conn);
+
+        // Parser-specific CSV exports preserve collected_host and relative paths.
+        let csv_bundle = crate::NativeCollectedTriageExportService::export_bundle_csvs(
+            &case_path,
+            evidence_id,
+            &export_dir,
+        )
+        .expect("export collected triage CSV bundle");
+        assert!(csv_bundle.manifest_rows >= 10);
+        assert!(csv_bundle.windows_artifacts_rows >= 3);
+        assert!(csv_bundle.browser_activity_rows >= 1);
+        assert!(csv_bundle.provenance_index_rows >= 10);
+
+        let manifest_csv =
+            std::fs::read_to_string(&csv_bundle.manifest_csv).expect("read manifest csv");
+        assert!(manifest_csv.contains("WKSTN-KAPE-01"));
+        assert!(manifest_csv.contains("WKSTN-KAPE-01/C/$MFT"));
+        assert!(manifest_csv.contains("SOFTWARE.LOG1"));
+
+        let win_csv = std::fs::read_to_string(&csv_bundle.windows_artifacts_csv)
+            .expect("read windows_artifacts csv");
+        assert!(win_csv.contains("WKSTN-KAPE-01"));
+
+        let browser_csv =
+            std::fs::read_to_string(&csv_bundle.browser_activity_csv).expect("read browser csv");
+        assert!(browser_csv.contains("WKSTN-KAPE-01"));
+        assert!(browser_csv.contains("https://intranet.example.test/incident"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collected_triage_binalyze_bundle_and_idempotent_restart() {
+        let root = std::env::temp_dir().join(format!(
+            "kdft-collected-triage-binalyze-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let bundle_dir = root.join("binalyze_case");
+        let case_path = root.join("binalyze_triage.kdft");
+        build_synthetic_binalyze_bundle(&bundle_dir);
+
+        kdft_case::create_case(
+            &case_path,
+            kdft_case::CreateCaseOptions {
+                name: "Binalyze Triage Test".to_string(),
+                examiner_name: None,
+                case_number: None,
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )
+        .expect("create case");
+        let evidence_id = kdft_case::add_evidence(
+            &case_path,
+            kdft_case::AddEvidenceOptions {
+                path: bundle_dir.clone(),
+                kind: kdft_case::EvidenceKind::CollectedTriage,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )
+        .expect("attach binalyze evidence");
+
+        let config = NativeProcessingService::inspect_evidence(&case_path, evidence_id, None)
+            .expect("inspect binalyze evidence");
+        let tracker1 = JobProgressTracker::new("triage-binalyze-1", "analysis", None);
+        let started = std::time::Instant::now();
+        let run1 = NativeProcessingService::execute_analysis(&config, &tracker1, None)
+            .expect("first binalyze run");
+        eprintln!(
+            "[TIMING] Binalyze synthetic bundle processed in {:?}",
+            started.elapsed()
+        );
+        assert!(!run1.cancelled);
+
+        let conn = rusqlite::Connection::open(&case_path).expect("open case");
+        let count_after_run1: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM filesystem_entries WHERE evidence_id = ?1 AND logical_path LIKE '/Collected Triage/%'",
+                [evidence_id],
+                |r| r.get(0),
+            )
+            .expect("count triage records run 1");
+        drop(conn);
+        assert_eq!(count_after_run1, 2); // 1 manifest + 1 unsupported WebCacheV01.dat
+
+        // Restart / re-run must be idempotent without duplicating manifest/unsupported rows.
+        let tracker2 = JobProgressTracker::new("triage-binalyze-2", "analysis", None);
+        let run2 = NativeProcessingService::execute_analysis(&config, &tracker2, None)
+            .expect("second binalyze run (restart)");
+        assert!(!run2.cancelled);
+
+        let conn = rusqlite::Connection::open(&case_path).expect("open case");
+        let count_after_run2: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM filesystem_entries WHERE evidence_id = ?1 AND logical_path LIKE '/Collected Triage/%'",
+                [evidence_id],
+                |r| r.get(0),
+            )
+            .expect("count triage records run 2");
+        assert_eq!(
+            count_after_run2, count_after_run1,
+            "restarting Collected Triage must not duplicate manifest or unsupported rows"
+        );
+        let host: String = conn
+            .query_row(
+                "SELECT json_extract(metadata_json, '$.collected_host')
+                 FROM filesystem_entries
+                 WHERE evidence_id = ?1 AND logical_path = '/Collected Triage/Manifest.record'",
+                [evidence_id],
+                |r| r.get(0),
+            )
+            .expect("read collected_host");
+        assert_eq!(host, "SRV-BINALYZE-02");
+        drop(conn);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collected_triage_cancellation_preserves_prior_committed_generation() {
+        let root = std::env::temp_dir().join(format!(
+            "kdft-collected-triage-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let bundle_dir = root.join("binalyze_cancel");
+        let case_path = root.join("cancel.kdft");
+        build_synthetic_binalyze_bundle(&bundle_dir);
+
+        kdft_case::create_case(
+            &case_path,
+            kdft_case::CreateCaseOptions {
+                name: "Cancel Triage Test".to_string(),
+                examiner_name: None,
+                case_number: None,
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )
+        .expect("create case");
+        let evidence_id = kdft_case::add_evidence(
+            &case_path,
+            kdft_case::AddEvidenceOptions {
+                path: bundle_dir.clone(),
+                kind: kdft_case::EvidenceKind::CollectedTriage,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )
+        .expect("attach evidence");
+
+        let config = NativeProcessingService::inspect_evidence(&case_path, evidence_id, None)
+            .expect("inspect");
+        let tracker1 = JobProgressTracker::new("triage-cancel-run1", "analysis", None);
+        let run1 = NativeProcessingService::execute_analysis(&config, &tracker1, None)
+            .expect("initial complete run");
+        assert!(!run1.cancelled);
+
+        let conn = rusqlite::Connection::open(&case_path).expect("open case");
+        let committed_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM filesystem_entries WHERE evidence_id = ?1",
+                [evidence_id],
+                |r| r.get(0),
+            )
+            .expect("count committed rows");
+        drop(conn);
+        assert!(committed_rows > 0);
+
+        // Pre-cancelled second run must roll back cleanly and preserve all prior committed rows.
+        let tracker2 = JobProgressTracker::new("triage-cancel-run2", "analysis", None);
+        tracker2.request_cancellation();
+        let run2 = NativeProcessingService::execute_analysis(&config, &tracker2, None)
+            .expect("cancelled run returns terminal Cancelled result");
+        assert!(run2.cancelled);
+        assert_eq!(run2.terminal_state, JobProgressState::Cancelled);
+
+        let conn = rusqlite::Connection::open(&case_path).expect("open case");
+        let rows_after_cancel: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM filesystem_entries WHERE evidence_id = ?1",
+                [evidence_id],
+                |r| r.get(0),
+            )
+            .expect("count rows after cancel");
+        assert_eq!(
+            rows_after_cancel, committed_rows,
+            "cancelled Collected Triage run must preserve prior committed generation"
+        );
+        drop(conn);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collected_triage_rejects_image_evidence_explicitly() {
+        let config = NativeAnalysisConfig {
+            case_path: PathBuf::from("nonexistent.kdft"),
+            evidence_id: 1,
+            evidence_path: "disk.raw".to_string(),
+            source_kind: "image".to_string(),
+            preset: ProcessingPreset::CollectedTriage,
+            volumes: Vec::new(),
+            processors: ProcessorGroupSelection::default(),
+            max_entries: 0,
+        };
+        let tracker = JobProgressTracker::new("triage-reject-image", "analysis", None);
+        let err = NativeProcessingService::execute_analysis(&config, &tracker, None)
+            .expect_err("Collected Triage preset must reject raw image evidence");
+        assert!(err.to_string().contains(
+            "Collected Triage preset applies only to collected_triage or folder evidence"
+        ));
+    }
+
+    fn build_benchmark_multi_preset_corpus(root: &Path) {
+        build_synthetic_kape_bundle(root);
+        write_fixture_file(
+            root,
+            "etc/passwd",
+            b"root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:Alice:/home/alice:/bin/bash\n",
+        );
+        write_fixture_file(
+            root,
+            "WKSTN-KAPE-01/C/Users/Alice/Documents/incident-notes.txt",
+            b"Deterministic benchmark document contents for Full Forensic content indexing.\n",
+        );
+        write_fixture_file(
+            root,
+            "WKSTN-KAPE-01/C/Users/Alice/Mail/alert.eml",
+            b"From: soc@example.test\r\nTo: ir@example.test\r\nSubject: Benchmark Alert\r\nDate: Wed, 01 Apr 2026 08:00:00 +0000\r\n\r\nBody text.\r\n",
+        );
+    }
+
+    #[test]
+    fn benchmark_fixtures_ir_triage_collected_triage_and_full_forensic_persist_telemetry_and_exports(
+    ) {
+        let root = std::env::temp_dir().join(format!(
+            "kdft-perf-benchmarks-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let corpus = root.join("corpus");
+        build_benchmark_multi_preset_corpus(&corpus);
+
+        let run_preset = |label: &str,
+                          kind: kdft_case::EvidenceKind,
+                          preset: ProcessingPreset|
+         -> (PathBuf, i64, crate::JobPerformanceSummary) {
+            let case_path = root.join(format!("{label}.kdft"));
+            kdft_case::create_case(
+                &case_path,
+                kdft_case::CreateCaseOptions {
+                    name: format!("Benchmark {label}"),
+                    examiner_name: None,
+                    case_number: None,
+                    case_type: None,
+                    description: None,
+                    default_export_folder: None,
+                    temporary_folder: None,
+                    index_folder: None,
+                },
+            )
+            .expect("create benchmark case");
+            let evidence_id = kdft_case::add_evidence(
+                &case_path,
+                kdft_case::AddEvidenceOptions {
+                    path: corpus.clone(),
+                    kind,
+                    read_file_system_requested: true,
+                    notes: None,
+                },
+            )
+            .expect("attach benchmark corpus");
+
+            let mut config =
+                NativeProcessingService::inspect_evidence(&case_path, evidence_id, None)
+                    .expect("inspect benchmark evidence");
+            config.preset = preset;
+            preset.apply(&mut config.processors);
+
+            let tracker = JobProgressTracker::new(format!("bench-{label}"), "analysis", None);
+            let res = NativeProcessingService::execute_analysis(&config, &tracker, None)
+                .expect("execute benchmark preset");
+            assert!(!res.cancelled);
+
+            let summary = crate::NativePerformanceExportService::summarize_job_performance(
+                &case_path,
+                Some(res.job_id),
+            )
+            .expect("summarize performance");
+
+            let json_path = root.join(format!("{label}-perf.json"));
+            let csv_path = root.join(format!("{label}-perf.csv"));
+            let json_exp = crate::NativePerformanceExportService::export_job_performance_json(
+                &case_path,
+                Some(res.job_id),
+                &json_path,
+            )
+            .expect("export perf json");
+            let csv_exp = crate::NativePerformanceExportService::export_job_performance_csv(
+                &case_path,
+                Some(res.job_id),
+                &csv_path,
+            )
+            .expect("export perf csv");
+            assert_eq!(json_exp.stages_exported, summary.stages.len());
+            assert_eq!(csv_exp.stages_exported, summary.stages.len());
+
+            let csv_text = std::fs::read_to_string(&csv_path).expect("read perf csv");
+            assert!(csv_text.contains("elapsed_ms,candidates_discovered,candidates_completed,candidates_partial,candidates_failed,candidates_skipped,rows_produced,bytes_read,current_rate_per_sec,last_terminal_progress_at,blocking_candidate_class,stall_status"));
+            let json_val: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&json_path).expect("read perf json"))
+                    .expect("parse perf json");
+            assert_eq!(json_val["schema"], crate::PERFORMANCE_SUMMARY_SCHEMA);
+            assert_eq!(json_val["preset_name"], preset.as_str());
+
+            eprintln!(
+                "[BENCHMARK {label}] preset={} stages={} discovered={} completed={} partial={} failed={} skipped={} rows={} bytes_read={}",
+                preset.as_str(),
+                summary.stages.len(),
+                summary.total_candidates_discovered,
+                summary.total_candidates_completed,
+                summary.total_candidates_partial,
+                summary.total_candidates_failed,
+                summary.total_candidates_skipped,
+                summary.total_rows_produced,
+                summary.total_bytes_read
+            );
+
+            (case_path, res.job_id, summary)
+        };
+
+        let (_, _, ir_summary) = run_preset(
+            "ir_triage",
+            kdft_case::EvidenceKind::Folder,
+            ProcessingPreset::IncidentResponseTriage,
+        );
+        let (_, _, collected_summary) = run_preset(
+            "collected_triage",
+            kdft_case::EvidenceKind::CollectedTriage,
+            ProcessingPreset::CollectedTriage,
+        );
+        let (_, _, full_summary) = run_preset(
+            "full_forensic",
+            kdft_case::EvidenceKind::Folder,
+            ProcessingPreset::FullForensicAnalysis,
+        );
+
+        let collected_s1 = collected_summary
+            .stages
+            .iter()
+            .find(|s| s.processor_name == "collected_triage_manifest")
+            .expect("collected_triage_manifest stage");
+        let full_s1 = full_summary
+            .stages
+            .iter()
+            .find(|s| s.processor_name == "filesystem_inventory")
+            .expect("full filesystem_inventory stage");
+        let ir_s1 = ir_summary
+            .stages
+            .iter()
+            .find(|s| s.processor_name == "filesystem_inventory")
+            .expect("ir filesystem_inventory stage");
+
+        assert!(
+            collected_s1.candidates_discovered < full_s1.candidates_discovered,
+            "Collected Triage ({}) must bound Stage 1 candidates below Full Forensic ({})",
+            collected_s1.candidates_discovered,
+            full_s1.candidates_discovered
+        );
+        assert!(
+            full_s1.bytes_read > 0,
+            "Full Forensic must record content-head bytes_read"
+        );
+        assert!(
+            full_summary
+                .stages
+                .iter()
+                .any(|s| s.processor_name == "documents")
+                && full_summary
+                    .stages
+                    .iter()
+                    .any(|s| s.processor_name == "archives")
+                && full_summary
+                    .stages
+                    .iter()
+                    .any(|s| s.processor_name == "email")
+        );
+        assert!(
+            !ir_summary
+                .stages
+                .iter()
+                .any(|s| s.processor_name == "documents")
+                && !ir_summary
+                    .stages
+                    .iter()
+                    .any(|s| s.processor_name == "archives")
+                && !ir_summary
+                    .stages
+                    .iter()
+                    .any(|s| s.processor_name == "email")
+        );
+        assert!(ir_summary
+            .stages
+            .iter()
+            .any(|s| s.processor_name == "linux_cloud_artifacts"));
+        assert!(ir_s1.candidates_completed > 0);
+
+        for summary in [&ir_summary, &collected_summary, &full_summary] {
+            for stage in &summary.stages {
+                assert!(stage.started_at.is_some());
+                assert!(stage.completed_at.is_some());
+                assert!(stage.blocking_candidate_class.is_some());
+                assert_eq!(stage.stall_status, "healthy");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn safe_cancel_persists_terminal_state_and_orphan_reconciliation_preserves_live_worker() {
+        let root = std::env::temp_dir().join(format!(
+            "kdft-safe-cancel-orphan-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let case_path = root.join("cancel_orphan.kdft");
+        let bundle = root.join("binalyze_bundle");
+        build_synthetic_binalyze_bundle(&bundle);
+
+        kdft_case::create_case(
+            &case_path,
+            kdft_case::CreateCaseOptions {
+                name: "Safe Cancel & Orphan Test".to_string(),
+                examiner_name: None,
+                case_number: None,
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )
+        .expect("create case");
+        let evidence_id = kdft_case::add_evidence(
+            &case_path,
+            kdft_case::AddEvidenceOptions {
+                path: bundle.clone(),
+                kind: kdft_case::EvidenceKind::CollectedTriage,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )
+        .expect("attach evidence");
+
+        let config = NativeProcessingService::inspect_evidence(&case_path, evidence_id, None)
+            .expect("inspect");
+        let t1 = JobProgressTracker::new("safe-cancel-run1", "analysis", None);
+        let run1 = NativeProcessingService::execute_analysis(&config, &t1, None).expect("run1");
+        assert!(!run1.cancelled);
+
+        let conn = kdft_case::open_existing_case(&case_path).expect("open case");
+        let case_id = kdft_case::active_case_id(&conn).expect("case id");
+        let committed_entries_before: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM filesystem_entries WHERE evidence_id = ?1",
+                [evidence_id],
+                |r| r.get(0),
+            )
+            .expect("count committed");
+
+        conn.execute(
+            "INSERT INTO evidence_jobs (id, case_id, evidence_id, job_type, status, started_at)
+             VALUES (9001, ?1, ?2, 'forensic_analysis', 'running', CURRENT_TIMESTAMP),
+                    (9002, ?1, ?2, 'forensic_analysis', 'running', CURRENT_TIMESTAMP)",
+            rusqlite::params![case_id, evidence_id],
+        )
+        .expect("insert jobs");
+        conn.execute(
+            "INSERT INTO processor_executions (id, job_id, processor_name, stage_index, status, items_discovered, items_indexed, diagnostics_json)
+             VALUES (9101, 9001, 'filesystem_inventory', 1, 'running', 0, 0, '{}'),
+                    (9102, 9002, 'filesystem_inventory', 1, 'running', 0, 0, '{}')",
+            [],
+        )
+        .expect("insert stages");
+        drop(conn);
+
+        register_active_worker(&case_path, evidence_id, 9002).expect("register live job 9002");
+
+        let reconciled = reconcile_orphaned_jobs_in_case(&case_path).expect("reconcile");
+        assert_eq!(reconciled, 1);
+
+        let conn = rusqlite::Connection::open(&case_path).expect("inspect reconciled");
+        let st_9001: String = conn
+            .query_row(
+                "SELECT status FROM evidence_jobs WHERE id = 9001",
+                [],
+                |r| r.get(0),
+            )
+            .expect("st 9001");
+        let st_9002: String = conn
+            .query_row(
+                "SELECT status FROM evidence_jobs WHERE id = 9002",
+                [],
+                |r| r.get(0),
+            )
+            .expect("st 9002");
+        assert_eq!(st_9001, "interrupted");
+        assert_eq!(st_9002, "running", "live worker must NEVER be interrupted");
+        drop(conn);
+
+        let live_tracker = JobProgressTracker::new("live-9002", "analysis", None);
+        let live_cancel_state =
+            NativeProcessingService::request_safe_cancel(&case_path, 9002, Some(&live_tracker))
+                .expect("safe cancel live job");
+        assert_eq!(live_cancel_state, ProcessingJobState::CancelRequested);
+        assert!(live_tracker.is_cancellation_requested());
+
+        unregister_active_worker(&case_path, evidence_id);
+        let final_cancel_state =
+            NativeProcessingService::request_safe_cancel(&case_path, 9002, None)
+                .expect("safe cancel to terminal");
+        assert_eq!(final_cancel_state, ProcessingJobState::Canceled);
+
+        let conn = rusqlite::Connection::open(&case_path).expect("verify terminal cancel");
+        let (job_st, stage_st): (String, String) = conn
+            .query_row(
+                "SELECT j.status, p.status
+                 FROM evidence_jobs j JOIN processor_executions p ON p.job_id = j.id
+                 WHERE j.id = 9002",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("query cancelled job");
+        assert_eq!(job_st, "cancelled");
+        assert_eq!(stage_st, "cancelled");
+
+        let committed_entries_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM filesystem_entries WHERE evidence_id = ?1",
+                [evidence_id],
+                |r| r.get(0),
+            )
+            .expect("count after cancel");
+        assert_eq!(committed_entries_after, committed_entries_before);
+        drop(conn);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn regression_filesystem_inventory_0_percent_stall_despite_prior_coverage_rows() {
+        let root = std::env::temp_dir().join(format!(
+            "kdft-reg-0pct-stall-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let case_path = root.join("reg_0pct.kdft");
+        let folder = root.join("src_folder");
+        write_fixture_file(&folder, "docs/sample.txt", b"prior committed file");
+
+        kdft_case::create_case(
+            &case_path,
+            kdft_case::CreateCaseOptions {
+                name: "0% Stall Regression".to_string(),
+                examiner_name: None,
+                case_number: None,
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )
+        .expect("create case");
+        let evidence_id = kdft_case::add_evidence(
+            &case_path,
+            kdft_case::AddEvidenceOptions {
+                path: folder.clone(),
+                kind: kdft_case::EvidenceKind::Folder,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )
+        .expect("attach folder");
+
+        let mut config = NativeProcessingService::inspect_evidence(&case_path, evidence_id, None)
+            .expect("inspect");
+        config.preset = ProcessingPreset::FilesystemMetadataOnly;
+        ProcessingPreset::FilesystemMetadataOnly.apply(&mut config.processors);
+        let t1 = JobProgressTracker::new("reg-run1", "analysis", None);
+        let run1 = NativeProcessingService::execute_analysis(&config, &t1, None).expect("run1");
+        assert!(!run1.cancelled);
+
+        let conn = kdft_case::open_existing_case(&case_path).expect("open case");
+        let case_id = kdft_case::active_case_id(&conn).expect("case id");
+        conn.execute(
+            "INSERT INTO evidence_jobs (id, case_id, evidence_id, job_type, status, started_at)
+             VALUES (8801, ?1, ?2, 'forensic_analysis', 'running', CURRENT_TIMESTAMP)",
+            rusqlite::params![case_id, evidence_id],
+        )
+        .expect("insert stuck run 2");
+        conn.execute(
+            "INSERT INTO processor_executions (id, job_id, processor_name, stage_index, status, items_discovered, items_indexed, diagnostics_json)
+             VALUES (8901, 8801, 'filesystem_inventory', 1, 'running', 0, 0, '{}')",
+            [],
+        )
+        .expect("insert running stage");
+        drop(conn);
+
+        let coverage = NativeProcessingService::get_coverage_records(&case_path, Some(evidence_id))
+            .expect("coverage during active run");
+        let fs_cov = coverage
+            .iter()
+            .find(|c| c.group_name.contains("Filesystem"))
+            .expect("filesystem coverage row");
+        assert_eq!(fs_cov.status, "Active");
+        assert!(
+            fs_cov.count > 0,
+            "prior committed output rows remain visible"
+        );
+
+        let clock = std::sync::Arc::new(kdft_case::progress::ManualProgressClock::new());
+        let tracker =
+            JobProgressTracker::new_with_manual_clock("reg-run2", "analysis", clock.clone());
+        tracker.start_stage("Filesystem metadata inventory", 1, Some(1), "entries", None);
+        tracker.set_candidate_class("filesystem_entry");
+        tracker.set_current_object("/C/$MFT");
+        clock.advance_ms(35_000);
+
+        let snap = tracker.snapshot();
+        assert_eq!(
+            snap.percentage, None,
+            "unlimited stage must never fabricate 0%"
+        );
+        assert_eq!(
+            snap.stall_status,
+            kdft_case::progress::StageStallStatus::NoTerminalProgress
+        );
+        assert_eq!(
+            snap.blocking_stage.as_deref(),
+            Some("Filesystem metadata inventory")
+        );
+        assert_eq!(
+            snap.blocking_candidate_class.as_deref(),
+            Some("filesystem_entry")
+        );
+
+        let mut stage_map = HashMap::new();
+        stage_map.insert("filesystem_inventory".to_string(), 8901);
+        let mut coord =
+            JobLifecycleCoordinator::new(case_path.clone(), evidence_id, 8801, 1, stage_map);
+        coord
+            .record_stage_heartbeat("filesystem_inventory", &snap, "filesystem_entry")
+            .expect("persist stall heartbeat");
+        coord.terminalized = true;
+
+        let perf = crate::NativePerformanceExportService::summarize_job_performance(
+            &case_path,
+            Some(8801),
+        )
+        .expect("summarize stalled job");
+        assert_eq!(perf.stalled_stage_count, 1);
+        assert_eq!(perf.stages[0].stall_status, "no_terminal_progress");
+        assert_eq!(
+            perf.stages[0].blocking_candidate_class.as_deref(),
+            Some("filesystem_entry")
+        );
+
+        let cancel_state =
+            NativeProcessingService::request_safe_cancel(&case_path, 8801, None).expect("cancel");
+        assert_eq!(cancel_state, ProcessingJobState::Canceled);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

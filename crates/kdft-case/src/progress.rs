@@ -1,8 +1,9 @@
-use serde::Serialize;
+use chrono::{SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,7 @@ const RATE_WINDOW: Duration = Duration::from_secs(10);
 const MIN_RATE_SAMPLE_COUNT: usize = 3;
 const MIN_RATE_SPAN: Duration = Duration::from_secs(1);
 const STALLED_AFTER: Duration = Duration::from_secs(5);
+const HARD_STALL_AFTER: Duration = Duration::from_secs(30);
 const RECENT_OBJECT_LIMIT: usize = 3;
 const TRUNCATION_REASON_LIMIT: usize = 16;
 
@@ -92,6 +94,51 @@ impl ProgressOutcomeCounts {
             ProgressTerminalOutcome::UpToDate => &mut self.up_to_date,
         };
         *counter = counter.saturating_add(amount);
+    }
+
+    pub fn total(&self) -> u64 {
+        self.completed
+            .saturating_add(self.partial)
+            .saturating_add(self.failed)
+            .saturating_add(self.cancelled)
+            .saturating_add(self.unsupported)
+            .saturating_add(self.up_to_date)
+    }
+}
+
+/// Truthful stall classification for an active processing stage.
+///
+/// Explicitly distinguishes a genuinely slow valid read (bytes actively being
+/// read without yet finishing a large candidate) from a true no-progress stall
+/// where neither terminal candidate outcomes nor bounded read I/O advance.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StageStallStatus {
+    #[default]
+    Healthy,
+    /// No terminal candidate completed recently, but bounded read I/O is
+    /// actively advancing (for example, streaming a large EVTX/hive/VMDK run).
+    SlowValidRead,
+    /// Neither terminal candidate progress nor bounded read I/O has advanced
+    /// past the stall threshold while the stage remains active.
+    NoTerminalProgress,
+}
+
+impl StageStallStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::SlowValidRead => "slow_valid_read",
+            Self::NoTerminalProgress => "no_terminal_progress",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Healthy => "Healthy",
+            Self::SlowValidRead => "Slow valid read (active I/O, not stalled)",
+            Self::NoTerminalProgress => "No terminal progress (potential stall)",
+        }
     }
 }
 
@@ -194,6 +241,25 @@ pub struct JobProgressSnapshot {
     pub recovery_read_operations: u64,
     pub stage_logical_bytes_recovered: u64,
     pub stage_recovery_read_operations: u64,
+    /// Total rows produced across the job (separate from candidate outcomes).
+    pub rows_produced: u64,
+    /// Rows produced during the active stage.
+    pub stage_rows_produced: u64,
+    /// Total bytes read across the job (includes bounded recovery & local reads).
+    pub bytes_read: u64,
+    /// Bytes read during the active stage.
+    pub stage_bytes_read: u64,
+    /// UTC timestamp of the most recent terminal candidate progress in this stage.
+    /// Never populated merely by queueing candidates.
+    pub last_terminal_progress_utc: Option<String>,
+    /// Stall classification distinguishing slow valid I/O from true no-progress stalls.
+    pub stall_status: StageStallStatus,
+    /// Exact stage name currently blocking when `stall_status != Healthy`.
+    pub blocking_stage: Option<String>,
+    /// Exact candidate class currently active or blocking (e.g. `evtx_log`, `registry_hive`, `filesystem_entry`).
+    pub blocking_candidate_class: Option<String>,
+    /// Exact object currently blocking when `stall_status != Healthy`.
+    pub blocking_object: Option<String>,
 }
 
 pub type ProgressObserver = Arc<dyn Fn(JobProgressSnapshot) + Send + Sync + 'static>;
@@ -240,6 +306,35 @@ impl InstantClock {
 impl MonotonicClock for InstantClock {
     fn now(&self) -> Duration {
         self.origin.elapsed()
+    }
+}
+
+/// Deterministic monotonic clock for testing stall and rate behavior without
+/// flaky wall-clock sleeps.
+#[derive(Default)]
+pub struct ManualProgressClock {
+    millis: AtomicU64,
+}
+
+impl ManualProgressClock {
+    pub fn new() -> Self {
+        Self {
+            millis: AtomicU64::new(0),
+        }
+    }
+
+    pub fn advance_ms(&self, millis: u64) {
+        self.millis.fetch_add(millis, Ordering::SeqCst);
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.millis.load(Ordering::SeqCst)
+    }
+}
+
+impl MonotonicClock for ManualProgressClock {
+    fn now(&self) -> Duration {
+        Duration::from_millis(self.millis.load(Ordering::SeqCst))
     }
 }
 
@@ -299,6 +394,12 @@ struct TrackerState {
     recovery_read_operations: u64,
     stage_logical_bytes_recovered: u64,
     stage_recovery_read_operations: u64,
+    rows_produced: u64,
+    stage_rows_produced: u64,
+    bytes_read: u64,
+    stage_bytes_read: u64,
+    stage_candidate_class: Option<String>,
+    last_terminal_progress_utc: Option<String>,
     auto_advance_database_entries: bool,
     samples: VecDeque<ProgressSample>,
     last_progress_at: Duration,
@@ -357,6 +458,14 @@ impl JobProgressTracker {
         )
     }
 
+    pub fn new_with_manual_clock(
+        operation_id: impl Into<String>,
+        job_type: impl Into<String>,
+        clock: Arc<ManualProgressClock>,
+    ) -> Self {
+        Self::with_clock(operation_id, job_type, None, None, clock)
+    }
+
     fn with_clock(
         operation_id: impl Into<String>,
         job_type: impl Into<String>,
@@ -405,6 +514,12 @@ impl JobProgressTracker {
                     recovery_read_operations: 0,
                     stage_logical_bytes_recovered: 0,
                     stage_recovery_read_operations: 0,
+                    rows_produced: 0,
+                    stage_rows_produced: 0,
+                    bytes_read: 0,
+                    stage_bytes_read: 0,
+                    stage_candidate_class: None,
+                    last_terminal_progress_utc: None,
                     auto_advance_database_entries: false,
                     samples: VecDeque::new(),
                     last_progress_at: now,
@@ -459,6 +574,10 @@ impl JobProgressTracker {
             state.stage_outcome_counts = ProgressOutcomeCounts::default();
             state.stage_logical_bytes_recovered = 0;
             state.stage_recovery_read_operations = 0;
+            state.stage_rows_produced = 0;
+            state.stage_bytes_read = 0;
+            state.stage_candidate_class = None;
+            state.last_terminal_progress_utc = None;
             state.current_volume = None;
             state.current_phase = None;
             state.current_source_kind = None;
@@ -490,6 +609,50 @@ impl JobProgressTracker {
 
     pub fn set_total_items(&self, total_items: Option<u64>) {
         self.mutate(false, |state, _| state.total_items = total_items);
+    }
+
+    /// Declares discovered/queued candidates for the active stage WITHOUT
+    /// advancing terminal progress, rate samples, or `last_terminal_progress_utc`.
+    pub fn record_queued_candidates(&self, discovered_count: u64) {
+        self.mutate(false, |state, _| {
+            state.total_items = Some(discovered_count);
+        });
+    }
+
+    /// Sets the active stage's candidate class (for example `filesystem_entry`,
+    /// `triage_candidate`, `registry_hive`, `evtx_log`, `browser_profile`) so
+    /// stall diagnostics always report the exact blocking candidate class.
+    pub fn set_candidate_class(&self, candidate_class: impl Into<String>) {
+        let candidate_class = candidate_class.into();
+        self.mutate(false, |state, _| {
+            state.stage_candidate_class = Some(candidate_class);
+        });
+    }
+
+    /// Records rows produced during the current stage separately from
+    /// candidate terminal outcomes.
+    pub fn record_rows_produced(&self, rows: u64) {
+        if rows == 0 {
+            return;
+        }
+        self.mutate(false, |state, _| {
+            state.rows_produced = state.rows_produced.saturating_add(rows);
+            state.stage_rows_produced = state.stage_rows_produced.saturating_add(rows);
+        });
+    }
+
+    /// Records bounded read bytes outside recovery streams (for example, local
+    /// triage magic probes or folder reads) so active slow reads are never
+    /// misclassified as stalled.
+    pub fn record_bytes_read(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.mutate(false, |state, now| {
+            state.bytes_read = state.bytes_read.saturating_add(bytes);
+            state.stage_bytes_read = state.stage_bytes_read.saturating_add(bytes);
+            state.last_recovery_io_at = Some(now);
+        });
     }
 
     pub fn set_item_unit(&self, item_unit: impl Into<String>) {
@@ -540,6 +703,8 @@ impl JobProgressTracker {
             state.processed_items = state.processed_items.saturating_add(amount);
             if state.processed_items != previous {
                 state.last_progress_at = now;
+                state.last_terminal_progress_utc =
+                    Some(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true));
             }
             state.capture_rate_sample(now);
         });
@@ -559,6 +724,8 @@ impl JobProgressTracker {
             }
             if processed_items != state.processed_items {
                 state.last_progress_at = now;
+                state.last_terminal_progress_utc =
+                    Some(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true));
             }
             state.processed_items = processed_items;
             state.capture_rate_sample(now);
@@ -607,14 +774,44 @@ impl JobProgressTracker {
     }
 
     /// Records exact candidate terminal outcomes independently from parser
-    /// diagnostics and from processed-item advancement.
+    /// diagnostics and updates the last terminal progress timestamp.
     pub fn record_terminal_outcomes(&self, outcome: ProgressTerminalOutcome, amount: u64) {
         if amount == 0 {
             return;
         }
-        self.mutate(false, |state, _| {
+        self.mutate(false, |state, now| {
             state.outcome_counts.record(outcome, amount);
             state.stage_outcome_counts.record(outcome, amount);
+            state.last_progress_at = now;
+            state.last_terminal_progress_utc =
+                Some(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true));
+        });
+    }
+
+    /// Advances terminal candidate progress from an explicit terminal outcome
+    /// (Completed, Partial, Failed, Cancelled, Unsupported, or UpToDate) rather
+    /// than merely queueing work.
+    pub fn record_candidate_terminal_outcome(
+        &self,
+        outcome: ProgressTerminalOutcome,
+        candidate_class: Option<&str>,
+        current_object: Option<String>,
+    ) {
+        let candidate_class = candidate_class.map(str::to_string);
+        self.mutate(false, |state, now| {
+            if let Some(class) = candidate_class {
+                state.current_source_kind = Some(class);
+            }
+            if let Some(obj) = current_object {
+                state.update_current_object(obj);
+            }
+            state.outcome_counts.record(outcome, 1);
+            state.stage_outcome_counts.record(outcome, 1);
+            state.processed_items = state.processed_items.saturating_add(1);
+            state.last_progress_at = now;
+            state.last_terminal_progress_utc =
+                Some(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true));
+            state.capture_rate_sample(now);
         });
     }
 
@@ -637,6 +834,8 @@ impl JobProgressTracker {
             state.stage_recovery_read_operations = state
                 .stage_recovery_read_operations
                 .saturating_add(read_operations);
+            state.bytes_read = state.bytes_read.saturating_add(logical_bytes);
+            state.stage_bytes_read = state.stage_bytes_read.saturating_add(logical_bytes);
             state.last_recovery_io_at = Some(now);
         });
     }
@@ -825,6 +1024,37 @@ impl TrackerState {
             RateValidity::Invalid => RateStatus::Unknown,
         };
         let (eta_status, eta_seconds) = self.eta(rate_per_second, rate_validity);
+        let last_progress_age = effective_now.saturating_sub(self.last_progress_at);
+        let last_recovery_io_age = self
+            .last_recovery_io_at
+            .map(|at| effective_now.saturating_sub(at));
+        let stall_status = if self.state != JobProgressState::Active || self.stage.is_none() {
+            StageStallStatus::Healthy
+        } else if last_progress_age >= STALLED_AFTER
+            && last_recovery_io_age.is_some_and(|io_age| io_age < HARD_STALL_AFTER)
+        {
+            StageStallStatus::SlowValidRead
+        } else if last_progress_age >= HARD_STALL_AFTER
+            && last_recovery_io_age.is_none_or(|io_age| io_age >= HARD_STALL_AFTER)
+        {
+            StageStallStatus::NoTerminalProgress
+        } else {
+            StageStallStatus::Healthy
+        };
+        let active_candidate_class = self
+            .current_source_kind
+            .clone()
+            .or_else(|| self.stage_candidate_class.clone());
+        let blocking_stage = if stall_status != StageStallStatus::Healthy {
+            self.stage.as_ref().map(|stage| stage.name.clone())
+        } else {
+            None
+        };
+        let blocking_object = if stall_status != StageStallStatus::Healthy {
+            self.current_object.clone()
+        } else {
+            None
+        };
         JobProgressSnapshot {
             operation_id: self.operation_id.clone(),
             job_type: self.job_type.clone(),
@@ -837,10 +1067,8 @@ impl TrackerState {
             stage_elapsed_ms: duration_ms(stage_elapsed),
             completed_stages: self.completed_stages.clone(),
             elapsed_ms: duration_ms(effective_now.saturating_sub(self.started_at)),
-            last_progress_age_ms: duration_ms(effective_now.saturating_sub(self.last_progress_at)),
-            last_recovery_io_age_ms: self
-                .last_recovery_io_at
-                .map(|at| duration_ms(effective_now.saturating_sub(at))),
+            last_progress_age_ms: duration_ms(last_progress_age),
+            last_recovery_io_age_ms: last_recovery_io_age.map(duration_ms),
             processed_items: self.processed_items,
             total_items: self.total_items,
             item_unit: self.item_unit.clone(),
@@ -872,6 +1100,15 @@ impl TrackerState {
             recovery_read_operations: self.recovery_read_operations,
             stage_logical_bytes_recovered: self.stage_logical_bytes_recovered,
             stage_recovery_read_operations: self.stage_recovery_read_operations,
+            rows_produced: self.rows_produced,
+            stage_rows_produced: self.stage_rows_produced,
+            bytes_read: self.bytes_read,
+            stage_bytes_read: self.stage_bytes_read,
+            last_terminal_progress_utc: self.last_terminal_progress_utc.clone(),
+            stall_status,
+            blocking_stage,
+            blocking_candidate_class: active_candidate_class,
+            blocking_object,
         }
     }
 
@@ -1005,6 +1242,7 @@ pub(crate) fn progress_advance(current_object: impl Into<String>) {
 pub(crate) fn progress_database_entry(current_object: impl Into<String>) {
     let current_object = current_object.into();
     with_active_progress(|tracker| {
+        tracker.record_rows_produced(1);
         let (auto_advance, has_stage) = {
             let state = tracker.shared.lock_state();
             (state.auto_advance_database_entries, state.stage.is_some())
@@ -1015,6 +1253,15 @@ pub(crate) fn progress_database_entry(current_object: impl Into<String>) {
             tracker.set_current_object(current_object);
         }
     });
+}
+
+pub(crate) fn progress_bytes_read(bytes: u64) {
+    with_active_progress(|tracker| tracker.record_bytes_read(bytes));
+}
+
+pub(crate) fn progress_candidate_class(candidate_class: impl Into<String>) {
+    let candidate_class = candidate_class.into();
+    with_active_progress(|tracker| tracker.set_candidate_class(candidate_class));
 }
 
 pub(crate) fn progress_advance_by(amount: u64, current_object: Option<String>) {
@@ -1612,5 +1859,108 @@ mod tests {
         tracker.record_recovery_io(u64::MAX, u64::MAX);
         assert_eq!(tracker.snapshot().logical_bytes_recovered, u64::MAX);
         assert_eq!(tracker.snapshot().recovery_read_operations, u64::MAX);
+    }
+
+    #[test]
+    fn queueing_candidates_does_not_advance_terminal_progress_or_timestamp() {
+        let clock = Arc::new(ManualProgressClock::new());
+        let tracker = JobProgressTracker::new_with_manual_clock("q-1", "analysis", clock.clone());
+        tracker.start_stage("Windows artifacts", 3, Some(5), "sources", None);
+        tracker.set_candidate_class("evtx_log");
+        tracker.record_queued_candidates(500);
+
+        let after_queue = tracker.snapshot();
+        assert_eq!(after_queue.total_items, Some(500));
+        assert_eq!(after_queue.processed_items, 0);
+        assert_eq!(after_queue.stage_outcome_counts.total(), 0);
+        assert_eq!(after_queue.last_terminal_progress_utc, None);
+
+        clock.advance_ms(2_000);
+        tracker.record_candidate_terminal_outcome(
+            ProgressTerminalOutcome::Completed,
+            Some("evtx_log"),
+            Some("Security.evtx".to_string()),
+        );
+        let after_terminal = tracker.snapshot();
+        assert_eq!(after_terminal.processed_items, 1);
+        assert_eq!(after_terminal.stage_outcome_counts.completed, 1);
+        assert!(after_terminal.last_terminal_progress_utc.is_some());
+        assert_eq!(after_terminal.last_progress_age_ms, 0);
+    }
+
+    #[test]
+    fn slow_valid_read_is_not_falsely_declared_stalled() {
+        let clock = Arc::new(ManualProgressClock::new());
+        let tracker =
+            JobProgressTracker::new_with_manual_clock("slow-io-1", "analysis", clock.clone());
+        tracker.start_stage("Windows Registry & SRUM", 2, Some(5), "hives", Some(4));
+        tracker.set_current_work(
+            JobProgressPhase::Recovering,
+            "registry_hive",
+            "/C/Windows/System32/config/SOFTWARE",
+        );
+
+        // Simulate 45s without finishing a huge hive, while bounded reads keep arriving every 10s.
+        for _ in 0..4 {
+            clock.advance_ms(10_000);
+            tracker.record_bytes_read(65_536);
+        }
+        clock.advance_ms(5_000);
+
+        let snap = tracker.snapshot();
+        assert_eq!(snap.last_progress_age_ms, 45_000);
+        assert_eq!(snap.last_recovery_io_age_ms, Some(5_000));
+        assert_eq!(snap.stage_bytes_read, 4 * 65_536);
+        assert_eq!(
+            snap.stall_status,
+            StageStallStatus::SlowValidRead,
+            "active bounded read I/O must never be falsely declared stalled"
+        );
+        assert_eq!(
+            snap.blocking_stage.as_deref(),
+            Some("Windows Registry & SRUM")
+        );
+        assert_eq!(
+            snap.blocking_candidate_class.as_deref(),
+            Some("registry_hive")
+        );
+        assert_eq!(
+            snap.blocking_object.as_deref(),
+            Some("/C/Windows/System32/config/SOFTWARE")
+        );
+    }
+
+    #[test]
+    fn no_terminal_progress_and_no_io_triggers_stall_with_exact_blocking_class() {
+        let clock = Arc::new(ManualProgressClock::new());
+        let tracker =
+            JobProgressTracker::new_with_manual_clock("stall-1", "analysis", clock.clone());
+        tracker.start_stage("Filesystem metadata inventory", 1, Some(5), "entries", None);
+        tracker.set_candidate_class("filesystem_entry");
+        tracker.set_current_object("/C/$MFT");
+
+        clock.advance_ms(31_000);
+        let stalled = tracker.snapshot();
+        assert_eq!(stalled.stall_status, StageStallStatus::NoTerminalProgress);
+        assert_eq!(
+            stalled.blocking_stage.as_deref(),
+            Some("Filesystem metadata inventory")
+        );
+        assert_eq!(
+            stalled.blocking_candidate_class.as_deref(),
+            Some("filesystem_entry")
+        );
+        assert_eq!(stalled.blocking_object.as_deref(), Some("/C/$MFT"));
+        assert_eq!(stalled.percentage, None);
+
+        // Once a terminal outcome completes, stall status clears back to Healthy.
+        tracker.record_candidate_terminal_outcome(
+            ProgressTerminalOutcome::Completed,
+            Some("filesystem_entry"),
+            Some("/C/Windows/notepad.exe".to_string()),
+        );
+        let recovered = tracker.snapshot();
+        assert_eq!(recovered.stall_status, StageStallStatus::Healthy);
+        assert_eq!(recovered.blocking_stage, None);
     }
 }

@@ -192,6 +192,21 @@ fn forensic_selection_text(state: &HexViewerState) -> Option<String> {
             "Decoded-media range: unavailable (not verified for this loaded extent)".to_string(),
         );
     }
+    // The partition start is a volume-level fact reported by the reader; it
+    // does not imply that the selected logical bytes sit at a derived
+    // physical address, so it is copied as its own line.
+    if let Some(partition_start) = state.partition_start_offset {
+        lines.push(format!(
+            "Partition start (decoded media): 0x{partition_start:X} ({partition_start} bytes)"
+        ));
+    }
+    if let Some(provenance) = state
+        .mapping_provenance
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        lines.push(format!("Provenance: {provenance}"));
+    }
     lines.push(format!("Hex: {}", selected_hex_text(state)?));
     Some(lines.join("\n"))
 }
@@ -222,6 +237,286 @@ pub enum HexViewerAction {
     NextPage,
     ToggleDataInterpreter,
     Close,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedString {
+    pub logical_offset: u64,
+    pub encoding: &'static str,
+    pub text: String,
+}
+
+/// Extract printable ASCII and UTF-16LE strings from only the bounded byte
+/// page already loaded for the examiner. No additional evidence read occurs.
+pub fn extract_bounded_strings(
+    bytes: &[u8],
+    page_logical_offset: u64,
+    minimum_chars: usize,
+) -> Vec<ExtractedString> {
+    let minimum_chars = minimum_chars.max(2);
+    let mut strings = Vec::new();
+
+    let mut start = None;
+    for (index, byte) in bytes.iter().copied().chain(std::iter::once(0)).enumerate() {
+        let printable = (0x20..=0x7e).contains(&byte) || matches!(byte, b'\t');
+        if printable {
+            start.get_or_insert(index);
+        } else if let Some(run_start) = start.take() {
+            if index.saturating_sub(run_start) >= minimum_chars {
+                strings.push(ExtractedString {
+                    logical_offset: page_logical_offset.saturating_add(run_start as u64),
+                    encoding: "ASCII",
+                    text: String::from_utf8_lossy(&bytes[run_start..index]).into_owned(),
+                });
+            }
+        }
+    }
+
+    for alignment in 0..=1 {
+        let mut run_start = None;
+        let mut decoded = String::new();
+        let mut index = alignment;
+        while index + 1 < bytes.len() {
+            let unit = u16::from_le_bytes([bytes[index], bytes[index + 1]]);
+            let printable = (0x20..=0x7e).contains(&unit);
+            if printable {
+                run_start.get_or_insert(index);
+                decoded.push(char::from_u32(unit as u32).unwrap_or('\u{fffd}'));
+            } else if let Some(start_index) = run_start.take() {
+                if decoded.chars().count() >= minimum_chars {
+                    strings.push(ExtractedString {
+                        logical_offset: page_logical_offset.saturating_add(start_index as u64),
+                        encoding: "UTF-16LE",
+                        text: std::mem::take(&mut decoded),
+                    });
+                } else {
+                    decoded.clear();
+                }
+            }
+            index += 2;
+        }
+        if let Some(start_index) = run_start {
+            if decoded.chars().count() >= minimum_chars {
+                strings.push(ExtractedString {
+                    logical_offset: page_logical_offset.saturating_add(start_index as u64),
+                    encoding: "UTF-16LE",
+                    text: decoded,
+                });
+            }
+        }
+    }
+
+    strings.sort_by(|left, right| {
+        left.logical_offset
+            .cmp(&right.logical_offset)
+            .then_with(|| left.encoding.cmp(right.encoding))
+    });
+    strings.dedup_by(|left, right| {
+        left.logical_offset == right.logical_offset
+            && left.encoding == right.encoding
+            && left.text == right.text
+    });
+    strings
+}
+
+pub fn bounded_text_preview(bytes: &[u8]) -> (&'static str, String) {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return (
+            "UTF-8 BOM",
+            String::from_utf8_lossy(&bytes[3..]).into_owned(),
+        );
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect::<Vec<_>>();
+        return ("UTF-16LE BOM", String::from_utf16_lossy(&units));
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect::<Vec<_>>();
+        return ("UTF-16BE BOM", String::from_utf16_lossy(&units));
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return ("UTF-8", text.to_string());
+    }
+    let text = bytes
+        .iter()
+        .map(|byte| match byte {
+            b'\n' => '\n',
+            b'\r' => '\r',
+            b'\t' => '\t',
+            0x20..=0x7e => char::from(*byte),
+            _ => '.',
+        })
+        .collect();
+    ("Printable ASCII fallback", text)
+}
+
+fn alternate_view_header(
+    ui: &mut egui::Ui,
+    state: &mut HexViewerState,
+    title: &str,
+) -> HexViewerAction {
+    let mut action = HexViewerAction::None;
+    ui.horizontal(|ui| {
+        ui.heading(title);
+        ui.label(format!("[{:?}]", state.source_namespace));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Close").clicked() {
+                action = HexViewerAction::Close;
+            }
+        });
+    });
+    ui.add(egui::Label::new(RichText::new(&state.logical_path).monospace()).truncate())
+        .on_hover_text(&state.logical_path);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Logical-file page:");
+        ui.monospace(format!(
+            "0x{:08X}-0x{:08X}",
+            state.current_offset,
+            state
+                .current_offset
+                .saturating_add(state.loaded_bytes.len() as u64)
+        ));
+        if let Some(offset) = state.mapped_filesystem_offset {
+            ui.separator();
+            ui.label("Filesystem volume:");
+            ui.monospace(format!("0x{offset:08X}"));
+        } else {
+            ui.separator();
+            ui.weak("Filesystem-volume mapping unavailable for this extent");
+        }
+        if let Some(offset) = state.mapped_decoded_media_offset {
+            ui.separator();
+            ui.label("Decoded media:");
+            ui.monospace(format!("0x{offset:08X}"));
+        }
+    });
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(
+                previous_page_offset(state).is_some(),
+                egui::Button::new("< Prev Page"),
+            )
+            .clicked()
+        {
+            action = HexViewerAction::PrevPage;
+        }
+        if ui
+            .add_enabled(
+                next_page_offset(state).is_some(),
+                egui::Button::new("Next Page >"),
+            )
+            .clicked()
+        {
+            action = HexViewerAction::NextPage;
+        }
+    });
+    action
+}
+
+pub fn show_text_preview(ui: &mut egui::Ui, state: &mut HexViewerState) -> HexViewerAction {
+    let action = alternate_view_header(ui, state, "Text Preview");
+    ui.separator();
+    if state.loading {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Loading bounded source bytes...");
+        });
+        return action;
+    }
+    if let Some(error) = &state.error {
+        ui.colored_label(Color32::LIGHT_RED, format!("Read Error: {error}"));
+        return action;
+    }
+    if state.loaded_bytes.is_empty() {
+        ui.weak("No bytes are available for this page.");
+        return action;
+    }
+    let (encoding, preview) = bounded_text_preview(&state.loaded_bytes);
+    ui.horizontal(|ui| {
+        ui.label(format!("Detected view: {encoding}"));
+        ui.separator();
+        ui.weak(format!("{} bounded bytes", state.loaded_bytes.len()));
+        if ui.button("Copy Preview").clicked() {
+            copy_selected(
+                ui.ctx(),
+                state,
+                Some(preview.clone()),
+                format!("{} preview characters copied.", preview.chars().count()),
+            );
+        }
+    });
+    if let Some(notice) = &state.copy_notice {
+        ui.label(notice);
+    }
+    egui::ScrollArea::both()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(preview).monospace())
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
+        });
+    action
+}
+
+pub fn show_strings(ui: &mut egui::Ui, state: &mut HexViewerState) -> HexViewerAction {
+    let action = alternate_view_header(ui, state, "Strings");
+    ui.separator();
+    if state.loading {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Loading bounded source bytes...");
+        });
+        return action;
+    }
+    if let Some(error) = &state.error {
+        ui.colored_label(Color32::LIGHT_RED, format!("Read Error: {error}"));
+        return action;
+    }
+    let strings = extract_bounded_strings(&state.loaded_bytes, state.current_offset, 4);
+    ui.label(format!(
+        "{} printable ASCII/UTF-16LE strings in this bounded page (minimum 4 characters)",
+        strings.len()
+    ));
+    egui::ScrollArea::both()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Grid::new("bounded_strings_grid")
+                .striped(true)
+                .num_columns(5)
+                .show(ui, |ui| {
+                    ui.strong("File offset");
+                    ui.strong("Filesystem offset");
+                    ui.strong("Media offset");
+                    ui.strong("Encoding");
+                    ui.strong("String");
+                    ui.end_row();
+                    for item in strings {
+                        let relative = item.logical_offset.saturating_sub(state.current_offset);
+                        ui.monospace(format!("0x{:08X}", item.logical_offset));
+                        if let Some(base) = state.mapped_filesystem_offset {
+                            ui.monospace(format!("0x{:08X}", base.saturating_add(relative)));
+                        } else {
+                            ui.weak("unavailable");
+                        }
+                        if let Some(base) = state.mapped_decoded_media_offset {
+                            ui.monospace(format!("0x{:08X}", base.saturating_add(relative)));
+                        } else {
+                            ui.weak("unavailable");
+                        }
+                        ui.label(item.encoding);
+                        ui.monospace(item.text);
+                        ui.end_row();
+                    }
+                });
+        });
+    action
 }
 
 pub fn show(
@@ -744,6 +1039,34 @@ mod tests {
         let copied = forensic_selection_text(&state).expect("forensic copy");
         assert!(copied.contains("Filesystem-volume range: unavailable"));
         assert!(copied.contains("Decoded-media range: unavailable"));
+        assert!(!copied.contains("Partition start"));
+    }
+
+    #[test]
+    fn btrfs_logical_copy_keeps_partition_start_and_provenance_without_physical_offsets() {
+        let state = HexViewerState {
+            active: true,
+            logical_path: "/incident-note.txt".to_string(),
+            current_offset: 0,
+            loaded_bytes: b"KDFT".to_vec(),
+            selected_byte_offset: Some(0),
+            selected_byte_length: Some(4),
+            partition_start_offset: Some(0x10_0000),
+            mapping_provenance: Some(
+                "Live Btrfs file: /incident-note.txt (logical file bytes)".to_string(),
+            ),
+            ..Default::default()
+        };
+
+        let copied = forensic_selection_text(&state).expect("forensic copy");
+        assert!(copied.contains("Source: /incident-note.txt"));
+        assert!(copied.contains("Length: 4 bytes (0x4)"));
+        assert!(copied.contains("Logical-file range: 0x0-0x3 (inclusive)"));
+        assert!(copied.contains("Filesystem-volume range: unavailable"));
+        assert!(copied.contains("Decoded-media range: unavailable"));
+        assert!(copied.contains("Partition start (decoded media): 0x100000 (1048576 bytes)"));
+        assert!(copied.contains("Provenance: Live Btrfs file: /incident-note.txt"));
+        assert!(copied.contains("Hex: 4B 44 46 54"));
     }
 
     #[test]
@@ -779,5 +1102,29 @@ mod tests {
             byte_offset_from_horizontal_position(rect, 260.0, 32, 16),
             Some(47)
         );
+    }
+
+    #[test]
+    fn bounded_strings_report_exact_logical_offsets_and_encodings() {
+        let mut bytes = b"\x00HELLO\x00\x00".to_vec();
+        bytes.extend_from_slice(&[b'W', 0, b'O', 0, b'R', 0, b'L', 0, b'D', 0, 0, 0]);
+        let strings = extract_bounded_strings(&bytes, 0x200, 4);
+        assert!(strings.iter().any(|item| {
+            item.logical_offset == 0x201 && item.encoding == "ASCII" && item.text == "HELLO"
+        }));
+        assert!(strings.iter().any(|item| {
+            item.logical_offset == 0x208 && item.encoding == "UTF-16LE" && item.text == "WORLD"
+        }));
+    }
+
+    #[test]
+    fn text_preview_honors_utf8_and_utf16_byte_order_marks() {
+        let (encoding, text) = bounded_text_preview(b"\xEF\xBB\xBFhello");
+        assert_eq!(encoding, "UTF-8 BOM");
+        assert_eq!(text, "hello");
+
+        let (encoding, text) = bounded_text_preview(&[0xFF, 0xFE, b'O', 0, b'K', 0]);
+        assert_eq!(encoding, "UTF-16LE BOM");
+        assert_eq!(text, "OK");
     }
 }

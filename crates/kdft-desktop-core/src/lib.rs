@@ -13,7 +13,10 @@ pub mod artifacts;
 mod bookmarks;
 pub mod browse;
 pub mod bytes;
+pub mod collected_triage_export;
 pub mod evtx;
+pub mod linux_cloud;
+pub mod performance_export;
 pub mod processing;
 mod protocol;
 mod read_model;
@@ -52,12 +55,22 @@ pub use bytes::{
     FolderExportReport, HashCalculationReport, IntegrityTerminalState, NativeByteService,
     RecursiveHashReport, DEFAULT_BYTE_READ_LENGTH, MAX_BOUNDED_BYTE_READ,
 };
+pub use collected_triage_export::{
+    CollectedTriageCsvBundleExport, NativeCollectedTriageExportService,
+};
 pub use evtx::{
     EvtxCsvExport, EvtxCsvExportOptions, EvtxCsvExportProgress, NativeEvtxExportService,
 };
 pub use kdft_case::{
     detect_acquisition_segments, normalized_timezone, AcquisitionSegmentSet, BookmarkType,
     LiveTraversalCheckpoint,
+};
+pub use linux_cloud::{
+    LinuxCloudCsvExport, LinuxCloudCsvExportOptions, NativeLinuxCloudExportService,
+};
+pub use performance_export::{
+    JobPerformanceSummary, NativePerformanceExportService, PerformanceExportResult,
+    StagePerformanceSummary, PERFORMANCE_SUMMARY_SCHEMA,
 };
 pub use registry::{NativeRegistryExportService, RegistryCsvExport, RegistryCsvExportOptions};
 
@@ -91,5 +104,6 @@ pub use processing::{
 pub use kdft_case::VolumeTarget;
 
 pub use kdft_case::progress::{
-    JobProgressPhase, JobProgressSnapshot, JobProgressState, JobProgressTracker, ProgressObserver,
+    JobProgressPhase, JobProgressSnapshot, JobProgressState, JobProgressTracker,
+    ManualProgressClock, ProgressObserver, ProgressTerminalOutcome, StageStallStatus,
 };

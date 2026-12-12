@@ -64,6 +64,7 @@ pub enum NativeEvidenceKind {
     Auto,
     File,
     Folder,
+    CollectedTriage,
     Image,
 }
 
@@ -73,6 +74,7 @@ impl From<NativeEvidenceKind> for EvidenceKind {
             NativeEvidenceKind::Auto => Self::Auto,
             NativeEvidenceKind::File => Self::File,
             NativeEvidenceKind::Folder => Self::Folder,
+            NativeEvidenceKind::CollectedTriage => Self::CollectedTriage,
             NativeEvidenceKind::Image => Self::Image,
         }
     }
@@ -167,6 +169,8 @@ pub struct NativeProcessingProfile {
     pub capture_content: bool,
     pub parse_emails: bool,
     pub parse_browsers: bool,
+    #[serde(default)]
+    pub targeted_triage: bool,
 }
 
 impl Default for NativeProcessingProfile {
@@ -175,6 +179,7 @@ impl Default for NativeProcessingProfile {
             capture_content: true,
             parse_emails: true,
             parse_browsers: true,
+            targeted_triage: false,
         }
     }
 }
@@ -185,6 +190,7 @@ impl From<NativeProcessingProfile> for ProcessingProfile {
             capture_content: value.capture_content,
             parse_emails: value.parse_emails,
             parse_browsers: value.parse_browsers,
+            targeted_triage: value.targeted_triage,
         }
     }
 }
@@ -1228,6 +1234,7 @@ mod tests {
                     capture_content: false,
                     parse_emails: false,
                     parse_browsers: false,
+                    targeted_triage: false,
                 },
             },
             &tracker,
@@ -1296,6 +1303,7 @@ mod tests {
                     capture_content: false,
                     parse_emails: false,
                     parse_browsers: false,
+                    targeted_triage: false,
                 },
             },
             &tracker,
