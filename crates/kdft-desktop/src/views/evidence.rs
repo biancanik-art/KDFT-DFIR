@@ -6,7 +6,9 @@
 //! BitLocker unlock triggers, and prominent "Analyze Evidence" execution.
 
 use eframe::egui::{self, Color32, RichText};
-use kdft_desktop_core::{unlock::BITLOCKER_LOCKED_FILESYSTEM, EvidencePage, EvidenceVolume};
+use kdft_desktop_core::{
+    unlock::BITLOCKER_LOCKED_FILESYSTEM, EvidencePage, EvidenceVolume, EvidenceVolumeRole,
+};
 
 pub enum EvidenceViewAction {
     None,
@@ -15,7 +17,16 @@ pub enum EvidenceViewAction {
     SelectEvidence(i64),
     AnalyzeEvidence(i64),
     BrowseEvidence(i64),
+    BrowseVolume {
+        evidence_id: i64,
+        volume_position: usize,
+    },
     ViewRawBytes(i64),
+    ViewVolumeRawBytes {
+        evidence_id: i64,
+        volume_position: usize,
+        absolute_start_offset: u64,
+    },
     VerifyIntegrity(i64),
     CancelIntegrity,
     UnlockVolume {
@@ -263,19 +274,27 @@ pub fn show(
                     } else {
                         egui::Grid::new("volumes_table_grid")
                             .striped(true)
-                            .num_columns(5)
+                            .num_columns(6)
                             .spacing([16.0, 6.0])
                             .show(ui, |ui| {
                                 ui.strong("Vol #");
+                                ui.strong("Role");
                                 ui.strong("Label");
                                 ui.strong("Filesystem");
                                 ui.strong("Length");
-                                ui.strong("Action / Security");
+                                ui.strong("Actions / Security");
                                 ui.end_row();
 
-                                for vol in volumes {
+                                for (volume_position, vol) in volumes.iter().enumerate() {
                                     ui.label(format!("#{}", vol.index));
-                                    ui.label(&vol.name);
+                                    ui.label(volume_role_label(vol.role.clone()));
+                                    let name = match vol.role {
+                                        EvidenceVolumeRole::LvmLogicalVolume => {
+                                            format!("↳ {}", vol.name)
+                                        }
+                                        _ => vol.name.clone(),
+                                    };
+                                    ui.label(name);
 
                                     let is_bitlocker = vol.is_bitlocker
                                         || vol.filesystem == BITLOCKER_LOCKED_FILESYSTEM
@@ -291,20 +310,56 @@ pub fn show(
 
                                     ui.monospace(format_bytes(Some(vol.size_bytes as i64)));
 
-                                    if is_bitlocker {
+                                    ui.horizontal(|ui| {
+                                        if is_bitlocker {
+                                            if ui
+                                                .button(RichText::new("🔑 Unlock...").strong())
+                                                .clicked()
+                                            {
+                                                action = EvidenceViewAction::UnlockVolume {
+                                                    evidence_id: item.id,
+                                                    volume_index: vol.index,
+                                                    volume_label: vol.name.clone(),
+                                                };
+                                            }
+                                        } else {
+                                            ui.weak("Clear");
+                                        }
+
                                         if ui
-                                            .button(RichText::new("🔑 Unlock...").strong())
+                                            .add_enabled(vol.browsable, egui::Button::new("Browse"))
+                                            .on_disabled_hover_text(
+                                                "No supported filesystem browser is available for this volume.",
+                                            )
                                             .clicked()
                                         {
-                                            action = EvidenceViewAction::UnlockVolume {
+                                            action = EvidenceViewAction::BrowseVolume {
                                                 evidence_id: item.id,
-                                                volume_index: vol.index,
-                                                volume_label: vol.name.clone(),
+                                                volume_position,
                                             };
                                         }
-                                    } else {
-                                        ui.weak("Unlocked / Clear");
-                                    }
+
+                                        if volume_raw_hex_available(vol.role.clone()) {
+                                            if ui
+                                                .button("View Hex")
+                                                .on_hover_text(format!(
+                                                    "Open raw media at absolute offset 0x{:X}",
+                                                    vol.start_offset
+                                                ))
+                                                .clicked()
+                                            {
+                                                action = EvidenceViewAction::ViewVolumeRawBytes {
+                                                    evidence_id: item.id,
+                                                    volume_position,
+                                                    absolute_start_offset: vol.start_offset,
+                                                };
+                                            }
+                                        } else if vol.role == EvidenceVolumeRole::LvmLogicalVolume {
+                                            ui.weak("LV physical map unavailable").on_hover_text(
+                                                "This logical volume is browsable, but an exact physical-media extent map has not been proven. Raw hex is therefore not fabricated.",
+                                            );
+                                        }
+                                    });
                                     ui.end_row();
                                 }
                             });
@@ -315,6 +370,22 @@ pub fn show(
     });
 
     action
+}
+
+fn volume_role_label(role: EvidenceVolumeRole) -> &'static str {
+    match role {
+        EvidenceVolumeRole::PhysicalPartition => "Physical partition",
+        EvidenceVolumeRole::LvmPhysicalVolume => "LVM2 container (PV)",
+        EvidenceVolumeRole::LvmLogicalVolume => "LVM logical volume",
+        EvidenceVolumeRole::StandaloneEvidence => "Standalone evidence",
+    }
+}
+
+fn volume_raw_hex_available(role: EvidenceVolumeRole) -> bool {
+    matches!(
+        role,
+        EvidenceVolumeRole::PhysicalPartition | EvidenceVolumeRole::LvmPhysicalVolume
+    )
 }
 
 fn format_bytes(bytes: Option<i64>) -> String {
@@ -338,5 +409,29 @@ fn format_bytes(bytes: Option<i64>) -> String {
             }
         }
         _ => "Unknown".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{volume_raw_hex_available, volume_role_label};
+    use kdft_desktop_core::EvidenceVolumeRole;
+
+    #[test]
+    fn lvm_roles_are_explained_without_claiming_a_physical_lv_mapping() {
+        assert_eq!(
+            volume_role_label(EvidenceVolumeRole::LvmPhysicalVolume),
+            "LVM2 container (PV)"
+        );
+        assert_eq!(
+            volume_role_label(EvidenceVolumeRole::LvmLogicalVolume),
+            "LVM logical volume"
+        );
+        assert!(volume_raw_hex_available(
+            EvidenceVolumeRole::LvmPhysicalVolume
+        ));
+        assert!(!volume_raw_hex_available(
+            EvidenceVolumeRole::LvmLogicalVolume
+        ));
     }
 }

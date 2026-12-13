@@ -44,9 +44,9 @@ pub use bookmarks::{
     MAX_ITEM_DETAIL_REF_BYTES,
 };
 pub use browse::{
-    BrowseDirectoryPage, BrowseEntry, BrowseHistoryEntry, EvidenceVolume, NativeBrowseService,
-    VolumeAccessState, VolumeIdentity, BITLOCKER_LOCKED_MSG, DEFAULT_DIRECTORY_PAGE_SIZE,
-    MAX_DIRECTORY_PAGE_SIZE,
+    BrowseDirectoryPage, BrowseEntry, BrowseHistoryEntry, EvidenceVolume, EvidenceVolumeRole,
+    NativeBrowseService, VolumeAccessState, VolumeIdentity, BITLOCKER_LOCKED_MSG,
+    DEFAULT_DIRECTORY_PAGE_SIZE, MAX_DIRECTORY_PAGE_SIZE,
 };
 pub use bytes::{
     detect_companion_expected_sha256, parse_expected_sha256_from_text, BoundedByteRequest,

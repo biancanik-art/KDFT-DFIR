@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const CSV_SCHEMA: &str = "kdft.linux-aws.normalized.v1";
+const CSV_SCHEMA: &str = "kdft.linux-aws.normalized.v2";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LinuxCloudCsvExportOptions {
@@ -25,6 +25,8 @@ pub struct LinuxCloudCsvExport {
     pub rows_exported: u64,
     pub linux_rows: u64,
     pub aws_rows: u64,
+    #[serde(default)]
+    pub diagnostic_rows: u64,
     pub exported_at_utc: String,
     pub schema: String,
 }
@@ -62,6 +64,7 @@ impl NativeLinuxCloudExportService {
         let mut count = 0_u64;
         let mut linux = 0_u64;
         let mut aws = 0_u64;
+        let mut diagnostic = 0_u64;
         while let Some(row) = rows.next()? {
             let entry_id: i64 = row.get(0)?;
             let evidence_id: i64 = row.get(1)?;
@@ -75,7 +78,12 @@ impl NativeLinuxCloudExportService {
                 .cloned()
                 .unwrap_or(Value::Null);
             let family = string(&metadata, "linux_cloud_family");
-            if family == "linux" {
+            let artifact_kind = string(&metadata, "artifact_kind");
+            let is_diagnostic = artifact_kind == "linux_unsupported_source"
+                || metadata.get("diagnostic_only").and_then(Value::as_bool) == Some(true);
+            if is_diagnostic {
+                diagnostic += 1;
+            } else if family == "linux" {
                 linux += 1;
             } else if family == "aws" {
                 aws += 1;
@@ -108,21 +116,39 @@ impl NativeLinuxCloudExportService {
                 .unwrap_or_default();
             let cells = vec![
                 string(&metadata, "artifact_time_utc"),
+                cell("raw_timestamp"),
                 string(&metadata, "artifact_kind"),
                 name,
                 string(&metadata, "category_main"),
                 string(&metadata, "category_sub"),
                 family,
                 string(&metadata, "source_path_exact"),
+                cell("hostname"),
+                cell("facility"),
+                cell("severity"),
+                cell("program"),
+                cell("pid"),
                 cell("username"),
                 cell("uid"),
+                cell("auid"),
+                cell("session"),
                 cell("gid"),
                 cell("home"),
                 cell("shell"),
                 cell("group_name"),
                 cell("members"),
+                cell("executable"),
+                cell("command"),
+                cell("action"),
+                cell("result"),
+                cell("package"),
+                cell("version"),
+                cell("architecture"),
+                cell("repository"),
                 cell("source_log"),
                 cell("line_number"),
+                cell("record_number"),
+                cell("unsupported_reason"),
                 cell("message"),
                 cell("event_source"),
                 cell("event_name"),
@@ -131,12 +157,10 @@ impl NativeLinuxCloudExportService {
                 cell("identity_arn"),
                 cell("error_code"),
                 cell("finding_type"),
-                cell("severity"),
-                cell("srcaddr"),
-                cell("dstaddr"),
+                first_non_empty(&[cell("src_address"), cell("srcaddr")]),
+                first_non_empty(&[cell("dst_address"), cell("dstaddr")]),
                 cell("srcport"),
                 cell("dstport"),
-                cell("action"),
                 cell("profile"),
                 cell("region"),
                 secret_summary,
@@ -156,11 +180,12 @@ impl NativeLinuxCloudExportService {
         let exported_at_utc = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
         let manifest = serde_json::json!({
             "schema":CSV_SCHEMA,"exported_at_utc":exported_at_utc,"case_path":case_path.display().to_string(),
-            "evidence_id":options.evidence_id,"rows_exported":count,"linux_rows":linux,"aws_rows":aws,
+            "evidence_id":options.evidence_id,"rows_exported":count,"linux_rows":linux,"aws_rows":aws,"diagnostic_rows":diagnostic,
             "limitations":[
                 "Only persisted native normalized rows are exported; source completeness depends on processor coverage.",
                 "AWS credential values are never exported. Field name, byte length, and SHA-256 are retained as a value-withheld summary.",
-                "Traditional syslog timestamps without a year/timezone remain raw fields rather than fabricated UTC times."
+                "Traditional syslog and local package timestamps without a proven year and timezone remain in raw_timestamp with an empty timestamp_utc.",
+                "Binary Linux wtmp/btmp/lastlog tables and systemd .journal files are recorded as linux_unsupported_source diagnostics rather than fabricated login/log records."
             ]
         });
         let mut manifest_output = AtomicOutput::create(&manifest_path)?;
@@ -174,29 +199,48 @@ impl NativeLinuxCloudExportService {
             rows_exported: count,
             linux_rows: linux,
             aws_rows: aws,
+            diagnostic_rows: diagnostic,
             exported_at_utc,
             schema: CSV_SCHEMA.to_string(),
         })
     }
 }
 
-const HEADERS: [&str; 39] = [
+const HEADERS: [&str; 55] = [
     "timestamp_utc",
+    "raw_timestamp",
     "artifact_type",
     "name",
     "category",
     "subcategory",
     "family",
     "source_path",
+    "hostname",
+    "facility",
+    "severity",
+    "program",
+    "pid",
     "username",
     "uid",
+    "auid",
+    "session",
     "gid",
     "home",
     "shell",
     "group_name",
     "members",
+    "executable",
+    "command",
+    "action",
+    "result",
+    "package",
+    "version",
+    "architecture",
+    "repository",
     "source_log",
     "line_number",
+    "record_number",
+    "unsupported_reason",
     "message",
     "event_source",
     "event_name",
@@ -205,12 +249,10 @@ const HEADERS: [&str; 39] = [
     "identity_arn",
     "error_code",
     "finding_type",
-    "severity",
     "src_address",
     "dst_address",
     "src_port",
     "dst_port",
-    "action",
     "profile",
     "profile_region",
     "withheld_secret_fields",
@@ -221,6 +263,14 @@ const HEADERS: [&str; 39] = [
     "entry_id",
     "logical_path",
 ];
+
+fn first_non_empty(values: &[String]) -> String {
+    values
+        .iter()
+        .find(|v| !v.is_empty())
+        .cloned()
+        .unwrap_or_default()
+}
 
 fn string(value: &Value, key: &str) -> String {
     value
@@ -303,15 +353,74 @@ mod tests {
         .unwrap();
         let linux = serde_json::json!({
             "artifact_kind":"linux_account","linux_cloud_derived":true,
-            "linux_cloud_processor":"kdft-linux-aws-artifacts-v1","linux_cloud_family":"linux",
+            "linux_cloud_processor":"kdft-linux-aws-artifacts-v2","linux_cloud_family":"linux",
             "source_entry_id":10,"source_path_exact":"/etc/passwd",
             "category_main":"Linux Artifacts","category_sub":"Accounts and Groups",
             "artifact_time_utc":null,
             "normalized_fields":{"username":"alice","uid":"1000","gid":"1000","home":"/home/alice","shell":"/bin/bash"}
         });
+        let linux_audit = serde_json::json!({
+            "artifact_kind":"linux_audit_event","linux_cloud_derived":true,
+            "linux_cloud_processor":"kdft-linux-aws-artifacts-v2","linux_cloud_family":"linux",
+            "source_entry_id":12,"source_path_exact":"/var/log/audit/audit.log",
+            "category_main":"Linux Artifacts","category_sub":"Audit Logs",
+            "artifact_time_utc":"2026-04-01T10:15:22.123Z",
+            "normalized_fields":{
+                "raw_timestamp":"audit(1775038522.123:42)",
+                "hostname":"suse-app01",
+                "program":"sudo",
+                "pid":"4401",
+                "username":"alice",
+                "uid":"1000",
+                "auid":"1000",
+                "session":"7",
+                "executable":"/usr/bin/sudo",
+                "command":"/usr/bin/id \"quoted\"",
+                "action":"EXECVE",
+                "result":"success",
+                "source_log":"audit.log",
+                "line_number":1,
+                "record_number":"42",
+                "src_address":"10.1.2.3",
+                "message":"type=EXECVE msg=audit(1775038522.123:42)"
+            }
+        });
+        let linux_zypp = serde_json::json!({
+            "artifact_kind":"linux_package_event","linux_cloud_derived":true,
+            "linux_cloud_processor":"kdft-linux-aws-artifacts-v2","linux_cloud_family":"linux",
+            "source_entry_id":13,"source_path_exact":"/var/log/zypp/history",
+            "category_main":"Linux Artifacts","category_sub":"Package History",
+            "artifact_time_utc":null,
+            "normalized_fields":{
+                "raw_timestamp":"2026-04-01 09:10:15",
+                "action":"install",
+                "program":"zypp",
+                "package":"curl",
+                "version":"8.6.0-1.1",
+                "architecture":"x86_64",
+                "repository":"oss-update",
+                "username":"root",
+                "hostname":"suse-app01",
+                "source_log":"history",
+                "line_number":2
+            }
+        });
+        let linux_unsupported = serde_json::json!({
+            "artifact_kind":"linux_unsupported_source","linux_cloud_derived":true,
+            "linux_cloud_processor":"kdft-linux-aws-artifacts-v2","linux_cloud_family":"linux",
+            "source_entry_id":14,"source_path_exact":"/var/log/wtmp",
+            "category_main":"Linux Artifacts","category_sub":"Unsupported Binary Logs",
+            "artifact_time_utc":null,
+            "normalized_fields":{
+                "source_log":"wtmp",
+                "action":"unsupported_binary_source",
+                "result":"unsupported",
+                "unsupported_reason":"Detected binary Linux utmp/wtmp/btmp login log."
+            }
+        });
         let aws = serde_json::json!({
             "artifact_kind":"aws_profile","linux_cloud_derived":true,
-            "linux_cloud_processor":"kdft-linux-aws-artifacts-v1","linux_cloud_family":"aws",
+            "linux_cloud_processor":"kdft-linux-aws-artifacts-v2","linux_cloud_family":"aws",
             "source_entry_id":11,"source_path_exact":"/home/alice/.aws/credentials",
             "category_main":"AWS Cloud Artifacts","category_sub":"AWS Profiles",
             "artifact_time_utc":null,
@@ -322,6 +431,21 @@ mod tests {
         });
         for (path, name, metadata) in [
             ("/Parsed Artifacts/Linux/10/00000001.record", "alice", linux),
+            (
+                "/Parsed Artifacts/Linux/12/00000001.record",
+                "EXECVE (alice)",
+                linux_audit,
+            ),
+            (
+                "/Parsed Artifacts/Linux/13/00000001.record",
+                "install curl (8.6.0-1.1)",
+                linux_zypp,
+            ),
+            (
+                "/Parsed Artifacts/Linux/14/00000001.record",
+                "Unsupported binary source: wtmp",
+                linux_unsupported,
+            ),
             ("/Parsed Artifacts/AWS/11/00000001.record", "default", aws),
         ] {
             conn.execute(
@@ -340,9 +464,11 @@ mod tests {
             &LinuxCloudCsvExportOptions::default(),
         )
         .unwrap();
-        assert_eq!(export.rows_exported, 2);
-        assert_eq!(export.linux_rows, 1);
+        assert_eq!(export.rows_exported, 5);
+        assert_eq!(export.linux_rows, 3);
         assert_eq!(export.aws_rows, 1);
+        assert_eq!(export.diagnostic_rows, 1);
+        assert_eq!(export.schema, "kdft.linux-aws.normalized.v2");
         let bytes = fs::read(&destination).unwrap();
         assert!(bytes.starts_with(b"\xEF\xBB\xBF"));
         let csv = String::from_utf8_lossy(&bytes);
@@ -350,14 +476,31 @@ mod tests {
             csv.lines().next().unwrap().matches(',').count(),
             HEADERS.len() - 1
         );
-        assert!(csv.contains("alice"));
+        assert!(csv.contains("raw_timestamp"));
+        assert!(csv.contains("audit(1775038522.123:42)"));
+        assert!(csv.contains("2026-04-01T10:15:22.123Z"));
+        assert!(csv.contains("suse-app01"));
+        assert!(csv.contains("oss-update"));
+        assert!(csv.contains("8.6.0-1.1"));
+        assert!(csv.contains("x86_64"));
+        assert!(csv.contains("Detected binary Linux utmp/wtmp/btmp login log."));
+        assert!(csv.contains("/usr/bin/id \"\"quoted\"\""));
         assert!(csv.contains("aws_access_key_id:withheld,len=20,sha256=abc123"));
         assert!(!csv.contains("DO_NOT_EXPORT_SECRET"));
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(&export.manifest_path).unwrap()).unwrap();
-        assert_eq!(manifest["schema"], "kdft.linux-aws.normalized.v1");
-        assert_eq!(manifest["rows_exported"], 2);
-        assert_eq!(HEADERS.len(), 39);
+        let manifest_text = fs::read_to_string(&export.manifest_path).unwrap();
+        assert!(!manifest_text.contains("DO_NOT_EXPORT_SECRET"));
+        let manifest: serde_json::Value = serde_json::from_str(&manifest_text).unwrap();
+        assert_eq!(manifest["schema"], "kdft.linux-aws.normalized.v2");
+        assert_eq!(manifest["rows_exported"], 5);
+        assert_eq!(manifest["linux_rows"], 3);
+        assert_eq!(manifest["aws_rows"], 1);
+        assert_eq!(manifest["diagnostic_rows"], 1);
+        assert!(manifest["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("wtmp/btmp/lastlog")));
+        assert_eq!(HEADERS.len(), 55);
 
         fs::remove_dir_all(temp).unwrap();
     }

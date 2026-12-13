@@ -793,6 +793,43 @@ fn targeted_triage_path_decision(path: &str, is_directory: bool) -> TriagePathDe
     }
 }
 
+fn targeted_triage_path_decision_for_lvm(
+    path: &str,
+    is_directory: bool,
+    lvm: Option<&LiveLvmInfo>,
+) -> TriagePathDecision {
+    let base = targeted_triage_path_decision(path, is_directory);
+    if base != TriagePathDecision::Skip {
+        return base;
+    }
+    let Some(lvm) = lvm else {
+        return base;
+    };
+    let lv = lvm.logical_volume_name.to_ascii_lowercase();
+    let trimmed = path.trim_start_matches('/');
+    if matches!(lv.as_str(), "home" | "homelv" | "lv_home" | "home_lv")
+        || lv.ends_with("-home")
+        || lv.ends_with("_home")
+    {
+        return targeted_triage_path_decision(&format!("home/{trimmed}"), is_directory);
+    }
+    if matches!(lv.as_str(), "var" | "varlv" | "lv_var" | "var_lv")
+        || lv.ends_with("-var")
+        || lv.ends_with("_var")
+    {
+        return targeted_triage_path_decision(&format!("var/{trimmed}"), is_directory);
+    }
+    if matches!(
+        lv.as_str(),
+        "log" | "loglv" | "varlog" | "var_log" | "lv_log" | "log_lv"
+    ) || lv.ends_with("-log")
+        || lv.ends_with("_log")
+    {
+        return targeted_triage_path_decision(&format!("var/log/{trimmed}"), is_directory);
+    }
+    base
+}
+
 #[cfg(test)]
 mod targeted_triage_path_tests {
     use super::{targeted_triage_path_decision, TriagePathDecision};
@@ -18246,7 +18283,7 @@ fn read_filesystem_entry_bytes_in_session_inner(
     if let Some(bytes) = read_image_physical_extent_bytes(&entry, options.offset, length)? {
         return Ok(bytes);
     };
-    if let Some(bytes) = read_image_ext_entry_bytes(&entry, options.offset, length)? {
+    if let Some(bytes) = read_image_ext_entry_bytes(session, &entry, options.offset, length)? {
         return Ok(bytes);
     };
     if let Some(bytes) = read_image_btrfs_entry_bytes(&entry, options.offset, length)? {
@@ -18530,6 +18567,12 @@ pub fn filesystem_entry_disk_location(
     }
 
     if entry.metadata_json["filesystem_parser"].as_str() == Some("ext4") {
+        if entry.metadata_json.get("lvm").is_some_and(|v| !v.is_null()) {
+            return Ok(unavailable_entry_disk_location(
+                &entry,
+                "EXT logical file bytes inside an LVM2 logical volume are reconstructable, but physical/decoded-media offsets are unavailable unless exact LVM2 extent mapping is proven",
+            ));
+        }
         let Some(partition_start) = entry.metadata_json["partition_start_offset"].as_u64() else {
             return Ok(unavailable_entry_disk_location(
                 &entry,
@@ -22713,11 +22756,27 @@ pub(crate) struct EvidenceReadSession {
     case_id: i64,
     cached_image: Option<CachedEvidenceImage>,
     cached_bitlocker: Option<CachedDecryptedBitLockerVolume>,
+    cached_ext4: Option<CachedExt4Filesystem>,
     bypass_shared_ewf_cache: bool,
     pub(crate) bytes_read_total: u64,
     pub(crate) read_operations_total: u64,
     #[allow(dead_code)]
     pub(crate) session_opens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedExt4Key {
+    source_path: String,
+    partition_start: Option<u64>,
+    partition_size: u64,
+    lvm_parent_start: Option<u64>,
+    lvm_parent_size: Option<u64>,
+    lvm_lv_id: Option<String>,
+}
+
+struct CachedExt4Filesystem {
+    key: CachedExt4Key,
+    filesystem: ext4::SuperBlock<Ext4ImageReader>,
 }
 
 struct CachedEvidenceImage {
@@ -22747,6 +22806,7 @@ impl EvidenceReadSession {
             case_id,
             cached_image: None,
             cached_bitlocker: None,
+            cached_ext4: None,
             bypass_shared_ewf_cache: false,
             bytes_read_total: 0,
             read_operations_total: 0,
@@ -22777,6 +22837,7 @@ impl EvidenceReadSession {
             case_id,
             cached_image: None,
             cached_bitlocker: None,
+            cached_ext4: None,
             bypass_shared_ewf_cache: false,
             bytes_read_total: 0,
             read_operations_total: 0,
@@ -27153,13 +27214,13 @@ struct EntryCategory {
 /// Version stamp written into every entry's `category_source`. Public so the
 /// UI can detect entries categorized by an older classifier and offer the
 /// DB-only category refresh only when it would actually change something.
-pub const ENTRY_CATEGORY_CLASSIFIER_VERSION: &str = "evidence_path_rules_v7";
+pub const ENTRY_CATEGORY_CLASSIFIER_VERSION: &str = "evidence_path_rules_v8";
 const RECATEGORIZE_BATCH_SIZE: i64 = 1_000;
 const NON_ARTIFACT_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "ico", "bmp", "svg", "webp", "tif", "tiff", "dll", "exe", "sys",
     "drv", "ocx", "cpl", "scr", "mui", "rll", "mun", "cat", "inf", "ini", "manifest", "xsd", "xsl",
     "xslt", "cs", "c", "cpp", "h", "hpp", "rc", "resx", "vb", "ts", "js", "map", "ttf", "otf",
-    "woff", "woff2", "eot", "lib", "obj", "winmd",
+    "woff", "woff2", "eot", "lib", "obj", "winmd", "pm",
 ];
 
 fn categorized_metadata_json(
@@ -28118,6 +28179,20 @@ fn classify_entry(
         );
     }
 
+    // Installed manual pages are documentation, not browser evidence. This
+    // guard is intentionally path-bounded because names such as
+    // HTTP::Cookies::Netscape occur in language/API documentation and would
+    // otherwise satisfy the conservative browser-context word list.
+    if is_installed_documentation_path(&normalized_path) {
+        return category(
+            "Operating System",
+            "System files",
+            "Installed software documentation or manual page",
+            "high",
+            &["os", "documentation", "manual"],
+        );
+    }
+
     let keyword_heuristics_allowed = !ext_in(ext.as_deref(), NON_ARTIFACT_EXTS);
 
     if keyword_heuristics_allowed
@@ -28460,8 +28535,8 @@ fn classify_entry(
     if ext_in(
         ext.as_deref(),
         &[
-            "py", "rs", "go", "java", "cs", "cpp", "c", "h", "hpp", "php", "rb", "swift", "kt",
-            "ts", "tsx", "jsx", "vue",
+            "py", "rs", "go", "java", "cs", "cpp", "c", "h", "hpp", "php", "pm", "rb", "swift",
+            "kt", "ts", "tsx", "jsx", "vue",
         ],
     ) {
         return category(
@@ -29014,6 +29089,27 @@ fn is_system_root_path(normalized_path: &str) -> bool {
         (Some(_), None) => true,
         _ => false,
     }
+}
+
+fn is_installed_documentation_path(normalized_path: &str) -> bool {
+    let bounded = format!("{}/", normalized_path.trim_end_matches('/'));
+    contains_any(
+        &bounded,
+        &[
+            "/share/man/",
+            "/share/doc/",
+            "/share/info/",
+            "/man/man1/",
+            "/man/man2/",
+            "/man/man3/",
+            "/man/man4/",
+            "/man/man5/",
+            "/man/man6/",
+            "/man/man7/",
+            "/man/man8/",
+            "/man/man9/",
+        ],
+    )
 }
 
 fn category(
@@ -38464,20 +38560,8 @@ pub fn read_image_directory_bytes(
     let relative = file_path.trim_matches('/');
     match volume.filesystem.as_str() {
         "EXT" => {
-            let fs = if volume.lvm.is_some() {
-                open_ext4_superblock_from_reader(
-                    open_live_volume_reader(image_path, volume)?,
-                    0,
-                    volume.size_bytes,
-                )?
-            } else {
-                open_ext4_superblock_bounded(image_path, volume.start_offset, volume.size_bytes)?
-            };
-            let data = ext4_read_file_bytes(&fs, &format!("/{relative}"))?;
-            let total = data.len() as u64;
-            let start = (offset as usize).min(data.len());
-            let end = start.saturating_add(length).min(data.len());
-            Ok((data[start..end].to_vec(), total))
+            let fs = open_ext4_superblock_for_live_volume(image_path, volume)?;
+            ext4_read_file_range(&fs, &format!("/{relative}"), offset, length)
         }
         "FAT" => {
             let reader = open_live_volume_reader(image_path, volume)?;
@@ -38889,8 +38973,7 @@ pub fn export_image_file(
 
     let bytes: Vec<u8> = match volume.filesystem.as_str() {
         "EXT" => {
-            let fs =
-                open_ext4_superblock_bounded(image_path, volume.start_offset, volume.size_bytes)?;
+            let fs = open_ext4_superblock_for_live_volume(image_path, volume)?;
             ext4_read_file_bytes(&fs, &format!("/{relative}"))?
         }
         "FAT" => {
@@ -39318,8 +39401,7 @@ pub fn export_image_tree(
 
     match volume.filesystem.as_str() {
         "EXT" => {
-            let fs =
-                open_ext4_superblock_bounded(image_path, volume.start_offset, volume.size_bytes)?;
+            let fs = open_ext4_superblock_for_live_volume(image_path, volume)?;
             let start = if relative.is_empty() {
                 "/".to_string()
             } else {
@@ -39850,8 +39932,7 @@ pub fn list_image_tree_files(
 
     match volume.filesystem.as_str() {
         "EXT" => {
-            let fs =
-                open_ext4_superblock_bounded(image_path, volume.start_offset, volume.size_bytes)?;
+            let fs = open_ext4_superblock_for_live_volume(image_path, volume)?;
             let start = if relative.is_empty() {
                 "/".to_string()
             } else {
@@ -41352,7 +41433,7 @@ fn stream_ext_tree_files(
     sink: &mut StreamingLiveBookmarkSink<'_>,
     checkpoint: Option<&LiveTraversalCheckpoint>,
 ) -> Result<Vec<String>> {
-    let fs = open_ext4_superblock_bounded(image_path, volume.start_offset, volume.size_bytes)?;
+    let fs = open_ext4_superblock_for_live_volume(image_path, volume)?;
     let relative = dir_path.trim_matches('/').to_string();
     let start = if relative.is_empty() {
         "/".to_string()
@@ -42823,7 +42904,7 @@ fn process_btrfs_partition_entries(
                 .collect::<String>();
             let is_dir = entry.is_dir();
             let triage_decision = if processing_profile().targeted_triage {
-                targeted_triage_path_decision(&source_path_exact, is_dir)
+                targeted_triage_path_decision_for_lvm(&source_path_exact, is_dir, lvm)
             } else if is_dir {
                 TriagePathDecision::IncludeAndDescend
             } else {
@@ -43054,7 +43135,7 @@ fn process_xfs_partition_entries(
                 .collect::<String>();
             let is_dir = entry.is_dir();
             let triage_decision = if processing_profile().targeted_triage {
-                targeted_triage_path_decision(&source_path_exact, is_dir)
+                targeted_triage_path_decision_for_lvm(&source_path_exact, is_dir, lvm)
             } else if is_dir {
                 TriagePathDecision::IncludeAndDescend
             } else {
@@ -43170,6 +43251,21 @@ impl positioned_io::ReadAt for Ext4ImageReader {
         let mut reader = self.reader.borrow_mut();
         reader.seek(SeekFrom::Start(absolute_offset))?;
         reader.read(&mut buf[..read_len])
+    }
+}
+
+fn open_ext4_superblock_for_live_volume(
+    image_path: &Path,
+    volume: &LiveVolume,
+) -> Result<ext4::SuperBlock<Ext4ImageReader>> {
+    if volume.lvm.is_some() {
+        open_ext4_superblock_from_reader(
+            open_live_volume_reader(image_path, volume)?,
+            0,
+            volume.size_bytes,
+        )
+    } else {
+        open_ext4_superblock_bounded(image_path, volume.start_offset, volume.size_bytes)
     }
 }
 
@@ -43340,6 +43436,64 @@ fn ext4_resolve_inode(
 fn ext4_list_dir(fs: &ext4::SuperBlock<Ext4ImageReader>, ext_path: &str) -> Result<Vec<ExtChild>> {
     let dir_inode = ext4_resolve_inode(fs, ext_path)?;
     ext4_children_of_inode(fs, &dir_inode, ext_path)
+}
+
+/// Reads a bounded byte range `[offset, offset + length)` from an ext file or
+/// symlink by absolute ext path without reading the entire file into memory.
+fn ext4_read_file_range(
+    fs: &ext4::SuperBlock<Ext4ImageReader>,
+    ext_path: &str,
+    offset: u64,
+    length: usize,
+) -> Result<(Vec<u8>, u64)> {
+    let entry = fs
+        .resolve_path(ext_path)
+        .map_err(|err| anyhow!("resolving ext path {ext_path}: {err}"))?;
+    let inode = fs
+        .load_inode(entry.inode)
+        .map_err(|err| anyhow!("loading inode for {ext_path}: {err}"))?;
+    // Symlinks (common on any merged-usr Linux install - /bin, /lib, /sbin
+    // etc.) need `enhance()` rather than the regular extent reader. Return
+    // the target's literal bytes: adding a display prefix here makes the File
+    // byte view differ from both inode size and source bytes.
+    if matches!(inode.stat.extracted_type, ext4::FileType::SymbolicLink) {
+        let enhanced = fs
+            .enhance(&inode)
+            .map_err(|err| anyhow!("reading symlink target for {ext_path}: {err}"))?;
+        let target = match enhanced {
+            ext4::Enhanced::SymbolicLink(target) => target.into_bytes(),
+            _ => Vec::new(),
+        };
+        let total = target.len() as u64;
+        let start = usize::try_from(offset.min(total)).unwrap_or(target.len());
+        let end = start.saturating_add(length).min(target.len());
+        return Ok((target[start..end].to_vec(), total));
+    }
+    let total_size = inode.stat.size;
+    if offset >= total_size || length == 0 {
+        return Ok((Vec::new(), total_size));
+    }
+    let remaining = total_size.saturating_sub(offset);
+    let want = usize::try_from(remaining).unwrap_or(usize::MAX).min(length);
+    let mut reader = fs
+        .open(&inode)
+        .map_err(|err| anyhow!("opening ext file {ext_path}: {err}"))?;
+    reader
+        .seek(SeekFrom::Start(offset))
+        .map_err(|err| anyhow!("seeking ext file {ext_path} to {offset}: {err}"))?;
+    let mut bytes = vec![0_u8; want];
+    let mut filled = 0_usize;
+    while filled < want {
+        let n = reader
+            .read(&mut bytes[filled..])
+            .map_err(|err| anyhow!("reading ext file {ext_path}: {err}"))?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    bytes.truncate(filled);
+    Ok((bytes, total_size))
 }
 
 /// Reads the full contents of a regular file by absolute ext path.
@@ -44832,6 +44986,8 @@ fn process_ext_filesystem_entries(
                 "partition_index": partition_index,
                 "partition_start_offset": context.decoded_media_base,
                 "partition_size_bytes": size_bytes,
+                "parent_partition_start_offset": context.lvm.map(|value| value.parent_partition_start_offset),
+                "parent_partition_size_bytes": context.lvm.map(|value| value.parent_partition_size_bytes),
                 "volume_index_zero_based": context.volume_index_zero_based,
                 "offset_coordinate_system": offset_coordinate_system,
                 "lvm": context.lvm,
@@ -44922,7 +45078,7 @@ fn process_ext_filesystem_entries(
                 format!("{ext_path}/{name}")
             };
             let triage_decision = if processing_profile().targeted_triage {
-                targeted_triage_path_decision(&child_ext_path, child.is_dir)
+                targeted_triage_path_decision_for_lvm(&child_ext_path, child.is_dir, context.lvm)
             } else if child.is_dir {
                 TriagePathDecision::IncludeAndDescend
             } else {
@@ -44957,6 +45113,8 @@ fn process_ext_filesystem_entries(
                 "partition_index": partition_index,
                 "partition_start_offset": context.decoded_media_base,
                 "partition_size_bytes": size_bytes,
+                "parent_partition_start_offset": context.lvm.map(|value| value.parent_partition_start_offset),
+                "parent_partition_size_bytes": context.lvm.map(|value| value.parent_partition_size_bytes),
                 "volume_index_zero_based": context.volume_index_zero_based,
                 "storage_area": "allocated_file",
                 "source_entry_name": name,
@@ -51833,6 +51991,7 @@ fn read_image_physical_extent_bytes(
 }
 
 fn read_image_ext_entry_bytes(
+    session: &mut EvidenceReadSession,
     entry: &EntryForBytes,
     offset: u64,
     length: usize,
@@ -51845,21 +52004,79 @@ fn read_image_ext_entry_bytes(
     let Some(ext_path) = entry.metadata_json["ext_path"].as_str() else {
         return Ok(None);
     };
-    let start_offset = image_partition_start_offset(entry, "EXT")?;
     let partition_size = image_partition_size_bytes(entry).with_context(|| {
         format!(
             "EXT entry is missing partition_size_bytes: {}",
             entry.logical_path
         )
     })?;
-    let fs =
-        open_ext4_superblock_bounded(Path::new(&entry.source_path), start_offset, partition_size)?;
-    let data = ext4_read_file_bytes(&fs, ext_path)
+    let lvm = entry
+        .metadata_json
+        .get("lvm")
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            serde_json::from_value::<LiveLvmInfo>(value.clone()).with_context(|| {
+                format!(
+                    "EXT entry has invalid LVM2 provenance: {}",
+                    entry.logical_path
+                )
+            })
+        })
+        .transpose()?;
+    let cache_key = if let Some(ref lvm) = lvm {
+        CachedExt4Key {
+            source_path: entry.source_path.clone(),
+            partition_start: None,
+            partition_size,
+            lvm_parent_start: Some(lvm.parent_partition_start_offset),
+            lvm_parent_size: Some(lvm.parent_partition_size_bytes),
+            lvm_lv_id: Some(lvm.logical_volume_id.clone()),
+        }
+    } else {
+        let start_offset = image_partition_start_offset(entry, "EXT")?;
+        CachedExt4Key {
+            source_path: entry.source_path.clone(),
+            partition_start: Some(start_offset),
+            partition_size,
+            lvm_parent_start: None,
+            lvm_parent_size: None,
+            lvm_lv_id: None,
+        }
+    };
+    let need_reopen = session
+        .cached_ext4
+        .as_ref()
+        .is_none_or(|cached| cached.key != cache_key);
+    if need_reopen {
+        let filesystem = if let Some(ref lvm) = lvm {
+            let reader = lvm_reader::open_logical_volume(
+                Path::new(&entry.source_path),
+                lvm.parent_partition_start_offset,
+                lvm.parent_partition_size_bytes,
+                &lvm.logical_volume_name,
+                &lvm.logical_volume_id,
+            )?;
+            open_ext4_superblock_from_reader(reader, 0, partition_size)?
+        } else {
+            let start_offset = cache_key.partition_start.expect("non-LVM partition start");
+            open_ext4_superblock_bounded(
+                Path::new(&entry.source_path),
+                start_offset,
+                partition_size,
+            )?
+        };
+        session.cached_ext4 = Some(CachedExt4Filesystem {
+            key: cache_key,
+            filesystem,
+        });
+    }
+    let fs = &session
+        .cached_ext4
+        .as_ref()
+        .expect("cached ext4 filesystem")
+        .filesystem;
+    let (bytes, total_size) = ext4_read_file_range(fs, ext_path, offset, length)
         .map_err(|err| anyhow!("reading ext entry {}: {err}", entry.logical_path))?;
-    let total_size = data.len() as u64;
-    let start = offset.min(total_size) as usize;
-    let end = start.saturating_add(length).min(data.len());
-    let bytes = data[start..end].to_vec();
     let bytes_read = bytes.len();
     Ok(Some(EntryBytes {
         entry_id: entry.entry_id,
@@ -55848,7 +56065,23 @@ fn runtime_schema_is_current(conn: &Connection) -> Result<bool> {
         ),
         (
             "processor_executions",
-            &["id", "job_id", "status", "diagnostics_json"][..],
+            &[
+                "id",
+                "job_id",
+                "status",
+                "diagnostics_json",
+                "elapsed_ms",
+                "candidates_completed",
+                "candidates_partial",
+                "candidates_failed",
+                "candidates_skipped",
+                "rows_produced",
+                "bytes_read",
+                "current_rate_per_sec",
+                "last_terminal_progress_at",
+                "blocking_candidate_class",
+                "stall_status",
+            ][..],
         ),
     ] {
         if !sqlite_table_exists(conn, table)? {
@@ -59813,8 +60046,9 @@ fn option_path_to_string(path: Option<&Path>) -> Option<String> {
 mod tests {
     use super::*;
     use crate::test_fixtures::{
-        add_inline_file_to_btrfs_test_image, build_lvm_btrfs_vmdk, build_lvm_xfs_vmdk,
-        build_partitioned_xfs_vmdk, write_monolithic_sparse_vmdk, write_single_linux_mbr_disk,
+        add_inline_file_to_btrfs_test_image, build_lvm_btrfs_vmdk, build_lvm_ext_vmdk,
+        build_lvm_xfs_vmdk, build_partitioned_xfs_vmdk, write_monolithic_sparse_vmdk,
+        write_single_linux_mbr_disk,
     };
     use std::collections::HashSet;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -61487,6 +61721,33 @@ mod tests {
         assert!(sqlite_index_exists(
             &repaired,
             "ix_filesystem_entries_parent"
+        )?);
+        drop(repaired);
+
+        cleanup_case_path(&case_path);
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_schema_check_repairs_missing_processor_telemetry_columns() -> Result<()> {
+        let case_path = unique_case_path("runtime-schema-missing-processor-telemetry");
+        create_test_case(&case_path)?;
+        {
+            let conn = Connection::open(&case_path)?;
+            assert!(runtime_schema_is_current(&conn)?);
+            conn.execute(
+                "ALTER TABLE processor_executions DROP COLUMN elapsed_ms",
+                [],
+            )?;
+            assert!(!runtime_schema_is_current(&conn)?);
+        }
+
+        let repaired = open_existing_case(&case_path)?;
+        assert!(runtime_schema_is_current(&repaired)?);
+        assert!(sqlite_column_exists(
+            &repaired,
+            "processor_executions",
+            "elapsed_ms"
         )?);
         drop(repaired);
 
@@ -67629,6 +67890,27 @@ mod tests {
             .0,
             "Accounts and Identity"
         );
+
+        // Installed Perl documentation and modules can legitimately contain
+        // browser product and cookie terminology. Their bounded source paths
+        // must outrank those generic words.
+        assert_eq!(
+            classify(
+                "/Image Analysis/Volumes/002-lvm-rootvg-usrlv/share/man/man3/HTTP__Cookies__Netscape.3pm.gz",
+                "HTTP::Cookies::Netscape.3pm.gz"
+            ),
+            ("Operating System".to_string(), "System files".to_string())
+        );
+        assert_eq!(
+            classify(
+                "/Image Analysis/Volumes/002-lvm-rootvg-usrlv/share/perl5/HTTP/Cookies/Netscape.pm",
+                "Netscape.pm"
+            ),
+            (
+                "Development and Source Code".to_string(),
+                "Source code".to_string()
+            )
+        );
         Ok(())
     }
 
@@ -71260,6 +71542,209 @@ mod tests {
         let location = filesystem_entry_disk_location(&case_path, indexed_note.id)?;
         assert!(!location.available);
         assert_eq!(location.partition_start_offset, None);
+
+        cleanup_case_path(&case_path);
+        let _ = fs::remove_dir_all(evidence_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn lvm_ext_vmdk_is_browsable_indexed_byte_readable_and_parses_linux_artifacts() -> Result<()> {
+        let case_path = unique_case_path("image-lvm-ext-linux");
+        create_test_case(&case_path)?;
+        let evidence_dir = unique_temp_dir("image-lvm-ext-source");
+        let fixture = build_lvm_ext_vmdk(&evidence_dir)?;
+
+        let volumes = list_image_volumes(&fixture.vmdk_path)?;
+        assert_eq!(volumes.len(), 2);
+        assert_eq!(volumes[0].filesystem, "LVM2");
+        assert!(!volumes[0].browsable);
+        assert_eq!(volumes[0].start_offset, fixture.partition_start);
+
+        let logical = &volumes[1];
+        assert_eq!(logical.filesystem, "EXT");
+        assert!(logical.browsable);
+        assert_eq!(logical.size_bytes, fixture.logical_volume_size);
+        let lvm = logical.lvm.as_ref().context("missing LVM2 provenance")?;
+        assert_eq!(lvm.volume_group_name, "rootvg");
+        assert_eq!(lvm.logical_volume_name, "homelv");
+        assert_eq!(lvm.parent_partition_start_offset, fixture.partition_start);
+
+        // Live browsing, bounded live byte read, live file export, and live tree listing
+        // must all work transparently on LVM-hosted EXT volumes.
+        let alice_dir = list_image_directory(&fixture.vmdk_path, 1, "/alice")?;
+        assert!(alice_dir
+            .iter()
+            .any(|e| e.name == ".bash_history" && !e.is_dir));
+        let (live_slice, live_total) =
+            read_image_directory_bytes(&fixture.vmdk_path, 1, "/alice/.bash_history", 12, 7)?;
+        assert_eq!(live_slice, b"uname -");
+        assert_eq!(
+            live_total,
+            b"#1785240000\nuname -a\ncat /etc/os-release\n".len() as u64
+        );
+        let live_export_path = evidence_dir.join("exported-bash-history.txt");
+        let exported = export_image_file(
+            &fixture.vmdk_path,
+            1,
+            "/alice/.bash_history",
+            &live_export_path,
+        )?;
+        assert_eq!(exported.bytes_written, live_total);
+        assert_eq!(
+            fs::read(&live_export_path)?,
+            b"#1785240000\nuname -a\ncat /etc/os-release\n"
+        );
+        let live_tree = list_image_tree_files(&fixture.vmdk_path, 1, "/", 100)?;
+        assert!(live_tree
+            .files
+            .iter()
+            .any(|f| f.relative_path == "alice/.bash_history"));
+
+        // Attach and index the LVM+EXT VMDK into a scratch case.
+        let evidence_id = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: fixture.vmdk_path.clone(),
+                kind: EvidenceKind::Image,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )?;
+        let processed = process_evidence(
+            &case_path,
+            ProcessEvidenceOptions {
+                evidence_id,
+                max_entries: 200,
+            },
+        )?;
+        assert_eq!(processed.status, "completed");
+
+        let entries = list_filesystem_entries(&case_path, Some(evidence_id))?;
+        let bash_entry = entries
+            .iter()
+            .find(|e| e.metadata_json["ext_path"].as_str() == Some("/alice/.bash_history"))
+            .context("LVM2 EXT .bash_history entry was not indexed")?;
+        assert_eq!(
+            bash_entry.metadata_json["filesystem_parser"].as_str(),
+            Some("ext4")
+        );
+        assert!(
+            bash_entry.metadata_json["partition_start_offset"].is_null(),
+            "LVM EXT entry must never fabricate a physical partition_start_offset"
+        );
+        assert_eq!(
+            bash_entry.metadata_json["offset_coordinate_system"].as_str(),
+            Some("lvm_logical_volume_bytes")
+        );
+        assert_eq!(
+            bash_entry.metadata_json["parent_partition_start_offset"].as_u64(),
+            Some(fixture.partition_start)
+        );
+        assert_eq!(
+            bash_entry.metadata_json["lvm"]["volume_group_name"].as_str(),
+            Some("rootvg")
+        );
+        assert_eq!(
+            bash_entry.metadata_json["lvm"]["logical_volume_name"].as_str(),
+            Some("homelv")
+        );
+
+        // Indexed byte read must succeed without `EXT entry is missing partition_start_offset`.
+        let full_read = read_filesystem_entry_bytes(
+            &case_path,
+            ReadEntryBytesOptions {
+                entry_id: bash_entry.id,
+                offset: 0,
+                length: 512,
+            },
+        )?;
+        assert_eq!(
+            full_read.bytes,
+            b"#1785240000\nuname -a\ncat /etc/os-release\n"
+        );
+        let mid_read = read_filesystem_entry_bytes(
+            &case_path,
+            ReadEntryBytesOptions {
+                entry_id: bash_entry.id,
+                offset: 12,
+                length: 8,
+            },
+        )?;
+        assert_eq!(mid_read.bytes, b"uname -a");
+        assert!(!mid_read.eof);
+
+        // Disk-location lookup must remain honest: no fabricated physical/media offsets.
+        let location = filesystem_entry_disk_location(&case_path, bash_entry.id)?;
+        assert!(!location.available);
+        assert_eq!(location.partition_start_offset, None);
+        assert_eq!(location.decoded_media_offset, None);
+        assert_eq!(location.basis, "unavailable");
+        assert!(location
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("LVM2")));
+
+        // Linux/AWS artifact parsing over LVM EXT entries:
+        // 5 candidates (.bash_history, .zsh_history, auth.log, zypp/history, wtmp);
+        // random-notes.txt under /var/log is excluded.
+        let parsed = linux_cloud_artifacts::parse_linux_cloud_artifacts(
+            &case_path,
+            evidence_id,
+            linux_cloud_artifacts::LinuxCloudArtifactFilter::default(),
+        )?;
+        assert_eq!(parsed.sources_seen, 5);
+        assert_eq!(
+            parsed.sources_failed, 0,
+            "readable LVM EXT candidates must have zero failures (errors: {:?})",
+            parsed.parse_errors
+        );
+        assert_eq!(parsed.sources_parsed, 4);
+        assert_eq!(parsed.sources_unsupported, 1);
+        assert_eq!(
+            parsed.diagnostic_records_indexed, 1,
+            "wtmp diagnostic must be disclosed in diagnostic_records_indexed"
+        );
+        assert_eq!(
+            parsed.linux_records_indexed, 6,
+            "2 bash + 2 zsh + 1 auth + 1 zypp = 6 parsed Linux artifacts (diagnostic row excluded)"
+        );
+        assert_eq!(parsed.aws_records_indexed, 0);
+        assert_eq!(parsed.records_indexed, 6);
+        assert_eq!(parsed.status, "completed_with_diagnostics");
+
+        // Verify actual derived record kinds persisted in SQLite.
+        let derived_entries = list_filesystem_entries(&case_path, Some(evidence_id))?;
+        let kinds: Vec<&str> = derived_entries
+            .iter()
+            .filter(|e| e.metadata_json["linux_cloud_derived"].as_bool() == Some(true))
+            .filter_map(|e| e.metadata_json["artifact_kind"].as_str())
+            .collect();
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|&&k| k == "linux_shell_history")
+                .count(),
+            4
+        );
+        assert_eq!(
+            kinds.iter().filter(|&&k| k == "linux_auth_event").count(),
+            1
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|&&k| k == "linux_package_event")
+                .count(),
+            1
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|&&k| k == "linux_unsupported_source")
+                .count(),
+            1
+        );
 
         cleanup_case_path(&case_path);
         let _ = fs::remove_dir_all(evidence_dir);

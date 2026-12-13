@@ -989,3 +989,303 @@ stripes = ["pv0", 0]
         logical_volume_name: lv_name.to_string(),
     })
 }
+
+/// Scratch SUSE-style disk: one single-PV linear LVM2 logical volume
+/// (`rootvg/homelv`) holding a deterministic EXT4 filesystem with Linux shell
+/// histories, auth/package logs, and an unsupported binary `wtmp` source,
+/// inside an MBR Linux LVM partition (type 0x8e) and sparse VMDK.
+#[derive(Debug, Clone)]
+pub struct LvmExtVmdk {
+    pub vmdk_path: PathBuf,
+    pub partition_start: u64,
+    pub logical_volume_size: u64,
+    pub volume_group_name: String,
+    pub logical_volume_name: String,
+}
+
+fn build_deterministic_linux_ext4_image() -> Vec<u8> {
+    const BS: usize = 1024;
+    const TOTAL_BLOCKS: usize = 4096; // 4 MiB = 1 LVM2 extent
+    const EXTENTS_FLAG: u32 = 0x0008_0000;
+
+    let mut img = vec![0_u8; TOTAL_BLOCKS * BS];
+    let put_u32 = |buf: &mut [u8], off: usize, value: u32| {
+        buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    let put_u16 = |buf: &mut [u8], off: usize, value: u16| {
+        buf[off..off + 2].copy_from_slice(&value.to_le_bytes());
+    };
+    let write_extent_inode =
+        |buf: &mut [u8], ino: usize, mode: u16, size: u32, links: u16, data_block: u32| {
+            let off = 5 * BS + (ino - 1) * 128;
+            put_u16(buf, off, mode);
+            put_u32(buf, off + 4, size);
+            put_u16(buf, off + 26, links);
+            put_u32(buf, off + 28, 2); // 512-byte blocks
+            put_u32(buf, off + 32, EXTENTS_FLAG);
+            let blk = off + 40;
+            buf[blk] = 0x0A;
+            buf[blk + 1] = 0xF3;
+            put_u16(buf, blk + 2, 1); // eh_entries
+            put_u16(buf, blk + 4, 4); // eh_max
+            put_u16(buf, blk + 6, 0); // eh_depth = leaf
+            put_u32(buf, blk + 8, 0); // eh_generation
+            put_u32(buf, blk + 12, 0); // ee_block
+            put_u16(buf, blk + 16, 1); // ee_len = 1 block
+            put_u16(buf, blk + 18, 0); // ee_start_hi
+            put_u32(buf, blk + 20, data_block); // ee_start_lo
+        };
+    let write_dir_block = |buf: &mut [u8], block: usize, entries: &[(u32, u8, &str)]| {
+        let mut cursor = block * BS;
+        let block_end = cursor + BS;
+        for (idx, (ino, file_type, name)) in entries.iter().enumerate() {
+            let name_bytes = name.as_bytes();
+            let raw_len = 8 + name_bytes.len();
+            let aligned_len = (raw_len + 3) & !3;
+            let rec_len = if idx + 1 == entries.len() {
+                block_end - cursor
+            } else {
+                aligned_len
+            };
+            put_u32(buf, cursor, *ino);
+            put_u16(buf, cursor + 4, rec_len as u16);
+            buf[cursor + 6] = name_bytes.len() as u8;
+            buf[cursor + 7] = *file_type;
+            buf[cursor + 8..cursor + 8 + name_bytes.len()].copy_from_slice(name_bytes);
+            cursor += rec_len;
+        }
+    };
+
+    // Superblock (block 1)
+    let sb = BS;
+    put_u32(&mut img, sb, 32); // s_inodes_count
+    put_u32(&mut img, sb + 4, TOTAL_BLOCKS as u32); // s_blocks_count
+    put_u32(&mut img, sb + 20, 1); // s_first_data_block
+    put_u32(&mut img, sb + 24, 0); // s_log_block_size -> 1024 bytes
+    put_u32(&mut img, sb + 28, 0); // s_log_frag_size
+    put_u32(&mut img, sb + 32, TOTAL_BLOCKS as u32); // s_blocks_per_group
+    put_u32(&mut img, sb + 36, TOTAL_BLOCKS as u32); // s_frags_per_group
+    put_u32(&mut img, sb + 40, 32); // s_inodes_per_group
+    put_u16(&mut img, sb + 56, 0xEF53); // s_magic
+    put_u16(&mut img, sb + 58, 1); // s_state
+    put_u16(&mut img, sb + 60, 1); // s_errors
+    put_u32(&mut img, sb + 76, 1); // s_rev_level = dynamic
+    put_u32(&mut img, sb + 84, 11); // s_first_ino
+    put_u16(&mut img, sb + 88, 128); // s_inode_size
+    put_u32(&mut img, sb + 96, 0x42); // s_feature_incompat = FILETYPE | EXTENTS
+
+    // Block group descriptor (block 2)
+    let gd = 2 * BS;
+    put_u32(&mut img, gd, 3); // bg_block_bitmap
+    put_u32(&mut img, gd + 4, 4); // bg_inode_bitmap
+    put_u32(&mut img, gd + 8, 5); // bg_inode_table (blocks 5..=8)
+
+    // Directories (mode 0x41ED = 0o040755, EXT4_FT_DIR = 2)
+    write_extent_inode(&mut img, 2, 0x41ED, BS as u32, 5, 10);
+    write_dir_block(
+        &mut img,
+        10,
+        &[
+            (2, 2, "."),
+            (2, 2, ".."),
+            (11, 2, "alice"),
+            (12, 2, "bob"),
+            (13, 2, "var"),
+        ],
+    );
+
+    write_extent_inode(&mut img, 11, 0x41ED, BS as u32, 2, 11);
+    write_dir_block(
+        &mut img,
+        11,
+        &[(11, 2, "."), (2, 2, ".."), (16, 1, ".bash_history")],
+    );
+
+    write_extent_inode(&mut img, 12, 0x41ED, BS as u32, 2, 12);
+    write_dir_block(
+        &mut img,
+        12,
+        &[(12, 2, "."), (2, 2, ".."), (17, 1, ".zsh_history")],
+    );
+
+    write_extent_inode(&mut img, 13, 0x41ED, BS as u32, 3, 13);
+    write_dir_block(&mut img, 13, &[(13, 2, "."), (2, 2, ".."), (14, 2, "log")]);
+
+    write_extent_inode(&mut img, 14, 0x41ED, BS as u32, 3, 14);
+    write_dir_block(
+        &mut img,
+        14,
+        &[
+            (14, 2, "."),
+            (13, 2, ".."),
+            (15, 2, "zypp"),
+            (18, 1, "auth.log"),
+            (19, 1, "wtmp"),
+            (20, 1, "random-notes.txt"),
+        ],
+    );
+
+    write_extent_inode(&mut img, 15, 0x41ED, BS as u32, 2, 15);
+    write_dir_block(
+        &mut img,
+        15,
+        &[(15, 2, "."), (14, 2, ".."), (21, 1, "history")],
+    );
+
+    // Regular files (mode 0x81A4 = 0o100644, EXT4_FT_REG_FILE = 1)
+    let files: &[(usize, u32, &[u8])] = &[
+        (
+            16,
+            20,
+            b"#1785240000\nuname -a\ncat /etc/os-release\n",
+        ),
+        (17, 21, b": 1785240120:0;id\nwhoami\n"),
+        (
+            18,
+            22,
+            b"2026-04-01T10:15:22Z suse-lvm sshd[4312]: Accepted publickey for alice from 10.0.0.50 port 51234 ssh2\n",
+        ),
+        (19, 23, &[0x07u8; 384]),
+        (20, 24, b"unrelated file under /var/log should not be parsed\n"),
+        (
+            21,
+            25,
+            b"2026-04-01 09:10:15|install|curl|8.6.0-1.1|x86_64|root@suse-lvm|oss-update\n",
+        ),
+    ];
+    for &(ino, block, payload) in files {
+        write_extent_inode(&mut img, ino, 0x81A4, payload.len() as u32, 1, block);
+        let data_off = (block as usize) * BS;
+        img[data_off..data_off + payload.len()].copy_from_slice(payload);
+    }
+
+    img
+}
+
+/// Builds a single-PV linear LVM2 logical volume (`rootvg/homelv`) holding a
+/// deterministic EXT4 filesystem inside an MBR LVM partition (type 0x8e) and
+/// monolithic-sparse VMDK.
+pub fn build_lvm_ext_vmdk(scratch_dir: &Path) -> Result<LvmExtVmdk> {
+    const SECTOR: u64 = 512;
+    const MDA_START: u64 = 4096;
+    const MDA_SIZE: u64 = 1024 * 1024;
+    const DATA_START: u64 = 2 * 1024 * 1024;
+    const EXTENT_SECTORS: u64 = 8192; // 4 MiB
+    const CRC_SEED: u32 = 0xf597_a6cf;
+
+    let ext_bytes = build_deterministic_linux_ext4_image();
+    let image_bytes = ext_bytes.len() as u64;
+    let extent_count = image_bytes / (EXTENT_SECTORS * SECTOR);
+    if image_bytes == 0 || image_bytes % (EXTENT_SECTORS * SECTOR) != 0 {
+        bail!("EXT LVM fixture size must be a positive multiple of 4 MiB");
+    }
+
+    let ext_path = scratch_dir.join("fixture-lvm-ext.img");
+    let pv_path = scratch_dir.join("fixture-lvm-ext-pv.img");
+    let disk_path = scratch_dir.join("fixture-lvm-ext-disk.img");
+    let vmdk_path = scratch_dir.join("fixture-suse-lvm-ext.vmdk");
+    fs::write(&ext_path, &ext_bytes)?;
+
+    let pv_ident = "2123456789ABCDEF0123456789ABCDEF";
+    let pv_id = "212345-6789-ABCD-EF01-2345-6789-ABCDEF";
+    let lv_id = "CBCDEF-0123-4567-89AB-CDEF-0123-456789";
+    let vg_name = "rootvg";
+    let lv_name = "homelv";
+    let pv_size = DATA_START + image_bytes;
+    let metadata = format!(
+        r#"{vg_name} {{
+id = "KDFTvg-0000-0000-0000-0000-0000-000003"
+extent_size = {EXTENT_SECTORS}
+physical_volumes {{
+pv0 {{
+id = "{pv_id}"
+device = "/dev/sda2"
+pe_start = {}
+pe_count = {extent_count}
+}}
+}}
+logical_volumes {{
+{lv_name} {{
+id = "{lv_id}"
+status = ["READ", "WRITE", "VISIBLE"]
+flags = []
+creation_time = 0
+creation_host = "kdft-fixture"
+segment_count = 1
+segment1 {{
+start_extent = 0
+extent_count = {extent_count}
+type = "striped"
+stripe_count = 1
+stripe_size = 64
+stripes = ["pv0", 0]
+}}
+}}
+}}
+}}
+"#,
+        DATA_START / SECTOR
+    );
+    let metadata_bytes = metadata.as_bytes();
+
+    let mut label_sector = [0u8; SECTOR as usize];
+    label_sector[0..8].copy_from_slice(b"LABELONE");
+    label_sector[8..16].copy_from_slice(&1u64.to_le_bytes());
+    label_sector[20..24].copy_from_slice(&32u32.to_le_bytes());
+    label_sector[24..32].copy_from_slice(b"LVM2 001");
+    label_sector[32..64].copy_from_slice(pv_ident.as_bytes());
+    label_sector[64..72].copy_from_slice(&pv_size.to_le_bytes());
+    label_sector[72..80].copy_from_slice(&DATA_START.to_le_bytes());
+    label_sector[80..88].copy_from_slice(&image_bytes.to_le_bytes());
+    label_sector[104..112].copy_from_slice(&MDA_START.to_le_bytes());
+    label_sector[112..120].copy_from_slice(&MDA_SIZE.to_le_bytes());
+    let label_checksum = lvm_crc(CRC_SEED, &label_sector[20..]);
+    label_sector[16..20].copy_from_slice(&label_checksum.to_le_bytes());
+
+    let mut mda_header = [0u8; SECTOR as usize];
+    mda_header[4..20].copy_from_slice(b" LVM2 x[5A%r0N*>");
+    mda_header[20..24].copy_from_slice(&1u32.to_le_bytes());
+    mda_header[24..32].copy_from_slice(&MDA_START.to_le_bytes());
+    mda_header[32..40].copy_from_slice(&MDA_SIZE.to_le_bytes());
+    mda_header[40..48].copy_from_slice(&SECTOR.to_le_bytes());
+    mda_header[48..56].copy_from_slice(&(metadata_bytes.len() as u64).to_le_bytes());
+    mda_header[56..60].copy_from_slice(&lvm_crc(CRC_SEED, metadata_bytes).to_le_bytes());
+    let mda_checksum = lvm_crc(CRC_SEED, &mda_header[4..]);
+    mda_header[0..4].copy_from_slice(&mda_checksum.to_le_bytes());
+
+    let mut pv = fs::OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&pv_path)?;
+    pv.set_len(pv_size)?;
+    pv.seek(SeekFrom::Start(SECTOR))?;
+    pv.write_all(&label_sector)?;
+    pv.seek(SeekFrom::Start(MDA_START))?;
+    pv.write_all(&mda_header)?;
+    pv.seek(SeekFrom::Start(MDA_START + SECTOR))?;
+    pv.write_all(metadata_bytes)?;
+    pv.seek(SeekFrom::Start(DATA_START))?;
+    pv.write_all(&ext_bytes)?;
+    pv.sync_all()?;
+    drop(pv);
+
+    let partition_start = write_single_linux_mbr_disk(&pv_path, &disk_path)?;
+    let mut disk = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&disk_path)?;
+    disk.seek(SeekFrom::Start(450))?; // first MBR entry's partition-type byte
+    disk.write_all(&[0x8e])?; // Linux LVM
+    disk.sync_all()?;
+    drop(disk);
+    write_monolithic_sparse_vmdk(&disk_path, &vmdk_path)?;
+
+    Ok(LvmExtVmdk {
+        vmdk_path,
+        partition_start,
+        logical_volume_size: image_bytes,
+        volume_group_name: vg_name.to_string(),
+        logical_volume_name: lv_name.to_string(),
+    })
+}

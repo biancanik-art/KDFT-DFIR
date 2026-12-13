@@ -2595,25 +2595,35 @@ impl NativeProcessingService {
                     let snap = tracker.snapshot();
                     let (status, telemetry, diag) = match parse_result {
                         Ok(result) => {
-                            let status = if result.sources_failed > 0 || result.truncated {
+                            let status = if result.status == "cancelled"
+                                || tracker.is_cancellation_requested()
+                            {
+                                "cancelled"
+                            } else if result.sources_failed > 0 || result.truncated {
                                 any_stage_diagnostics = true;
                                 "partial"
+                            } else if result.sources_unsupported > 0 {
+                                any_stage_diagnostics = true;
+                                "completed_with_diagnostics"
                             } else {
                                 "completed"
                             };
                             stage_summaries.push(format!(
-                                "Linux/AWS: {} Linux and {} AWS records indexed from {} source(s)",
+                                "Linux/AWS: {} Linux and {} AWS parsed records from {} source(s) ({} unsupported, {} diagnostic records, {} failed)",
                                 result.linux_records_indexed,
                                 result.aws_records_indexed,
-                                result.sources_parsed
+                                result.sources_parsed,
+                                result.sources_unsupported,
+                                result.diagnostic_records_indexed,
+                                result.sources_failed
                             ));
                             let telemetry = build_stage_telemetry(
                                 &snap,
-                                result.sources_parsed + result.sources_failed,
+                                result.sources_seen,
                                 result.sources_parsed,
                                 0,
                                 result.sources_failed,
-                                0,
+                                result.sources_unsupported + result.sources_cancelled,
                                 result.records_indexed,
                                 "linux_cloud_source",
                             );
@@ -3230,7 +3240,12 @@ impl NativeProcessingService {
             id_count,
         ));
 
-        let linux_count = count_main("Linux Artifacts").max(diagnostic_count(
+        // Exclude explicit unsupported-source diagnostic records from the
+        // parsed Linux artifact count so diagnostic rows are never reported as
+        // successfully parsed Linux artifacts.
+        let linux_diagnostic_rows = count_sub("Linux Artifacts", "Unsupported Binary Logs");
+        let linux_parsed_rows = count_main("Linux Artifacts").saturating_sub(linux_diagnostic_rows);
+        let linux_count = linux_parsed_rows.max(diagnostic_count(
             "linux_cloud_artifacts",
             &["linux_records_indexed"],
         ));
@@ -6210,6 +6225,275 @@ mod tests {
         let cancel_state =
             NativeProcessingService::request_safe_cancel(&case_path, 8801, None).expect("cancel");
         assert_eq!(cancel_state, ProcessingJobState::Canceled);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn older_case_missing_elapsed_ms_repairs_before_linux_processing_and_cancellation_never_marks_completed(
+    ) {
+        let root = std::env::temp_dir().join(format!(
+            "kdft-linux-repair-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let case_path = root.join("legacy_linux.kdft");
+        let folder = root.join("linux_triage");
+        write_fixture_file(
+            &folder,
+            "var/log/auth.log",
+            b"2026-04-01T10:15:22Z suse-node sshd[4312]: Accepted publickey for alice from 10.0.0.50 port 51234 ssh2\n",
+        );
+        write_fixture_file(
+            &folder,
+            "var/log/zypp/history",
+            b"2026-04-01 09:10:15|install|curl|8.6.0-1.1|x86_64|root@suse-node|oss-update\n",
+        );
+        write_fixture_file(&folder, "var/log/wtmp", b"\x00\x01\x02\x03binary");
+        write_fixture_file(
+            &folder,
+            "home/alice/.aws/credentials",
+            b"[default]\naws_access_key_id = AKIAFAKE000000000001\naws_secret_access_key = SECRET_MUST_NOT_LEAK_999\n",
+        );
+
+        kdft_case::create_case(
+            &case_path,
+            kdft_case::CreateCaseOptions {
+                name: "Legacy Telemetry Repair + Linux Processing".to_string(),
+                examiner_name: None,
+                case_number: None,
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )
+        .expect("create case");
+        let evidence_id = kdft_case::add_evidence(
+            &case_path,
+            kdft_case::AddEvidenceOptions {
+                path: folder.clone(),
+                kind: kdft_case::EvidenceKind::Folder,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )
+        .expect("attach folder");
+
+        // Simulate an older case whose processor_executions table lacks `elapsed_ms`
+        // (and telemetry columns) prior to processing.
+        {
+            let raw_conn = rusqlite::Connection::open(&case_path).expect("raw open");
+            raw_conn
+                .execute_batch(
+                    "DROP TABLE processor_executions;
+                     CREATE TABLE processor_executions (
+                         id INTEGER PRIMARY KEY AUTOINCREMENT,
+                         job_id INTEGER NOT NULL REFERENCES evidence_jobs(id) ON DELETE CASCADE,
+                         processor_name TEXT NOT NULL,
+                         stage_index INTEGER NOT NULL,
+                         status TEXT NOT NULL,
+                         items_discovered INTEGER NOT NULL DEFAULT 0,
+                         items_indexed INTEGER NOT NULL DEFAULT 0,
+                         diagnostics_json TEXT,
+                         started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                         completed_at TEXT
+                     );",
+                )
+                .expect("downgrade processor_executions");
+        }
+
+        let mut config = NativeProcessingService::inspect_evidence(&case_path, evidence_id, None)
+            .expect("inspect after downgrade");
+        config.preset = ProcessingPreset::IncidentResponseTriage;
+        config.processors = ProcessorGroupSelection::default();
+        config.processors.filesystem_metadata = true;
+        config.processors.linux_system_artifacts = true;
+        config.processors.aws_cloud_artifacts = true;
+
+        let tracker = JobProgressTracker::new("linux-repair-run", "analysis", None);
+        let run = NativeProcessingService::execute_analysis(&config, &tracker, None)
+            .expect("execute analysis must repair elapsed_ms and succeed");
+        assert!(!run.cancelled);
+        assert!(run.entries_indexed > 0);
+
+        let conn = kdft_case::open_existing_case(&case_path).expect("reopen repaired case");
+        let (stage_status, elapsed_ms): (String, Option<i64>) = conn
+            .query_row(
+                "SELECT status, elapsed_ms
+                   FROM processor_executions
+                  WHERE job_id = ?1 AND processor_name = 'linux_cloud_artifacts'",
+                rusqlite::params![run.job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("linux_cloud_artifacts stage row");
+        // wtmp triggers an explicit unsupported binary diagnostic -> completed_with_diagnostics
+        assert_eq!(stage_status, "completed_with_diagnostics");
+        assert!(elapsed_ms.is_some());
+
+        // Verify no AWS secret values leaked anywhere in filesystem_entries or text_segments.
+        let secret_hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM filesystem_entries
+                  WHERE metadata_json LIKE '%SECRET_MUST_NOT_LEAK_999%'
+                     OR name LIKE '%SECRET_MUST_NOT_LEAK_999%'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check secret leakage");
+        assert_eq!(secret_hits, 0);
+        drop(conn);
+
+        // Now verify pre-cancelled execution leaves no falsely completed linux_cloud_artifacts stage.
+        let cancel_tracker = JobProgressTracker::new("linux-cancel-run", "analysis", None);
+        cancel_tracker.request_cancellation();
+        let cancel_run = NativeProcessingService::execute_analysis(&config, &cancel_tracker, None)
+            .expect("cancelled execution returns cleanly");
+        assert!(cancel_run.cancelled);
+
+        let conn = kdft_case::open_existing_case(&case_path).expect("reopen after cancel");
+        let cancelled_stage_status: String = conn
+            .query_row(
+                "SELECT status
+                   FROM processor_executions
+                  WHERE job_id = ?1 AND processor_name = 'linux_cloud_artifacts'",
+                rusqlite::params![cancel_run.job_id],
+                |row| row.get(0),
+            )
+            .expect("cancelled stage row");
+        assert_ne!(cancelled_stage_status, "completed");
+        assert_ne!(cancelled_stage_status, "completed_with_diagnostics");
+        drop(conn);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lvm_ext_vmdk_full_processing_acceptance_parses_linux_and_keeps_diagnostics_separate() {
+        let root = std::env::temp_dir().join(format!(
+            "kdft-lvm-ext-acceptance-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("create scratch root");
+        let case_path = root.join("lvm_ext_acceptance.kdft");
+        let fixture = kdft_case::test_fixtures::build_lvm_ext_vmdk(&root)
+            .expect("build LVM+EXT VMDK scratch fixture");
+
+        kdft_case::create_case(
+            &case_path,
+            kdft_case::CreateCaseOptions {
+                name: "LVM EXT Linux Acceptance".to_string(),
+                examiner_name: None,
+                case_number: None,
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )
+        .expect("create case");
+        let evidence_id = kdft_case::add_evidence(
+            &case_path,
+            kdft_case::AddEvidenceOptions {
+                path: fixture.vmdk_path.clone(),
+                kind: kdft_case::EvidenceKind::Image,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )
+        .expect("attach VMDK");
+
+        let mut config = NativeProcessingService::inspect_evidence(&case_path, evidence_id, None)
+            .expect("inspect LVM EXT VMDK");
+        config.preset = ProcessingPreset::IncidentResponseTriage;
+        config.processors = ProcessorGroupSelection::default();
+        config.processors.filesystem_metadata = true;
+        config.processors.linux_system_artifacts = true;
+        config.processors.aws_cloud_artifacts = true;
+
+        let tracker = JobProgressTracker::new("lvm-ext-acceptance", "analysis", None);
+        let run = NativeProcessingService::execute_analysis(&config, &tracker, None)
+            .expect("full analysis over LVM EXT VMDK");
+        assert!(!run.cancelled);
+        assert!(run.entries_indexed > 0);
+
+        let conn = kdft_case::open_existing_case(&case_path).expect("reopen case");
+        let (stage_status, diag_json): (String, String) = conn
+            .query_row(
+                "SELECT status, diagnostics_json
+                   FROM processor_executions
+                  WHERE job_id = ?1 AND processor_name = 'linux_cloud_artifacts'",
+                rusqlite::params![run.job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("linux_cloud_artifacts stage row");
+        assert_eq!(stage_status, "completed_with_diagnostics");
+        let diag: serde_json::Value = serde_json::from_str(&diag_json).expect("decode diag json");
+        assert_eq!(diag["sources_seen"].as_u64(), Some(5));
+        assert_eq!(diag["sources_parsed"].as_u64(), Some(4));
+        assert_eq!(diag["sources_failed"].as_u64(), Some(0));
+        assert_eq!(diag["sources_unsupported"].as_u64(), Some(1));
+        assert_eq!(diag["diagnostic_records_indexed"].as_u64(), Some(1));
+        assert_eq!(diag["linux_records_indexed"].as_u64(), Some(6));
+        assert_eq!(diag["records_indexed"].as_u64(), Some(6));
+        assert_eq!(diag["parse_error_count"].as_u64(), Some(0));
+        drop(conn);
+
+        // Coverage must report 6 parsed Linux artifacts (NOT 7 with the wtmp diagnostic row).
+        let coverage = NativeProcessingService::get_coverage_records(&case_path, Some(evidence_id))
+            .expect("coverage records");
+        let linux_cov = coverage
+            .iter()
+            .find(|c| c.group_name == "Linux System & Logs")
+            .expect("Linux System & Logs coverage row");
+        assert_eq!(linux_cov.count, 6);
+
+        // Proven UTC events (auth.log + Bash epoch + Zsh epoch) enter Timeline;
+        // raw-only zypp/history and wtmp diagnostic do NOT receive fake UTC timeline events.
+        let timeline = crate::timeline::NativeTimelineService::query_timeline(
+            &crate::timeline::TimelineQuery {
+                case_path: case_path.clone(),
+                evidence_id: Some(evidence_id),
+                from_utc: None,
+                to_utc: None,
+                category_filter: Some("Linux Artifacts".to_string()),
+                timestamp_type_filter: None,
+                text_filter: None,
+                page: 0,
+                page_size: 100,
+            },
+        )
+        .expect("query Linux timeline");
+        assert_eq!(timeline.total_matching, 3);
+        assert!(timeline
+            .events
+            .iter()
+            .all(|e| e.artifact_kind != "linux_package_event"
+                && e.artifact_kind != "linux_unsupported_source"));
+
+        // CSV v2 export separates parsed Linux rows (6) from diagnostic rows (1).
+        let csv_path = root.join("lvm_ext_linux.csv");
+        let export = crate::linux_cloud::NativeLinuxCloudExportService::export_normalized_csv(
+            &case_path,
+            &csv_path,
+            &crate::linux_cloud::LinuxCloudCsvExportOptions {
+                evidence_id: Some(evidence_id),
+            },
+        )
+        .expect("export normalized Linux CSV");
+        assert_eq!(export.rows_exported, 7);
+        assert_eq!(export.linux_rows, 6);
+        assert_eq!(export.aws_rows, 0);
+        assert_eq!(export.diagnostic_rows, 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }

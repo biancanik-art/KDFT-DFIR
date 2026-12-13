@@ -77,6 +77,21 @@ pub struct BrowseHistoryEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceVolumeRole {
+    PhysicalPartition,
+    LvmPhysicalVolume,
+    LvmLogicalVolume,
+    StandaloneEvidence,
+}
+
+impl Default for EvidenceVolumeRole {
+    fn default() -> Self {
+        Self::PhysicalPartition
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EvidenceVolume {
     pub index: usize,
     pub name: String,
@@ -86,6 +101,12 @@ pub struct EvidenceVolume {
     pub browsable: bool,
     pub is_bitlocker: bool,
     pub bitlocker_status: Option<String>,
+    /// Structured volume role reported by the image reader.  This is never
+    /// inferred from a display name.
+    #[serde(default)]
+    pub role: EvidenceVolumeRole,
+    #[serde(default)]
+    pub partition_number_one_based: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -154,6 +175,13 @@ impl NativeBrowseService {
                 let volumes = raw_volumes
                     .into_iter()
                     .map(|v| {
+                        let role = if v.lvm.is_some() {
+                            EvidenceVolumeRole::LvmLogicalVolume
+                        } else if v.filesystem == "LVM2" {
+                            EvidenceVolumeRole::LvmPhysicalVolume
+                        } else {
+                            EvidenceVolumeRole::PhysicalPartition
+                        };
                         let is_bitlocker = v.filesystem.contains("BitLocker")
                             || v.bitlocker.is_some()
                             || (!v.browsable && v.filesystem == "BitLocker (Locked)");
@@ -167,6 +195,8 @@ impl NativeBrowseService {
                             browsable: v.browsable && !is_bitlocker,
                             is_bitlocker,
                             bitlocker_status,
+                            role,
+                            partition_number_one_based: v.partition_number_one_based,
                         }
                     })
                     .collect();
@@ -183,6 +213,8 @@ impl NativeBrowseService {
                     browsable: true,
                     is_bitlocker: false,
                     bitlocker_status: None,
+                    role: EvidenceVolumeRole::StandaloneEvidence,
+                    partition_number_one_based: None,
                 }])
             }
             other => bail!("live browsing is not supported for {other} evidence"),
@@ -1350,6 +1382,7 @@ mod tests {
         let volumes = NativeBrowseService::list_volumes(&case_path, 1).expect("list volumes");
         assert_eq!(volumes.len(), 1);
         assert_eq!(volumes[0].filesystem, "LOCAL");
+        assert_eq!(volumes[0].role, EvidenceVolumeRole::StandaloneEvidence);
         assert!(volumes[0].browsable);
 
         let page1 = NativeBrowseService::read_directory_page(&case_path, 1, 0, "/", 0, 2, None)
@@ -1374,6 +1407,23 @@ mod tests {
 
         let _ = fs::remove_file(case_path);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_evidence_volume_json_defaults_to_physical_partition_role() {
+        let legacy = r#"{
+            "index": 1,
+            "name": "misleading-lvm-looking-name",
+            "filesystem": "EXT",
+            "start_offset": 1048576,
+            "size_bytes": 4096,
+            "browsable": true,
+            "is_bitlocker": false,
+            "bitlocker_status": null
+        }"#;
+        let volume: EvidenceVolume = serde_json::from_str(legacy).expect("legacy volume JSON");
+        assert_eq!(volume.role, EvidenceVolumeRole::PhysicalPartition);
+        assert_eq!(volume.partition_number_one_based, None);
     }
 
     #[test]

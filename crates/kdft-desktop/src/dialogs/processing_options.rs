@@ -467,6 +467,8 @@ mod tests {
             browsable: true,
             is_bitlocker: false,
             bitlocker_status: None,
+            role: Default::default(),
+            partition_number_one_based: None,
         }
     }
 

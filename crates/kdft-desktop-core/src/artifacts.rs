@@ -140,6 +140,16 @@ pub struct ArtifactRow {
     pub evtx_user: Option<String>,
     #[serde(default)]
     pub evtx_payload_preview: Option<String>,
+    #[serde(default)]
+    pub linux_time_display: Option<String>,
+    #[serde(default)]
+    pub linux_actor: Option<String>,
+    #[serde(default)]
+    pub linux_host_process: Option<String>,
+    #[serde(default)]
+    pub linux_action_result: Option<String>,
+    #[serde(default)]
+    pub linux_details_source: Option<String>,
     /// Indexed filesystem entry that owns the original evidence bytes for a
     /// parser-derived row.  This is intentionally separate from `id`: `id`
     /// identifies the decoded finding, while `source_entry_id` identifies the
@@ -709,6 +719,13 @@ impl NativeArtifactService {
                     .or_else(|| e.metadata_json.get("evtx_user_sid"))
                     .and_then(json_scalar_text);
                 let evtx_payload_preview = evtx_payload_preview(&e.metadata_json);
+                let (
+                    linux_time_display,
+                    linux_actor,
+                    linux_host_process,
+                    linux_action_result,
+                    linux_details_source,
+                ) = linux_artifact_row_projection(&e.metadata_json, &cat_main);
                 // A parser-emitted numeric reference is not byte provenance by
                 // itself.  Publish source actions only after the referenced
                 // entry is verified in this case and evidence source, then use
@@ -772,6 +789,11 @@ impl NativeArtifactService {
                     evtx_computer,
                     evtx_user,
                     evtx_payload_preview,
+                    linux_time_display,
+                    linux_actor,
+                    linux_host_process,
+                    linux_action_result,
+                    linux_details_source,
                     source_entry_id,
                     source_logical_path,
                     source_volume_index,
@@ -814,6 +836,199 @@ fn json_i64(value: &serde_json::Value) -> Option<i64> {
 
 fn json_usize(value: &serde_json::Value) -> Option<usize> {
     json_i64(value).and_then(|number| usize::try_from(number).ok())
+}
+
+fn bounded_display(input: &str, max_chars: usize) -> String {
+    let trimmed = input.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn linux_field<'a>(fields: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    fields
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+fn linux_scalar(fields: &serde_json::Value, key: &str) -> Option<String> {
+    fields
+        .get(key)
+        .and_then(json_scalar_text)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn linux_artifact_row_projection(
+    metadata: &serde_json::Value,
+    category_main: &str,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let is_linux = category_main == "Linux Artifacts"
+        || metadata.get("linux_cloud_family").and_then(|v| v.as_str()) == Some("linux");
+    if !is_linux {
+        return (None, None, None, None, None);
+    }
+
+    let fields = metadata
+        .get("normalized_fields")
+        .unwrap_or(&serde_json::Value::Null);
+    let kind = metadata
+        .get("artifact_kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    // Time: proven UTC takes priority; raw local/syslog timestamps are explicitly tagged "(raw)".
+    let time_display = metadata
+        .get("artifact_time_utc")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|s| bounded_display(s, 64))
+        .or_else(|| {
+            linux_field(fields, "raw_timestamp")
+                .map(|raw| bounded_display(&format!("{raw} (raw)"), 64))
+        });
+
+    // Artifact / Actor: human-readable artifact label + username/uid/group/package.
+    let kind_label = match kind {
+        "linux_auth_event" => "Auth",
+        "linux_audit_event" => "Audit",
+        "linux_syslog_event" => "Syslog",
+        "linux_package_event" => "Package",
+        "linux_shell_history" => "Shell",
+        "linux_account" => "Account",
+        "linux_group" => "Group",
+        "linux_host" => "Host",
+        "linux_unsupported_source" => "Unsupported",
+        other if !other.is_empty() => other,
+        _ => "Linux",
+    };
+    let actor_identity = match (
+        linux_field(fields, "username"),
+        linux_scalar(fields, "uid"),
+        linux_scalar(fields, "auid"),
+        linux_field(fields, "group_name"),
+    ) {
+        (Some(user), Some(uid), Some(auid), _) => format!("{user} (uid={uid}, auid={auid})"),
+        (Some(user), Some(uid), None, _) => format!("{user} (uid={uid})"),
+        (Some(user), None, Some(auid), _) => format!("{user} (auid={auid})"),
+        (Some(user), None, None, _) => user.to_string(),
+        (None, Some(uid), Some(auid), _) => format!("uid={uid}, auid={auid}"),
+        (None, Some(uid), None, _) => format!("uid={uid}"),
+        (None, None, Some(auid), _) => format!("auid={auid}"),
+        (None, None, None, Some(group)) => format!("group:{group}"),
+        _ => String::new(),
+    };
+    let actor = if actor_identity.is_empty() {
+        Some(bounded_display(kind_label, 120))
+    } else {
+        Some(bounded_display(
+            &format!("{kind_label} · {actor_identity}"),
+            120,
+        ))
+    };
+
+    // Host / Process: hostname + program[pid] or executable.
+    let process_part = match (
+        linux_field(fields, "program"),
+        linux_scalar(fields, "pid"),
+        linux_field(fields, "executable"),
+    ) {
+        (Some(prog), Some(pid), _) => Some(format!("{prog}[{pid}]")),
+        (Some(prog), None, _) => Some(prog.to_string()),
+        (None, Some(pid), Some(exe)) => Some(format!("{exe}[{pid}]")),
+        (None, None, Some(exe)) => Some(exe.to_string()),
+        (None, Some(pid), None) => Some(format!("pid={pid}")),
+        _ => None,
+    };
+    let host_process = match (linux_field(fields, "hostname"), process_part) {
+        (Some(host), Some(proc_)) => Some(bounded_display(&format!("{host} / {proc_}"), 120)),
+        (Some(host), None) => Some(bounded_display(host, 120)),
+        (None, Some(proc_)) => Some(bounded_display(&proc_, 120)),
+        (None, None) => None,
+    };
+
+    // Action / Result: action + result/severity/package.
+    let mut action_parts = Vec::new();
+    if let Some(action) = linux_field(fields, "action") {
+        action_parts.push(action.to_string());
+    } else if let Some(pkg) = linux_field(fields, "package") {
+        action_parts.push(pkg.to_string());
+    }
+    if let Some(result) = linux_field(fields, "result") {
+        action_parts.push(format!("[{result}]"));
+    } else if let Some(sev) = linux_field(fields, "severity") {
+        action_parts.push(format!("[{sev}]"));
+    }
+    let action_result =
+        (!action_parts.is_empty()).then(|| bounded_display(&action_parts.join(" "), 120));
+
+    // Details / Source: concise high-signal summary + source_log:line_number.
+    let mut detail_parts = Vec::new();
+    if let Some(reason) = linux_field(fields, "unsupported_reason") {
+        detail_parts.push(bounded_display(reason, 120));
+    } else if let Some(cmd) = linux_field(fields, "command") {
+        detail_parts.push(format!("cmd={}", bounded_display(cmd, 110)));
+    } else if let Some(pkg) = linux_field(fields, "package") {
+        let pkg_desc = match (
+            linux_field(fields, "version"),
+            linux_field(fields, "architecture"),
+            linux_field(fields, "repository"),
+        ) {
+            (Some(ver), Some(arch), Some(repo)) => format!("{pkg} {ver} ({arch}, {repo})"),
+            (Some(ver), Some(arch), None) => format!("{pkg} {ver} ({arch})"),
+            (Some(ver), None, _) => format!("{pkg} {ver}"),
+            _ => pkg.to_string(),
+        };
+        detail_parts.push(bounded_display(&pkg_desc, 120));
+    } else if let Some(src_ip) = linux_field(fields, "src_address") {
+        detail_parts.push(format!("src={src_ip}"));
+        if let Some(msg) = linux_field(fields, "message") {
+            detail_parts.push(bounded_display(msg, 90));
+        }
+    } else if let Some(msg) = linux_field(fields, "message") {
+        detail_parts.push(bounded_display(msg, 120));
+    } else if let Some(home) = linux_field(fields, "home") {
+        let shell = linux_field(fields, "shell").unwrap_or("-");
+        detail_parts.push(format!("home={home} shell={shell}"));
+    } else if let Some(pretty) = linux_field(fields, "pretty_name") {
+        detail_parts.push(bounded_display(pretty, 120));
+    }
+
+    let source_ref = match (
+        linux_field(fields, "source_log")
+            .or_else(|| metadata.get("source_path_exact").and_then(|v| v.as_str())),
+        linux_scalar(fields, "line_number"),
+    ) {
+        (Some(src), Some(line)) => Some(format!("{src}:{line}")),
+        (Some(src), None) => Some(src.to_string()),
+        _ => None,
+    };
+    if let Some(src) = source_ref {
+        detail_parts.push(format!("({src})"));
+    }
+    let details_source =
+        (!detail_parts.is_empty()).then(|| bounded_display(&detail_parts.join(" "), 200));
+
+    (
+        time_display,
+        actor,
+        host_process,
+        action_result,
+        details_source,
+    )
 }
 
 fn evtx_payload_preview(metadata: &serde_json::Value) -> Option<String> {
@@ -1697,6 +1912,149 @@ mod tests {
         assert_eq!(page.rows[0].source_entry_id, None);
         assert_eq!(page.rows[0].source_logical_path, None);
         assert_eq!(page.rows[0].source_volume_index, None);
+
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn linux_artifact_rows_project_bounded_normalized_fields_and_verified_source() {
+        let (path, conn) = fixture_case("linux-projection");
+        conn.execute(
+            "INSERT INTO filesystem_entries(
+                 case_id, evidence_id, parent_id, logical_path, name, entry_kind, size_bytes, metadata_json
+             ) VALUES (
+                 1, 1, NULL, '/var/log/auth.log', 'auth.log', 'file', 512, '{}'
+             )",
+            [],
+        )
+        .unwrap();
+        let source_id = conn.last_insert_rowid();
+
+        let auth_meta = serde_json::json!({
+            "artifact_kind": "linux_auth_event",
+            "linux_cloud_derived": true,
+            "linux_cloud_family": "linux",
+            "category_main": "Linux Artifacts",
+            "category_sub": "Authentication Logs",
+            "source_entry_id": source_id,
+            "source_path_exact": "/var/log/auth.log",
+            "artifact_time_utc": "2026-04-01T10:15:22Z",
+            "normalized_fields": {
+                "raw_timestamp": "2026-04-01T12:15:22+02:00",
+                "hostname": "suse-node",
+                "program": "sshd",
+                "pid": "4312",
+                "username": "alice",
+                "src_address": "10.0.0.50",
+                "action": "ssh_accepted_publickey",
+                "result": "success",
+                "source_log": "auth.log",
+                "line_number": 7,
+                "message": "Accepted publickey for alice from 10.0.0.50 port 51234 ssh2"
+            }
+        });
+        let raw_syslog_meta = serde_json::json!({
+            "artifact_kind": "linux_syslog_event",
+            "linux_cloud_derived": true,
+            "linux_cloud_family": "linux",
+            "category_main": "Linux Artifacts",
+            "category_sub": "System Logs",
+            "source_entry_id": 999_999,
+            "source_path_exact": "/var/log/messages",
+            "artifact_time_utc": null,
+            "normalized_fields": {
+                "raw_timestamp": "Oct 12 08:14:22",
+                "hostname": "suse-node",
+                "program": "kernel",
+                "severity": "warning",
+                "source_log": "messages",
+                "line_number": 3,
+                "message": "link is down"
+            }
+        });
+        conn.execute(
+            "INSERT INTO filesystem_entries(
+                 case_id, evidence_id, parent_id, logical_path, name, entry_kind, metadata_json
+             ) VALUES (
+                 1, 1, NULL, '/Parsed Artifacts/Linux/auth.record', 'ssh_accepted_publickey (alice)', 'record', ?1
+             )",
+            [auth_meta.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO filesystem_entries(
+                 case_id, evidence_id, parent_id, logical_path, name, entry_kind, metadata_json
+             ) VALUES (
+                 1, 1, NULL, '/Parsed Artifacts/Linux/syslog.record', 'kernel (messages:3)', 'record', ?1
+             )",
+            [raw_syslog_meta.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO audit_events(case_id, event_type, actor, object_type, object_id, details_json)
+             VALUES (1, 'populate', 'test', 'case', 1, '{}')",
+            [],
+        )
+        .unwrap();
+
+        let page = NativeArtifactService::query_artifacts_page_snapshot(&ArtifactPageQuery {
+            case_path: path.clone(),
+            evidence_id: Some(1),
+            request_id: 9,
+            category_main: "Linux Artifacts".to_string(),
+            category_sub: None,
+            name_filter: None,
+            extension_filter: None,
+            entry_type_filter: None,
+            deleted_only: false,
+            date_from_utc: None,
+            date_to_utc: None,
+            cursor: None,
+            limit: 100,
+        })
+        .unwrap();
+
+        assert_eq!(page.rows.len(), 2);
+        let auth = page
+            .rows
+            .iter()
+            .find(|r| r.artifact_kind.as_deref() == Some("linux_auth_event"))
+            .unwrap();
+        assert_eq!(
+            auth.linux_time_display.as_deref(),
+            Some("2026-04-01T10:15:22Z")
+        );
+        assert_eq!(auth.linux_actor.as_deref(), Some("Auth · alice"));
+        assert_eq!(
+            auth.linux_host_process.as_deref(),
+            Some("suse-node / sshd[4312]")
+        );
+        assert_eq!(
+            auth.linux_action_result.as_deref(),
+            Some("ssh_accepted_publickey [success]")
+        );
+        assert!(auth
+            .linux_details_source
+            .as_deref()
+            .is_some_and(|d| d.contains("10.0.0.50") && d.contains("auth.log:7")));
+        // Verified byte-backed source entry is resolved; unverified source IDs are rejected.
+        assert_eq!(auth.source_entry_id, Some(source_id));
+        assert_eq!(
+            auth.source_logical_path.as_deref(),
+            Some("/var/log/auth.log")
+        );
+
+        let syslog = page
+            .rows
+            .iter()
+            .find(|r| r.artifact_kind.as_deref() == Some("linux_syslog_event"))
+            .unwrap();
+        assert_eq!(
+            syslog.linux_time_display.as_deref(),
+            Some("Oct 12 08:14:22 (raw)")
+        );
+        assert_eq!(syslog.source_entry_id, None);
 
         drop(conn);
         let _ = std::fs::remove_file(path);

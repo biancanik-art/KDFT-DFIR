@@ -14,11 +14,11 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_TIMELINE_PAGE_SIZE: usize = 100;
 pub const MAX_TIMELINE_PAGE_SIZE: usize = 1_000;
-// Version 2 reads the canonical timestamp fields emitted by the current
-// browser and EVTX parsers. Version 1 only recognized the legacy
-// `visit_time`/`time_created` keys, so a fully parsed case could display only
-// raw filesystem timestamps and omit every decoded EVTX event.
-const TIMELINE_PROJECTION_VERSION: i64 = 2;
+// Version 3 extends Version 2 with proven-UTC Linux/AWS normalized artifact
+// events (`linux_cloud_derived = 1` with non-null `artifact_time_utc`). Rows
+// with only raw local/syslog timestamps have `artifact_time_utc = null` and
+// never receive fabricated UTC timeline entries.
+const TIMELINE_PROJECTION_VERSION: i64 = 3;
 const TIMELINE_SEARCH_PROJECTION_VERSION: i64 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -580,7 +580,10 @@ fn ensure_timeline_projection_schema(conn: &Connection) -> Result<()> {
         "DROP TRIGGER IF EXISTS kdft_timeline_entry_insert_v1;
          DROP TRIGGER IF EXISTS kdft_timeline_entry_update_v1;
          DROP TRIGGER IF EXISTS kdft_timeline_entry_delete_v1;
-         CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_insert_v2
+         DROP TRIGGER IF EXISTS kdft_timeline_entry_insert_v2;
+         DROP TRIGGER IF EXISTS kdft_timeline_entry_update_v2;
+         DROP TRIGGER IF EXISTS kdft_timeline_entry_delete_v2;
+         CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_insert_v3
              AFTER INSERT ON filesystem_entries
              WHEN EXISTS(
                  SELECT 1 FROM timeline_projection_state
@@ -589,7 +592,7 @@ fn ensure_timeline_projection_schema(conn: &Connection) -> Result<()> {
          BEGIN
              {insert}
          END;
-         CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_update_v2
+         CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_update_v3
              AFTER UPDATE OF evidence_id, metadata_json ON filesystem_entries
              WHEN EXISTS(
                  SELECT 1 FROM timeline_projection_state
@@ -599,7 +602,7 @@ fn ensure_timeline_projection_schema(conn: &Connection) -> Result<()> {
              DELETE FROM timeline_events WHERE entry_id = NEW.id;
              {insert}
          END;
-         CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_delete_v2
+         CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_delete_v3
              AFTER DELETE ON filesystem_entries
          BEGIN
              DELETE FROM timeline_events WHERE entry_id = OLD.id;
@@ -631,6 +634,9 @@ fn timeline_projection_trigger_inserts() -> String {
         "COALESCE(json_extract({metadata}, '$.evtx_logged_utc'), json_extract({metadata}, '$.time_created'))"
     );
     let registry = format!("json_extract({metadata}, '$.registry_key_last_write_utc')");
+    let linux_cloud = format!("json_extract({metadata}, '$.artifact_time_utc')");
+    let linux_cloud_derived =
+        format!("COALESCE(json_extract({metadata}, '$.linux_cloud_derived'), 0) = 1");
 
     [
         timeline_projection_trigger_insert(
@@ -678,6 +684,15 @@ fn timeline_projection_trigger_inserts() -> String {
             "'Windows Registry'",
             Some(&format!("{artifact_kind} = 'registry_key'")),
         ),
+        timeline_projection_trigger_insert(
+            &linux_cloud,
+            "Linux/AWS Event",
+            "Parsed Linux/AWS artifact event time (proven UTC only; raw local/syslog timestamps are excluded)",
+            "Parsed Linux/AWS artifact",
+            &artifact_kind,
+            &category,
+            Some(&linux_cloud_derived),
+        ),
     ]
     .join("\n")
 }
@@ -724,7 +739,10 @@ fn timeline_projection_backfill_sql() -> &'static str {
                  'Parsed event-log artifact', 'Windows Event Logs'),
              (5, 'Registry Last Write',
                  'Parsed Registry key LastWrite timestamp (UTC); Registry values do not have an individual modification timestamp',
-                 'Parsed Registry artifact', 'Windows Registry')
+                 'Parsed Registry artifact', 'Windows Registry'),
+             (6, 'Linux/AWS Event',
+                 'Parsed Linux/AWS artifact event time (proven UTC only; raw local/syslog timestamps are excluded)',
+                 'Parsed Linux/AWS artifact', NULL)
        ), raw_events AS (
            SELECT fe.id AS entry_id, fe.evidence_id, event_types.event_kind,
                   CASE event_types.event_kind
@@ -746,6 +764,11 @@ fn timeline_projection_backfill_sql() -> &'static str {
                          json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.evtx_logged_utc'),
                          json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.time_created'))
                     WHEN 5 THEN json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.registry_key_last_write_utc')
+                    WHEN 6 THEN CASE
+                        WHEN COALESCE(json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.linux_cloud_derived'), 0) = 1
+                        THEN json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.artifact_time_utc')
+                        ELSE NULL
+                    END
                   END AS timestamp_utc,
                   event_types.timestamp_type, event_types.basis, event_types.event_origin,
                   COALESCE(
@@ -1303,9 +1326,78 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
+        let v3_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master
+                  WHERE type = 'trigger' AND name LIKE 'kdft_timeline_entry_%_v3'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert_eq!(v1_count, 0);
-        assert_eq!(v2_count, 3);
+        assert_eq!(v2_count, 0);
+        assert_eq!(v3_count, 3);
         drop(conn);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn linux_proven_utc_events_enter_timeline_while_raw_only_syslog_rows_do_not() {
+        let path = timeline_test_db();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO filesystem_entries VALUES(50, 7, '/Parsed Artifacts/Linux/audit.record', 'USER_LOGIN (alice)', 0, ?1)",
+            [serde_json::json!({
+                "artifact_kind": "linux_audit_event",
+                "linux_cloud_derived": true,
+                "linux_cloud_family": "linux",
+                "category_main": "Linux Artifacts",
+                "artifact_time_utc": "2026-04-01T10:15:22.123Z",
+                "normalized_fields": {
+                    "raw_timestamp": "audit(1775038522.123:42)",
+                    "username": "alice"
+                }
+            })
+            .to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO filesystem_entries VALUES(51, 7, '/Parsed Artifacts/Linux/syslog.record', 'sshd (messages:1)', 0, ?1)",
+            [serde_json::json!({
+                "artifact_kind": "linux_syslog_event",
+                "linux_cloud_derived": true,
+                "linux_cloud_family": "linux",
+                "category_main": "Linux Artifacts",
+                "artifact_time_utc": null,
+                "normalized_fields": {
+                    "raw_timestamp": "Oct 12 08:14:22",
+                    "program": "sshd"
+                }
+            })
+            .to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let page = NativeTimelineService::query_timeline(&TimelineQuery {
+            case_path: path.clone(),
+            evidence_id: Some(7),
+            from_utc: None,
+            to_utc: None,
+            category_filter: Some("Linux Artifacts".to_string()),
+            timestamp_type_filter: None,
+            text_filter: None,
+            page: 0,
+            page_size: 100,
+        })
+        .unwrap();
+
+        assert_eq!(page.total_matching, 1);
+        assert_eq!(page.events[0].entry_id, 50);
+        assert_eq!(page.events[0].timestamp_utc, "2026-04-01T10:15:22.123Z");
+        assert_eq!(page.events[0].timestamp_type, "Linux/AWS Event");
+        assert_eq!(page.events[0].category, "Linux Artifacts");
+        assert!(page.events.iter().all(|e| e.entry_id != 51));
         std::fs::remove_file(path).unwrap();
     }
 

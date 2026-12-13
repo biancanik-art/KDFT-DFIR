@@ -238,6 +238,7 @@ pub fn show(
         let is_browser_cache = state.selected_category.as_deref() == Some("Web Activity")
             && state.selected_sub_category.as_deref() == Some("Cache");
         let is_evtx = selected_is_evtx;
+        let is_linux = state.selected_category.as_deref() == Some("Linux Artifacts");
 
         // Paginated Records Table (No permanent Action buttons on rows)
         egui::ScrollArea::both()
@@ -280,6 +281,13 @@ pub fn show(
                                 ui.strong("Provider / Channel");
                                 ui.strong("Computer / User");
                                 ui.strong("Decoded Payload");
+                            } else if is_linux {
+                                ui.strong("ID");
+                                ui.strong("Time");
+                                ui.strong("Artifact / Actor");
+                                ui.strong("Host / Process");
+                                ui.strong("Action / Result");
+                                ui.strong("Details / Source");
                             } else {
                                 ui.strong("ID");
                                 ui.strong("Name");
@@ -510,6 +518,21 @@ pub fn show(
                                                 .unwrap_or("No named payload fields"),
                                         )
                                         .monospace(),
+                                    );
+                                    (r1, r2, r3, r4, r5)
+                                } else if is_linux {
+                                    let [c_time, c_actor, c_host_proc, c_action, c_details] =
+                                        linux_artifact_table_cells(row);
+                                    let r1 = ui.selectable_label(selected, c_time);
+                                    let r2 = ui.selectable_label(selected, c_actor);
+                                    let r3 = ui.selectable_label(
+                                        selected,
+                                        RichText::new(c_host_proc).monospace(),
+                                    );
+                                    let r4 = ui.selectable_label(selected, c_action);
+                                    let r5 = ui.selectable_label(
+                                        selected,
+                                        RichText::new(c_details).monospace(),
                                     );
                                     (r1, r2, r3, r4, r5)
                                 } else {
@@ -767,6 +790,44 @@ fn format_bytes(bytes: Option<u64>) -> String {
     }
 }
 
+/// Formats the five non-ID columns of the Desktop Linux Artifacts table:
+/// `Time | Artifact / Actor | Host / Process | Action / Result | Details / Source`.
+/// Uses only bounded normalized fields projected into `ArtifactRow`.
+pub(crate) fn linux_artifact_table_cells(row: &ArtifactRow) -> [String; 5] {
+    let time = row
+        .linux_time_display
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Not recorded")
+        .to_string();
+    let actor = row
+        .linux_actor
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&row.display_name)
+        .to_string();
+    let host_process = row
+        .linux_host_process
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("-")
+        .to_string();
+    let action_result = row
+        .linux_action_result
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&row.category_sub)
+        .to_string();
+    let details_source = row
+        .linux_details_source
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or(row.source_logical_path.as_deref())
+        .unwrap_or(&row.logical_path)
+        .to_string();
+    [time, actor, host_process, action_result, details_source]
+}
+
 /// Synthetic decoded records do not own evidence bytes.  They are eligible for
 /// hex viewing only when the parser persisted a source-entry relationship.
 /// This prevents `/Parsed Artifacts/.../*.record` JSON projections from being
@@ -870,5 +931,84 @@ mod tests {
         );
         assert!(tooltip.contains("abcdef12-3456"));
         assert!(tooltip.contains("not a hardware device identifier"));
+    }
+
+    #[test]
+    fn linux_artifact_table_renders_readable_six_columns_and_protects_synthetic_hex() {
+        let verified_linux_row = ArtifactRow {
+            id: 101,
+            evidence_id: 1,
+            display_name: "ssh_accepted_publickey (alice)".to_string(),
+            logical_path: "/Parsed Artifacts/Linux/10/00000001.record".to_string(),
+            entry_kind: "record".to_string(),
+            size_bytes: None,
+            created_at: None,
+            modified_at: None,
+            category_main: "Linux Artifacts".to_string(),
+            category_sub: "Authentication Logs".to_string(),
+            is_deleted: false,
+            artifact_kind: Some("linux_auth_event".to_string()),
+            processor: Some("kdft-linux-aws-artifacts-v2".to_string()),
+            has_warnings: false,
+            key_path: None,
+            value_name: None,
+            value_type: None,
+            value_preview: None,
+            key_last_written: None,
+            registry_timestamp_utc: None,
+            registry_source_hive: None,
+            registry_decoded_summary: None,
+            browser_url: None,
+            visit_time_utc: None,
+            visit_origin: None,
+            visit_source_label: None,
+            browser_family: None,
+            browser_profile: None,
+            originator_sync_guid_short: None,
+            originator_sync_guid_full: None,
+            originator_sync_guid_note: None,
+            cache_presence: None,
+            cache_device_origin: None,
+            cache_provenance_note: None,
+            cache_created_utc: None,
+            cache_http_status_code: None,
+            cache_entry_state: None,
+            cache_content_type: None,
+            cache_body_size_bytes: None,
+            evtx_timestamp_utc: None,
+            evtx_event_id: None,
+            evtx_event_title: None,
+            evtx_level: None,
+            evtx_provider: None,
+            evtx_channel: None,
+            evtx_computer: None,
+            evtx_user: None,
+            evtx_payload_preview: None,
+            linux_time_display: Some("2026-04-01T10:15:22Z".to_string()),
+            linux_actor: Some("Auth · alice".to_string()),
+            linux_host_process: Some("suse-node / sshd[4312]".to_string()),
+            linux_action_result: Some("ssh_accepted_publickey [success]".to_string()),
+            linux_details_source: Some("src=10.0.0.50 (auth.log:7)".to_string()),
+            source_entry_id: Some(10),
+            source_logical_path: Some("/var/log/auth.log".to_string()),
+            source_volume_index: Some(0),
+        };
+        let cells = linux_artifact_table_cells(&verified_linux_row);
+        assert_eq!(cells[0], "2026-04-01T10:15:22Z");
+        assert_eq!(cells[1], "Auth · alice");
+        assert_eq!(cells[2], "suse-node / sshd[4312]");
+        assert_eq!(cells[3], "ssh_accepted_publickey [success]");
+        assert_eq!(cells[4], "src=10.0.0.50 (auth.log:7)");
+        // Verified source_entry_id links to the real byte-backed source file.
+        assert!(artifact_has_hex_target(&verified_linux_row));
+
+        // Synthetic Linux .record without a verified source_entry_id must NOT fabricate Hex availability.
+        let mut unverified_synthetic = verified_linux_row.clone();
+        unverified_synthetic.source_entry_id = None;
+        unverified_synthetic.source_logical_path = None;
+        unverified_synthetic.linux_time_display = Some("Oct 12 08:14:22 (raw)".to_string());
+        let raw_cells = linux_artifact_table_cells(&unverified_synthetic);
+        assert_eq!(raw_cells[0], "Oct 12 08:14:22 (raw)");
+        assert!(!artifact_has_hex_target(&unverified_synthetic));
     }
 }

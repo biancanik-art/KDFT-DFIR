@@ -159,7 +159,27 @@ pub struct KDFTDesktopApp {
     pub pending_intake_verification: Option<kdft_desktop_core::EvidenceIntegrityRequest>,
     pub hex_viewer_origin_tab: Option<TopLevelTab>,
     pub non_browse_hex_expanded: bool,
+    non_browse_hex_requested_height: Option<f32>,
     startup_window_restore_frames: u8,
+}
+
+const NON_BROWSE_HEX_PANEL_ID: &str = "non_browse_hex_viewer_panel";
+const NON_BROWSE_HEX_COMPACT_HEIGHT: f32 = 320.0;
+const NON_BROWSE_HEX_EXPANDED_HEIGHT: f32 = 560.0;
+const NON_BROWSE_HEX_MIN_HEIGHT: f32 = 180.0;
+const NON_BROWSE_HEX_MAX_HEIGHT: f32 = 700.0;
+
+fn set_bottom_panel_height(parent_ui: &egui::Ui, id_salt: &str, requested_height: f32) {
+    let available = parent_ui.available_rect_before_wrap();
+    let maximum = NON_BROWSE_HEX_MAX_HEIGHT.min(available.height());
+    let minimum = NON_BROWSE_HEX_MIN_HEIGHT.min(maximum);
+    let height = requested_height.clamp(minimum, maximum);
+    let mut outer_rect = available;
+    outer_rect.set_top(outer_rect.bottom() - height);
+    let panel_id = parent_ui.scope_id().with_salt(egui::IdSalt::new(id_salt));
+    parent_ui.ctx().data_mut(|data| {
+        data.insert_persisted(panel_id, egui::containers::PanelState { outer_rect });
+    });
 }
 
 impl KDFTDesktopApp {
@@ -301,6 +321,7 @@ impl KDFTDesktopApp {
             pending_intake_verification: None,
             hex_viewer_origin_tab: None,
             non_browse_hex_expanded: false,
+            non_browse_hex_requested_height: None,
             startup_window_restore_frames: 4,
         };
 
@@ -352,7 +373,6 @@ impl KDFTDesktopApp {
         self.hex_request_id = self.hex_request_id.wrapping_add(1);
         self.hex_pending = None;
         self.hex_viewer_origin_tab = None;
-        self.non_browse_hex_expanded = false;
         self.hex_viewer_state = HexViewerState::default();
     }
 
@@ -1068,6 +1088,9 @@ impl KDFTDesktopApp {
         // selection that produced it.  Never retain an unpinned byte buffer
         // while moving to another evidence source.
         self.clear_browse_preview();
+        self.browse_volumes.clear();
+        self.browse_page = None;
+        self.active_volume_identity = None;
         self.browse_loading = true;
         self.browse_error = None;
         let (sender, receiver) = mpsc::channel();
@@ -4363,6 +4386,11 @@ impl KDFTDesktopApp {
             };
             if ui.button(label).clicked() {
                 self.non_browse_hex_expanded = !self.non_browse_hex_expanded;
+                self.non_browse_hex_requested_height = Some(if self.non_browse_hex_expanded {
+                    NON_BROWSE_HEX_EXPANDED_HEIGHT
+                } else {
+                    NON_BROWSE_HEX_COMPACT_HEIGHT
+                });
             }
         });
         ui.horizontal(|ui| {
@@ -4602,17 +4630,17 @@ impl eframe::App for KDFTDesktopApp {
             && self.active_tab != TopLevelTab::Browse
             && self.hex_viewer_origin_tab == Some(self.active_tab);
         if non_browse_hex_visible {
-            let (panel_id, default_height) = if self.non_browse_hex_expanded {
-                ("non_browse_hex_viewer_panel_expanded", 560.0)
-            } else {
-                ("non_browse_hex_viewer_panel_compact", 320.0)
-            };
-            egui::Panel::bottom(panel_id)
+            if let Some(requested_height) = self.non_browse_hex_requested_height.take() {
+                set_bottom_panel_height(ui, NON_BROWSE_HEX_PANEL_ID, requested_height);
+            }
+            let panel_response = egui::Panel::bottom(NON_BROWSE_HEX_PANEL_ID)
                 .resizable(true)
-                .default_size(default_height)
-                .min_size(180.0)
-                .max_size(700.0)
+                .default_size(NON_BROWSE_HEX_COMPACT_HEIGHT)
+                .min_size(NON_BROWSE_HEX_MIN_HEIGHT)
+                .max_size(NON_BROWSE_HEX_MAX_HEIGHT)
                 .show(ui, |ui| self.show_non_browse_hex_panel(&ctx, ui));
+            self.non_browse_hex_expanded = panel_response.response.rect.height()
+                >= (NON_BROWSE_HEX_COMPACT_HEIGHT + NON_BROWSE_HEX_EXPANDED_HEIGHT) * 0.5;
         }
 
         // Artifact details live in a dedicated resizable panel so long records
@@ -4789,12 +4817,63 @@ impl eframe::App for KDFTDesktopApp {
                                 }
                             }
                         }
+                        evidence::EvidenceViewAction::BrowseVolume {
+                            evidence_id,
+                            volume_position,
+                        } => {
+                            self.active_tab = TopLevelTab::Browse;
+                            self.browse_evidence_id = Some(evidence_id);
+                            self.selected_evidence_id = Some(evidence_id);
+                            if let Some(page) = &self.evidence_page {
+                                if let Some(item) =
+                                    page.items.iter().find(|item| item.id == evidence_id)
+                                {
+                                    self.browse_evidence_name = item.display_name.clone();
+                                }
+                            }
+                            if let Some(volume) = self.browse_volumes.get(volume_position).cloned() {
+                                self.browse_selected_volume = volume_position;
+                                self.browse_history_back.clear();
+                                self.browse_history_forward.clear();
+                                self.browse_path = "/".to_string();
+                                self.selected_browser_entry = None;
+                                self.active_volume_identity = Some(VolumeIdentity::new(
+                                    self.summary.as_ref().map(|summary| summary.id).unwrap_or(0),
+                                    evidence_id,
+                                    volume_position,
+                                    volume.start_offset,
+                                    volume.size_bytes,
+                                    volume.filesystem.clone(),
+                                    if volume.is_bitlocker {
+                                        Some("BitLocker".to_string())
+                                    } else {
+                                        None
+                                    },
+                                    None,
+                                ));
+                                self.begin_browse_directory(
+                                    ctx.clone(),
+                                    evidence_id,
+                                    volume_position,
+                                    "/".to_string(),
+                                    0,
+                                );
+                            } else {
+                                self.browse_error = Some(format!(
+                                    "Volume position {volume_position} is no longer available. Refresh the evidence selection."
+                                ));
+                            }
+                        }
                         evidence::EvidenceViewAction::ViewRawBytes(id) => {
                             if let Some(case_path) = self.opened_path.clone() {
+                                self.evidence_detail_tab = EvidenceDetailTab::HexAscii;
                                 self.hex_viewer_state.active = true;
                                 self.hex_viewer_state.source_namespace =
                                     ByteSourceNamespace::AbsoluteDecodedMedia;
                                 self.hex_viewer_state.evidence_id = Some(id);
+                                self.hex_viewer_state.current_offset = 0;
+                                self.hex_viewer_state.logical_path =
+                                    "Raw decoded media".to_string();
                                 self.begin_hex_read(
                                     ctx.clone(),
                                     BoundedByteRequest::simple(
@@ -4808,6 +4887,60 @@ impl eframe::App for KDFTDesktopApp {
                                         512,
                                         true,
                                     ),
+                                );
+                            }
+                        }
+                        evidence::EvidenceViewAction::ViewVolumeRawBytes {
+                            evidence_id,
+                            volume_position,
+                            absolute_start_offset,
+                        } => {
+                            let volume = self.browse_volumes.get(volume_position).cloned();
+                            if let (Some(case_path), Some(volume)) =
+                                (self.opened_path.clone(), volume)
+                            {
+                                let raw_mapping_is_proven = matches!(
+                                    volume.role,
+                                    EvidenceVolumeRole::PhysicalPartition
+                                        | EvidenceVolumeRole::LvmPhysicalVolume
+                                );
+                                if !raw_mapping_is_proven
+                                    || volume.start_offset != absolute_start_offset
+                                {
+                                    self.evidence_error = Some(
+                                        "Raw media was not opened because this volume has no proven direct physical mapping."
+                                            .to_string(),
+                                    );
+                                } else {
+                                    self.evidence_detail_tab = EvidenceDetailTab::HexAscii;
+                                    self.hex_viewer_state.active = true;
+                                    self.hex_viewer_state.source_namespace =
+                                        ByteSourceNamespace::AbsoluteDecodedMedia;
+                                    self.hex_viewer_state.evidence_id = Some(evidence_id);
+                                    self.hex_viewer_state.current_offset = volume.start_offset;
+                                    self.hex_viewer_state.logical_path = format!(
+                                        "Raw media · {} · absolute 0x{:X}",
+                                        volume.name, volume.start_offset
+                                    );
+                                    self.begin_hex_read(
+                                        ctx.clone(),
+                                        BoundedByteRequest::simple(
+                                            case_path,
+                                            evidence_id,
+                                            volume_position,
+                                            None,
+                                            None,
+                                            ByteSourceNamespace::AbsoluteDecodedMedia,
+                                            volume.start_offset,
+                                            512,
+                                            true,
+                                        ),
+                                    );
+                                }
+                            } else {
+                                self.evidence_error = Some(
+                                    "The selected volume is no longer available. Refresh the evidence selection."
+                                        .to_string(),
                                 );
                             }
                         }
@@ -6931,5 +7064,50 @@ pub fn format_size(size: Option<i64>) -> String {
         format!("{:.2} KiB", size as f64 / KIB as f64)
     } else {
         format!("{size} B")
+    }
+}
+
+#[cfg(test)]
+mod non_browse_panel_tests {
+    use super::*;
+
+    #[test]
+    fn non_browse_hex_panel_uses_one_persisted_id_and_clamps_requested_height() {
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1_200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw_input, |ui| {
+            let panel_id = ui
+                .scope_id()
+                .with_salt(egui::IdSalt::new(NON_BROWSE_HEX_PANEL_ID));
+            set_bottom_panel_height(ui, NON_BROWSE_HEX_PANEL_ID, 430.0);
+            let first = egui::containers::PanelState::load(ui.ctx(), panel_id)
+                .expect("requested panel state must be persisted");
+            assert_eq!(first.outer_rect.height(), 430.0);
+
+            set_bottom_panel_height(ui, NON_BROWSE_HEX_PANEL_ID, 5_000.0);
+            let second = egui::containers::PanelState::load(ui.ctx(), panel_id)
+                .expect("the same stable panel ID must be updated");
+            assert_eq!(second.outer_rect.height(), NON_BROWSE_HEX_MAX_HEIGHT);
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn closing_hex_viewer_preserves_the_examiner_pane_preference() {
+        let mut app = KDFTDesktopApp::empty();
+        app.non_browse_hex_expanded = true;
+        app.non_browse_hex_requested_height = Some(NON_BROWSE_HEX_EXPANDED_HEIGHT);
+        app.clear_hex_viewer();
+        assert!(app.non_browse_hex_expanded);
+        assert_eq!(
+            app.non_browse_hex_requested_height,
+            Some(NON_BROWSE_HEX_EXPANDED_HEIGHT)
+        );
     }
 }

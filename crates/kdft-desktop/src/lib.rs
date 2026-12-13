@@ -2119,6 +2119,8 @@ mod tests {
             browsable: true,
             is_bitlocker: true,
             bitlocker_status: Some("Locked".to_string()),
+            role: Default::default(),
+            partition_number_one_based: None,
         };
 
         // When locked (is_unlocked = false), label shows locked
@@ -2905,6 +2907,8 @@ mod tests {
                     browsable: true,
                     is_bitlocker: false,
                     bitlocker_status: None,
+                    role: Default::default(),
+                    partition_number_one_based: None,
                 },
                 EvidenceVolume {
                     index: 2,
@@ -2915,6 +2919,8 @@ mod tests {
                     browsable: false,
                     is_bitlocker: true,
                     bitlocker_status: Some("Locked".to_string()),
+                    role: Default::default(),
+                    partition_number_one_based: None,
                 },
             ],
             volume_details: Vec::new(),
@@ -2996,6 +3002,8 @@ mod tests {
                     browsable: true,
                     is_bitlocker: false,
                     bitlocker_status: None,
+                    role: Default::default(),
+                    partition_number_one_based: None,
                 },
                 EvidenceVolume {
                     index: 2,
@@ -3006,6 +3014,8 @@ mod tests {
                     browsable: true,
                     is_bitlocker: true,
                     bitlocker_status: Some("Unlocked".to_string()),
+                    role: Default::default(),
+                    partition_number_one_based: None,
                 },
                 EvidenceVolume {
                     index: 3,
@@ -3016,6 +3026,8 @@ mod tests {
                     browsable: true,
                     is_bitlocker: true,
                     bitlocker_status: Some("Unlocked".to_string()),
+                    role: Default::default(),
+                    partition_number_one_based: None,
                 },
             ],
             volume_details: Vec::new(),
@@ -3285,6 +3297,11 @@ mod tests {
                     evtx_computer: None,
                     evtx_user: None,
                     evtx_payload_preview: None,
+                    linux_time_display: None,
+                    linux_actor: None,
+                    linux_host_process: None,
+                    linux_action_result: None,
+                    linux_details_source: None,
                     source_entry_id: None,
                     source_logical_path: None,
                     source_volume_index: None,
