@@ -86,6 +86,10 @@ enum SourceKind {
     LinuxPackageYumDnf,
     LinuxBashHistory,
     LinuxZshHistory,
+    LinuxServiceUnit,
+    LinuxScheduledTask,
+    LinuxPersistence,
+    LinuxContainer,
     LinuxBinaryLoginLog,
     LinuxSystemdJournal,
     AwsProfile,
@@ -155,6 +159,21 @@ fn parse_linux_cloud_artifacts_with_bounds(
     super::progress::progress_set_total(Some(candidates.len() as u64));
     let mut session = EvidenceReadSession::open(case_path)?;
 
+    // Reuse one SQLite writer connection and commit in bounded batches instead
+    // of reopening the database and fsyncing once per candidate file.
+    const COMMIT_BATCH_RECORDS: usize = 2_048;
+    const COMMIT_BATCH_SOURCES: usize = 32;
+    let mut writer_conn = if candidates.is_empty() {
+        None
+    } else {
+        let conn = open_existing_case(case_path)?;
+        let case_id = active_case_id(&conn)?;
+        ensure_evidence_source(&conn, case_id, evidence_id)?;
+        Some((conn, case_id))
+    };
+    let mut pending_batch: Vec<(usize, Vec<DerivedRecord>)> = Vec::new();
+    let mut pending_record_count = 0_usize;
+
     let mut cancelled = false;
     for (idx, candidate) in candidates.iter().enumerate() {
         if super::progress::is_cancellation_requested_active() {
@@ -177,8 +196,24 @@ fn parse_linux_cloud_artifacts_with_bounds(
                     cancelled = true;
                     break;
                 }
-                commit_source_records(case_path, evidence_id, candidate, &records)?;
                 let count = records.len();
+                pending_record_count = pending_record_count.saturating_add(count);
+                pending_batch.push((idx, records));
+                if pending_record_count >= COMMIT_BATCH_RECORDS
+                    || pending_batch.len() >= COMMIT_BATCH_SOURCES
+                {
+                    if let Some((ref mut conn, case_id)) = writer_conn {
+                        commit_source_records_batch(
+                            conn,
+                            case_id,
+                            evidence_id,
+                            &candidates,
+                            &pending_batch,
+                        )?;
+                    }
+                    pending_batch.clear();
+                    pending_record_count = 0;
+                }
                 if is_unsupported {
                     result.sources_unsupported = result.sources_unsupported.saturating_add(1);
                     result.diagnostic_records_indexed =
@@ -236,6 +271,12 @@ fn parse_linux_cloud_artifacts_with_bounds(
         }
         super::progress::progress_advance(candidate.logical_path.clone());
     }
+    if !pending_batch.is_empty() {
+        if let Some((ref mut conn, case_id)) = writer_conn {
+            commit_source_records_batch(conn, case_id, evidence_id, &candidates, &pending_batch)?;
+        }
+        pending_batch.clear();
+    }
     super::progress::progress_set_total(None);
     result.records_indexed = result
         .linux_records_indexed
@@ -264,7 +305,15 @@ fn collect_candidates(
          WHERE case_id = ?1 AND evidence_id = ?2 AND entry_kind = 'file' AND is_deleted = 0
            AND NOT (json_valid(metadata_json) AND COALESCE(json_extract(metadata_json, '$.linux_cloud_derived'), 0) = 1)
            AND (
-             lower(name) IN ('passwd','group','os-release','hostname','hosts','credentials','config','.bash_history','.zsh_history','lastlog')
+             lower(name) IN (
+               'passwd','group','os-release','hostname','hosts','credentials','config',
+               '.bash_history','.zsh_history','lastlog','crontab','anacrontab',
+               'rc.local','ld.so.preload','sudoers','authorized_keys','authorized_keys2',
+               '.bashrc','.bash_profile','.profile','profile','bash.bashrc',
+               'config.v2.json','daemon.json','registries.conf','.dockerenv','.containerenv'
+             )
+             OR lower(name) LIKE '%.service'
+             OR lower(name) LIKE '%.timer'
              OR lower(name) LIKE 'auth.log%'
              OR lower(name) LIKE 'secure%'
              OR lower(name) LIKE 'syslog%'
@@ -293,6 +342,12 @@ fn collect_candidates(
              OR lower(replace(logical_path, '\\', '/')) LIKE '%/guardduty/%'
              OR lower(replace(logical_path, '\\', '/')) LIKE '%/zypp/history%'
              OR lower(replace(logical_path, '\\', '/')) LIKE '%/apt/history.log%'
+             OR lower(replace(logical_path, '\\', '/')) LIKE '%/etc/cron.%'
+             OR lower(replace(logical_path, '\\', '/')) LIKE '%/var/spool/cron/%'
+             OR lower(replace(logical_path, '\\', '/')) LIKE '%/etc/sudoers.d/%'
+             OR lower(replace(logical_path, '\\', '/')) LIKE '%/etc/profile.d/%'
+             OR lower(replace(logical_path, '\\', '/')) LIKE '%/docker/containers/%'
+             OR lower(replace(logical_path, '\\', '/')) LIKE '%/etc/kubernetes/manifests/%'
            )
          ORDER BY id",
     )?;
@@ -423,6 +478,73 @@ fn classify_source(path: &str, name: &str, filter: LinuxCloudArtifactFilter) -> 
             return Some(SourceKind::LinuxHosts);
         }
 
+        // Systemd service and timer units
+        let in_systemd_dir = path.contains("/systemd/system/") || path.contains("/systemd/user/");
+        if in_systemd_dir && name.ends_with(".service") {
+            return Some(SourceKind::LinuxServiceUnit);
+        }
+        if in_systemd_dir && name.ends_with(".timer") {
+            return Some(SourceKind::LinuxScheduledTask);
+        }
+
+        // Cron / Anacron scheduled tasks
+        if (name == "crontab" && (path.ends_with("/etc/crontab") || path == "etc/crontab"))
+            || (name == "anacrontab"
+                && (path.ends_with("/etc/anacrontab") || path == "etc/anacrontab"))
+            || ((path.contains("/etc/cron.d/")
+                || path.contains("/etc/cron.hourly/")
+                || path.contains("/etc/cron.daily/")
+                || path.contains("/etc/cron.weekly/")
+                || path.contains("/etc/cron.monthly/")
+                || path.contains("/var/spool/cron/"))
+                && !name.starts_with('.')
+                && !name.ends_with('~'))
+        {
+            return Some(SourceKind::LinuxScheduledTask);
+        }
+
+        // Linux persistence sources (never match SSH private keys such as id_rsa / id_ed25519)
+        if (name == "rc.local"
+            && (path.ends_with("/etc/rc.local")
+                || path == "etc/rc.local"
+                || path.ends_with("/etc/rc.d/rc.local")
+                || path == "etc/rc.d/rc.local"))
+            || (name == "ld.so.preload"
+                && (path.ends_with("/etc/ld.so.preload") || path == "etc/ld.so.preload"))
+            || (name == "sudoers" && (path.ends_with("/etc/sudoers") || path == "etc/sudoers"))
+            || (path.contains("/etc/sudoers.d/")
+                && !name.starts_with('.')
+                && !name.ends_with('~')
+                && name != "readme")
+            || ((name == "authorized_keys" || name == "authorized_keys2")
+                && path.contains("/.ssh/"))
+            || ((name == ".bashrc" || name == ".bash_profile" || name == ".profile")
+                && (path.contains("/home/")
+                    || path.starts_with("home/")
+                    || path.contains("/root/")
+                    || path.starts_with("root/")))
+            || (name == "profile" && (path.ends_with("/etc/profile") || path == "etc/profile"))
+            || (name == "bash.bashrc"
+                && (path.ends_with("/etc/bash.bashrc") || path == "etc/bash.bashrc"))
+            || (path.contains("/etc/profile.d/") && name.ends_with(".sh"))
+        {
+            return Some(SourceKind::LinuxPersistence);
+        }
+
+        // Linux containers (Docker, Podman/CRI, Kubernetes static pods, runtime markers)
+        if (name == "config.v2.json" && path.contains("/docker/containers/"))
+            || (name == "daemon.json"
+                && (path.ends_with("/etc/docker/daemon.json") || path == "etc/docker/daemon.json"))
+            || (name == "registries.conf" && path.contains("/containers/"))
+            || (path.contains("/etc/kubernetes/manifests/")
+                && (name.ends_with(".yaml") || name.ends_with(".yml") || name.ends_with(".json")))
+            || (name == ".dockerenv" && (path.ends_with("/.dockerenv") || path == ".dockerenv"))
+            || (name == ".containerenv"
+                && (path.ends_with("/run/.containerenv") || path == "run/.containerenv"))
+        {
+            return Some(SourceKind::LinuxContainer);
+        }
+
         match base_name {
             "passwd" => return Some(SourceKind::LinuxPasswd),
             "group" => return Some(SourceKind::LinuxGroup),
@@ -444,6 +566,15 @@ fn classify_source(path: &str, name: &str, filter: LinuxCloudArtifactFilter) -> 
     }
 
     None
+}
+
+/// Collected-triage discovery reuses the exact shared Linux/AWS source
+/// classification: returns `Some(true)` for AWS-family sources,
+/// `Some(false)` for Linux-family sources, and `None` for non-Linux/AWS
+/// paths. The path is the bundle-relative POSIX path.
+pub(crate) fn classify_collected_source(path: &str, name: &str) -> Option<bool> {
+    let kind = classify_source(path, name, LinuxCloudArtifactFilter::default())?;
+    Some(kind.family() == "aws")
 }
 
 fn read_and_parse_candidate(
@@ -510,7 +641,24 @@ fn read_and_parse_candidate(
         SourceKind::LinuxZshHistory => {
             parse_zsh_history(&text, &candidate.logical_path, &candidate.name, cap)?
         }
-        SourceKind::LinuxBinaryLoginLog | SourceKind::LinuxSystemdJournal => unreachable!(),
+        SourceKind::LinuxServiceUnit => {
+            parse_systemd_service(&text, &candidate.logical_path, &candidate.name)?
+        }
+        SourceKind::LinuxScheduledTask => {
+            parse_linux_scheduled_task(&text, &candidate.logical_path, &candidate.name, cap)?
+        }
+        SourceKind::LinuxPersistence => {
+            parse_linux_persistence(&text, &candidate.logical_path, &candidate.name, cap)?
+        }
+        SourceKind::LinuxContainer => {
+            parse_linux_container(&text, &candidate.logical_path, &candidate.name)?
+        }
+        SourceKind::LinuxBinaryLoginLog | SourceKind::LinuxSystemdJournal => {
+            bail!(
+                "binary Linux source reached the text parser: {:?}",
+                candidate.kind
+            )
+        }
         SourceKind::AwsProfile => parse_aws_profile(&text),
         SourceKind::CloudTrail => parse_cloudtrail(&text)?,
         SourceKind::GuardDuty => parse_guardduty(&text)?,
@@ -578,6 +726,10 @@ fn linux_record(
         "linux_syslog_event" => "System Logs",
         "linux_package_event" => "Package History",
         "linux_shell_history" => "Shell History",
+        "linux_service_unit" => "Services",
+        "linux_scheduled_task" => "Scheduled Tasks",
+        "linux_persistence_entry" => "Persistence",
+        "linux_container_record" => "Containers",
         "linux_unsupported_source" => "Unsupported Binary Logs",
         _ => "System and Authentication Logs",
     };
@@ -1298,7 +1450,7 @@ fn parse_audit_kv_pairs(line: &str) -> Vec<(&str, String)> {
 }
 
 fn decode_audit_hex_string(hex: &str) -> Option<String> {
-    if hex.len() < 2 || hex.len() % 2 != 0 || hex.len() > 4096 {
+    if hex.len() < 2 || !hex.len().is_multiple_of(2) || hex.len() > 4096 {
         return None;
     }
     if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1942,6 +2094,10 @@ fn parse_bash_history(
             .map(|(raw, utc)| (Some(raw), utc))
             .unwrap_or((None, None));
         let mut fields = Map::new();
+        // Shell history is command-shaped like cron/startup entries: withhold
+        // structured secret values in the normalized copy (the source entry
+        // remains the unaltered evidence).
+        let safe_line = sanitize_command_secrets(line, &mut fields, "history_secret");
         insert_opt_str(&mut fields, "raw_timestamp", raw_ts);
         insert_opt_str(&mut fields, "username", account.clone());
         fields.insert("program".to_string(), Value::String("bash".to_string()));
@@ -1951,7 +2107,7 @@ fn parse_bash_history(
         );
         fields.insert(
             "command".to_string(),
-            Value::String(bounded_str(line, MAX_MESSAGE_CHARS)),
+            Value::String(bounded_str(&safe_line, MAX_MESSAGE_CHARS)),
         );
         fields.insert(
             "source_log".to_string(),
@@ -1960,11 +2116,11 @@ fn parse_bash_history(
         fields.insert("line_number".to_string(), json!(index + 1));
         fields.insert(
             "message".to_string(),
-            Value::String(bounded_str(line, MAX_MESSAGE_CHARS)),
+            Value::String(bounded_str(&safe_line, MAX_MESSAGE_CHARS)),
         );
         records.push(linux_record(
             "linux_shell_history",
-            bounded_str(line, 120),
+            bounded_str(&safe_line, 120),
             ts_utc,
             Value::Object(fields),
         ));
@@ -2012,6 +2168,7 @@ fn parse_zsh_history(
         }
 
         let mut fields = Map::new();
+        let safe_command = sanitize_command_secrets(command, &mut fields, "history_secret");
         insert_opt_str(&mut fields, "raw_timestamp", raw_ts);
         insert_opt_str(&mut fields, "username", account.clone());
         fields.insert("program".to_string(), Value::String("zsh".to_string()));
@@ -2021,7 +2178,7 @@ fn parse_zsh_history(
         );
         fields.insert(
             "command".to_string(),
-            Value::String(bounded_str(command, MAX_MESSAGE_CHARS)),
+            Value::String(bounded_str(&safe_command, MAX_MESSAGE_CHARS)),
         );
         fields.insert(
             "source_log".to_string(),
@@ -2030,11 +2187,11 @@ fn parse_zsh_history(
         fields.insert("line_number".to_string(), json!(index + 1));
         fields.insert(
             "message".to_string(),
-            Value::String(bounded_str(command, MAX_MESSAGE_CHARS)),
+            Value::String(bounded_str(&safe_command, MAX_MESSAGE_CHARS)),
         );
         records.push(linux_record(
             "linux_shell_history",
-            bounded_str(command, 120),
+            bounded_str(&safe_command, 120),
             ts_utc,
             Value::Object(fields),
         ));
@@ -2045,6 +2202,1322 @@ fn parse_zsh_history(
 fn looks_like_ip_literal(token: &str) -> bool {
     let trimmed = token.trim_matches(|c: char| c == '[' || c == ']' || c == ',' || c == ';');
     trimmed.parse::<std::net::IpAddr>().is_ok()
+}
+
+fn is_sensitive_linux_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("token")
+        || lower.contains("apikey")
+        || lower.contains("api_key")
+        || lower.contains("access_key")
+        || lower.contains("private_key")
+        || lower.contains("credential")
+        || lower.contains("recovery_key")
+        || lower.starts_with("aws_")
+        || lower.contains("client_secret")
+        || lower.contains("bearer")
+}
+
+fn withheld_secret_value(raw: &str) -> Value {
+    json!({
+        "value_withheld": true,
+        "value_present": !raw.is_empty()
+    })
+}
+
+/// Splits a command string on whitespace outside single/double quotes,
+/// keeping the quote characters in each token. A quoted multi-word value
+/// (for example `"two word secret"`) therefore stays a single token, so a
+/// following-token redaction cannot leak its later words.
+fn split_command_tokens(command: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut has_token = false;
+    for ch in command.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            has_token = true;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            current.push(ch);
+            escaped = true;
+            has_token = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            current.push(ch);
+            has_token = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            current.push(ch);
+            has_token = true;
+            continue;
+        }
+        if ch.is_whitespace() && !in_single && !in_double {
+            if has_token {
+                tokens.push(std::mem::take(&mut current));
+                has_token = false;
+            }
+            continue;
+        }
+        current.push(ch);
+        has_token = true;
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn unquote_command_value(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2
+        && (bytes[0] == b'"' || bytes[0] == b'\'')
+        && bytes[bytes.len() - 1] == bytes[0]
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value.trim_matches(|c| c == '"' || c == '\'')
+    }
+}
+
+/// Bounds a derived metadata field name so an over-long source token cannot
+/// create an unbounded JSON key in persisted rows.
+fn bounded_field_key(key: &str, max_chars: usize) -> String {
+    key.chars().take(max_chars).collect()
+}
+
+/// Redacts inline `KEY=VALUE` or `--password=...` / `--token=...` fragments inside
+/// command lines when `KEY` matches `is_sensitive_linux_key`, recording the withheld
+/// hash object in `fields` while keeping non-secret command tokens intact.
+/// Tokenization is quote-aware, sensitive long flags with a separate value
+/// (`--client-secret value`), `Authorization:` headers, and passwords embedded
+/// in URL userinfo are withheld as whole values.
+fn sanitize_command_secrets(
+    command: &str,
+    fields: &mut Map<String, Value>,
+    key_prefix: &str,
+) -> String {
+    sanitize_command_secret_tokens(split_command_tokens(command), fields, key_prefix)
+}
+
+fn sanitize_command_secret_tokens(
+    tokens: Vec<String>,
+    fields: &mut Map<String, Value>,
+    key_prefix: &str,
+) -> String {
+    let mut out_tokens = Vec::new();
+    let mut redact_next_flag: Option<String> = None;
+    for (idx, token) in tokens.iter().enumerate() {
+        if let Some(flag_name) = redact_next_flag.take() {
+            let unquoted = unquote_command_value(token);
+            fields.insert(
+                format!("{key_prefix}_{idx}_{flag_name}"),
+                withheld_secret_value(unquoted),
+            );
+            out_tokens.push("[WITHHELD_SECRET]".to_string());
+            continue;
+        }
+        let lower_tok = token.to_ascii_lowercase();
+        if lower_tok.contains("authorization:") {
+            let unquoted = unquote_command_value(token);
+            fields.insert(
+                format!("{key_prefix}_{idx}_authorization"),
+                withheld_secret_value(unquoted),
+            );
+            out_tokens.push("[WITHHELD_SECRET]".to_string());
+            continue;
+        }
+        if let Some(redacted) = redact_url_userinfo_password(token, fields, key_prefix, idx) {
+            out_tokens.push(redacted);
+            continue;
+        }
+        if !lower_tok.contains('=') {
+            if let Some(flag) = lower_tok.strip_prefix("--") {
+                let normalized_flag = flag.replace('-', "_");
+                if is_sensitive_linux_key(&normalized_flag) {
+                    redact_next_flag = Some(bounded_field_key(&normalized_flag, 64));
+                    out_tokens.push(token.clone());
+                    continue;
+                }
+            }
+        }
+        if let Some((lhs, rhs)) = token.split_once('=') {
+            let clean_key = lhs
+                .trim_start_matches("export")
+                .trim()
+                .trim_start_matches('-')
+                .trim_start_matches(['"', '\'']);
+            if !clean_key.is_empty() && is_sensitive_linux_key(clean_key) {
+                let unquoted = unquote_command_value(rhs);
+                let field_key = format!(
+                    "{key_prefix}_{}",
+                    bounded_field_key(
+                        &clean_key
+                            .chars()
+                            .map(|c| if c.is_ascii_alphanumeric() {
+                                c.to_ascii_lowercase()
+                            } else {
+                                '_'
+                            })
+                            .collect::<String>(),
+                        64,
+                    )
+                );
+                fields.insert(field_key, withheld_secret_value(unquoted));
+                let rhs_bytes = rhs.as_bytes();
+                if rhs_bytes.len() >= 2
+                    && (rhs_bytes[0] == b'"' || rhs_bytes[0] == b'\'')
+                    && rhs_bytes[rhs_bytes.len() - 1] == rhs_bytes[0]
+                {
+                    out_tokens.push(format!(
+                        "{lhs}={}[WITHHELD_SECRET]{}",
+                        rhs_bytes[0] as char, rhs_bytes[0] as char
+                    ));
+                } else {
+                    out_tokens.push(format!("{lhs}=[WITHHELD_SECRET]"));
+                }
+                continue;
+            }
+        }
+        out_tokens.push(token.clone());
+    }
+    out_tokens.join(" ")
+}
+
+/// Withholds the password in `scheme://user:password@host` URL tokens while
+/// keeping the scheme, username, and host visible for triage.
+fn redact_url_userinfo_password(
+    token: &str,
+    fields: &mut Map<String, Value>,
+    key_prefix: &str,
+    idx: usize,
+) -> Option<String> {
+    let scheme_end = token.find("://")? + 3;
+    // The authority (userinfo@host) ends at the first path/query/fragment
+    // delimiter; a port colon or a path '@' is not password material.
+    let authority_end = token[scheme_end..]
+        .find(['/', '?', '#'])
+        .map(|offset| scheme_end + offset)
+        .unwrap_or(token.len());
+    let authority = &token[scheme_end..authority_end];
+    let at_offset = authority.find('@')?;
+    let userinfo = &authority[..at_offset];
+    let colon_offset = userinfo.find(':')?;
+    let password = &userinfo[colon_offset + 1..];
+    if password.is_empty() {
+        return None;
+    }
+    fields.insert(
+        format!("{key_prefix}_{idx}_url_password"),
+        withheld_secret_value(password),
+    );
+    let password_start = scheme_end + colon_offset + 1;
+    let password_end = scheme_end + at_offset;
+    Some(format!(
+        "{}[WITHHELD_SECRET]{}",
+        &token[..password_start],
+        &token[password_end..]
+    ))
+}
+
+/// Returns the byte offset where the `token_index`-th (0-based)
+/// whitespace-delimited token starts, without substring matching.
+fn token_byte_start(line: &str, token_index: usize) -> Option<usize> {
+    let mut seen = 0_usize;
+    let mut in_token = false;
+    for (offset, ch) in line.char_indices() {
+        if ch.is_whitespace() {
+            in_token = false;
+        } else if !in_token {
+            if seen == token_index {
+                return Some(offset);
+            }
+            seen += 1;
+            in_token = true;
+        }
+    }
+    None
+}
+
+/// Joins systemd continuation lines (a trailing `\` continues the logical
+/// line) so multi-line `ExecStart=`/`Environment=` values are not truncated
+/// at the first physical line.
+fn logical_unit_lines(text: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut pending: Option<String> = None;
+    for raw in text.lines() {
+        let piece = match pending.take() {
+            Some(prefix) => format!("{prefix}{}", raw.trim_start()),
+            None => raw.to_string(),
+        };
+        if let Some(stripped) = piece.trim_end().strip_suffix('\\') {
+            pending = Some(format!("{} ", stripped.trim_end()));
+        } else {
+            lines.push(piece);
+        }
+    }
+    if let Some(last) = pending {
+        lines.push(last);
+    }
+    lines
+}
+
+fn parse_systemd_service(
+    text: &str,
+    _logical_path: &str,
+    source_name: &str,
+) -> Result<Vec<DerivedRecord>> {
+    super::progress::check_cancellation()?;
+    let mut section = String::new();
+    let mut description: Option<String> = None;
+    let mut service_type: Option<String> = None;
+    let mut username: Option<String> = None;
+    let mut group_name: Option<String> = None;
+    let mut working_dir: Option<String> = None;
+    let mut restart: Option<String> = None;
+    let mut wanted_by: Vec<String> = Vec::new();
+    let mut exec_starts: Vec<String> = Vec::new();
+    let mut exec_start_pre: Vec<String> = Vec::new();
+    let mut env_keys: Vec<String> = Vec::new();
+    let mut fields = Map::new();
+
+    for (line_idx, raw_line) in logical_unit_lines(text).iter().enumerate() {
+        if line_idx % 2048 == 0 {
+            super::progress::check_cancellation()?;
+        }
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if val.is_empty() {
+            // An empty assignment resets the accumulated list/scalar in
+            // systemd semantics (the common ExecStart= reset pattern);
+            // ignoring it would resurrect superseded commands.
+            match (section.as_str(), key) {
+                ("unit", "Description") => description = None,
+                ("service", "Type") => service_type = None,
+                ("service", "User") => username = None,
+                ("service", "Group") => group_name = None,
+                ("service", "WorkingDirectory") => working_dir = None,
+                ("service", "Restart") => restart = None,
+                ("service", "ExecStart") => {
+                    exec_starts.clear();
+                    fields.retain(|field_key, _| !field_key.starts_with("exec_secret"));
+                }
+                ("service", "ExecStartPre") => {
+                    exec_start_pre.clear();
+                    fields.retain(|field_key, _| !field_key.starts_with("exec_pre_secret"));
+                }
+                ("service", "Environment") => {
+                    env_keys.clear();
+                    fields.retain(|field_key, _| !field_key.starts_with("env_"));
+                }
+                ("install", "WantedBy") => wanted_by.clear(),
+                _ => {}
+            }
+            continue;
+        }
+        match (section.as_str(), key) {
+            ("unit", "Description") => description = Some(bounded_str(val, 256)),
+            ("service", "Type") => service_type = Some(bounded_str(val, 64)),
+            ("service", "User") => username = Some(bounded_str(val, 128)),
+            ("service", "Group") => group_name = Some(bounded_str(val, 128)),
+            ("service", "WorkingDirectory") => working_dir = Some(bounded_str(val, 256)),
+            ("service", "Restart") => restart = Some(bounded_str(val, 64)),
+            ("service", "ExecStart") => {
+                exec_starts.push(sanitize_command_secrets(val, &mut fields, "exec_secret"));
+            }
+            ("service", "ExecStartPre") => {
+                exec_start_pre.push(sanitize_command_secrets(
+                    val,
+                    &mut fields,
+                    "exec_pre_secret",
+                ));
+            }
+            ("service", "Environment") => {
+                for pair in split_command_tokens(val) {
+                    let unquoted = unquote_command_value(&pair);
+                    if let Some((ek, ev)) = unquoted.split_once('=') {
+                        let clean_ek = ek.trim();
+                        let bounded_ek = bounded_str(clean_ek, 128);
+                        if !env_keys.contains(&bounded_ek) {
+                            env_keys.push(bounded_ek);
+                        }
+                        if is_sensitive_linux_key(clean_ek) {
+                            fields.insert(
+                                format!(
+                                    "env_{}",
+                                    bounded_field_key(&clean_ek.to_ascii_lowercase(), 64)
+                                ),
+                                withheld_secret_value(ev),
+                            );
+                        }
+                    }
+                }
+            }
+            ("install", "WantedBy") => wanted_by.push(bounded_str(val, 128)),
+            _ => {}
+        }
+    }
+
+    if description.is_none() && exec_starts.is_empty() && service_type.is_none() {
+        return Ok(Vec::new());
+    }
+
+    let exec_joined = exec_starts.join(" ; ");
+    let executable = exec_starts
+        .first()
+        .and_then(|cmd| cmd.split_whitespace().next())
+        .map(|s| s.trim_start_matches(['-', '@', '+', '!', ':']).to_string());
+
+    fields.insert(
+        "program".to_string(),
+        Value::String(source_name.to_string()),
+    );
+    fields.insert(
+        "action".to_string(),
+        Value::String("systemd_service_unit".to_string()),
+    );
+    insert_opt_str(&mut fields, "description", description.clone());
+    insert_opt_str(&mut fields, "service_type", service_type.clone());
+    insert_opt_str(&mut fields, "username", username);
+    insert_opt_str(&mut fields, "group_name", group_name);
+    insert_opt_str(&mut fields, "working_directory", working_dir);
+    insert_opt_str(&mut fields, "restart", restart);
+    insert_opt_str(&mut fields, "executable", executable);
+    if !exec_joined.is_empty() {
+        fields.insert(
+            "command".to_string(),
+            Value::String(bounded_str(&exec_joined, MAX_MESSAGE_CHARS)),
+        );
+    }
+    if !exec_start_pre.is_empty() {
+        fields.insert(
+            "exec_start_pre".to_string(),
+            Value::String(bounded_str(&exec_start_pre.join(" ; "), 512)),
+        );
+    }
+    if !wanted_by.is_empty() {
+        fields.insert(
+            "wanted_by".to_string(),
+            Value::String(bounded_str(&wanted_by.join(","), 1024)),
+        );
+    }
+    if !env_keys.is_empty() {
+        fields.insert(
+            "environment_keys".to_string(),
+            Value::String(bounded_str(&env_keys.join(","), 1024)),
+        );
+    }
+    fields.insert(
+        "source_log".to_string(),
+        Value::String(source_name.to_string()),
+    );
+    let summary = match (&description, exec_joined.is_empty()) {
+        (Some(desc), false) => format!("{desc} — ExecStart={exec_joined}"),
+        (Some(desc), true) => desc.clone(),
+        (None, false) => format!("ExecStart={exec_joined}"),
+        (None, true) => source_name.to_string(),
+    };
+    fields.insert(
+        "message".to_string(),
+        Value::String(bounded_str(&summary, MAX_MESSAGE_CHARS)),
+    );
+
+    Ok(vec![linux_record(
+        "linux_service_unit",
+        source_name.to_string(),
+        None,
+        Value::Object(fields),
+    )])
+}
+
+fn parse_linux_scheduled_task(
+    text: &str,
+    logical_path: &str,
+    source_name: &str,
+    cap: usize,
+) -> Result<Vec<DerivedRecord>> {
+    super::progress::check_cancellation()?;
+    let lower_path = logical_path.replace('\\', "/").to_ascii_lowercase();
+    let lower_name = source_name.to_ascii_lowercase();
+
+    // 1. Systemd .timer unit
+    if lower_name.ends_with(".timer") {
+        let mut section = String::new();
+        let mut description: Option<String> = None;
+        let mut schedules: Vec<String> = Vec::new();
+        let mut target_unit: Option<String> = None;
+        let mut persistent: Option<String> = None;
+        for (line_idx, raw_line) in logical_unit_lines(text).iter().enumerate() {
+            if line_idx % 2048 == 0 {
+                super::progress::check_cancellation()?;
+            }
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim();
+            if val.is_empty() {
+                match (section.as_str(), key) {
+                    ("unit", "Description") => description = None,
+                    (
+                        "timer",
+                        "OnCalendar" | "OnBootSec" | "OnUnitActiveSec" | "OnStartupSec"
+                        | "OnActiveSec",
+                    ) => schedules.clear(),
+                    ("timer", "Unit") => target_unit = None,
+                    ("timer", "Persistent") => persistent = None,
+                    _ => {}
+                }
+                continue;
+            }
+            match (section.as_str(), key) {
+                ("unit", "Description") => description = Some(bounded_str(val, 256)),
+                (
+                    "timer",
+                    "OnCalendar" | "OnBootSec" | "OnUnitActiveSec" | "OnStartupSec" | "OnActiveSec",
+                ) => {
+                    schedules.push(format!("{key}={}", bounded_str(val, 128)));
+                }
+                ("timer", "Unit") => target_unit = Some(bounded_str(val, 128)),
+                ("timer", "Persistent") => persistent = Some(bounded_str(val, 32)),
+                _ => {}
+            }
+        }
+        if schedules.is_empty() && description.is_none() && target_unit.is_none() {
+            return Ok(Vec::new());
+        }
+        let target = target_unit.unwrap_or_else(|| {
+            source_name
+                .strip_suffix(".timer")
+                .map(|b| format!("{b}.service"))
+                .unwrap_or_else(|| source_name.to_string())
+        });
+        let sched = if schedules.is_empty() {
+            "systemd_timer".to_string()
+        } else {
+            schedules.join("; ")
+        };
+        let mut fields = Map::new();
+        fields.insert(
+            "program".to_string(),
+            Value::String("systemd-timer".to_string()),
+        );
+        fields.insert(
+            "action".to_string(),
+            Value::String("systemd_timer".to_string()),
+        );
+        fields.insert(
+            "schedule".to_string(),
+            Value::String(bounded_str(&sched, 256)),
+        );
+        fields.insert("command".to_string(), Value::String(target.clone()));
+        insert_opt_str(&mut fields, "description", description);
+        insert_opt_str(&mut fields, "persistent", persistent);
+        fields.insert(
+            "source_log".to_string(),
+            Value::String(source_name.to_string()),
+        );
+        fields.insert(
+            "message".to_string(),
+            Value::String(bounded_str(
+                &format!("{source_name} ({sched}) -> {target}"),
+                MAX_MESSAGE_CHARS,
+            )),
+        );
+        return Ok(vec![linux_record(
+            "linux_scheduled_task",
+            source_name.to_string(),
+            None,
+            Value::Object(fields),
+        )]);
+    }
+
+    // 2. Periodic script directories: /etc/cron.{hourly,daily,weekly,monthly}/*
+    for period in ["cron.hourly", "cron.daily", "cron.weekly", "cron.monthly"] {
+        if lower_path.contains(&format!("/etc/{period}/")) {
+            let mut fields = Map::new();
+            fields.insert("program".to_string(), Value::String("cron".to_string()));
+            fields.insert(
+                "action".to_string(),
+                Value::String("periodic_cron_script".to_string()),
+            );
+            fields.insert("schedule".to_string(), Value::String(period.to_string()));
+            fields.insert("username".to_string(), Value::String("root".to_string()));
+            fields.insert(
+                "executable".to_string(),
+                Value::String(logical_path.to_string()),
+            );
+            fields.insert(
+                "command".to_string(),
+                Value::String(logical_path.to_string()),
+            );
+            fields.insert(
+                "source_log".to_string(),
+                Value::String(source_name.to_string()),
+            );
+            fields.insert(
+                "message".to_string(),
+                Value::String(format!("Periodic {period} script {logical_path}")),
+            );
+            return Ok(vec![linux_record(
+                "linux_scheduled_task",
+                format!("{period}/{source_name}"),
+                None,
+                Value::Object(fields),
+            )]);
+        }
+    }
+
+    // 3. /etc/anacrontab, /etc/crontab, /etc/cron.d/*, or /var/spool/cron/[crontabs/]<user>
+    let is_anacron = lower_name == "anacrontab";
+    let is_user_spool = lower_path.contains("/var/spool/cron/");
+    let mut records = Vec::new();
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        if idx % 2048 == 0 {
+            super::progress::check_cancellation()?;
+        }
+        if records.len() >= cap {
+            break;
+        }
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // Skip environment variable assignments at top of crontabs (e.g. SHELL=/bin/sh, PATH=...)
+        if let Some((lhs, _)) = line.split_once('=') {
+            if !lhs.is_empty()
+                && lhs
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                continue;
+            }
+        }
+
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let (schedule, username, raw_cmd) = if is_anacron {
+            if tokens.len() < 4 {
+                continue;
+            }
+            let sched = format!("every {}d (delay {}m)", tokens[0], tokens[1]);
+            // The command starts at the fourth whitespace-delimited token.
+            // Locating it by substring search is wrong when that token text
+            // recurs later in the command (e.g. `nightly nightly --run nightly`).
+            let cmd_start = token_byte_start(line, 3)
+                .map(|offset| &line[offset..])
+                .unwrap_or(tokens[3]);
+            (sched, "root".to_string(), cmd_start.to_string())
+        } else if tokens[0].starts_with('@') {
+            if is_user_spool {
+                if tokens.len() < 2 {
+                    continue;
+                }
+                let rest = line[tokens[0].len()..].trim().to_string();
+                (tokens[0].to_string(), source_name.to_string(), rest)
+            } else {
+                if tokens.len() < 3 {
+                    continue;
+                }
+                let after_sched = line[tokens[0].len()..].trim_start();
+                let rest = after_sched[tokens[1].len()..].trim().to_string();
+                (tokens[0].to_string(), tokens[1].to_string(), rest)
+            }
+        } else if is_user_spool {
+            if tokens.len() < 6 {
+                continue;
+            }
+            let sched = tokens[..5].join(" ");
+            let cmd = tokens[5..].join(" ");
+            (sched, source_name.to_string(), cmd)
+        } else {
+            if tokens.len() < 7 {
+                continue;
+            }
+            let sched = tokens[..5].join(" ");
+            let user = tokens[5].to_string();
+            let cmd = tokens[6..].join(" ");
+            (sched, user, cmd)
+        };
+
+        let mut fields = Map::new();
+        let safe_cmd = sanitize_command_secrets(&raw_cmd, &mut fields, "cron_secret");
+        fields.insert("program".to_string(), Value::String("cron".to_string()));
+        fields.insert(
+            "action".to_string(),
+            Value::String(if is_anacron {
+                "anacron_job".to_string()
+            } else {
+                "cron_job".to_string()
+            }),
+        );
+        fields.insert("schedule".to_string(), Value::String(schedule.clone()));
+        fields.insert("username".to_string(), Value::String(username.clone()));
+        fields.insert(
+            "command".to_string(),
+            Value::String(bounded_str(&safe_cmd, MAX_MESSAGE_CHARS)),
+        );
+        fields.insert(
+            "source_log".to_string(),
+            Value::String(source_name.to_string()),
+        );
+        fields.insert("line_number".to_string(), json!(idx + 1));
+        fields.insert(
+            "message".to_string(),
+            Value::String(bounded_str(
+                &format!("[{schedule}] user={username} cmd={safe_cmd}"),
+                MAX_MESSAGE_CHARS,
+            )),
+        );
+        records.push(linux_record(
+            "linux_scheduled_task",
+            bounded_str(&format!("{username}: {safe_cmd}"), 120),
+            None,
+            Value::Object(fields),
+        ));
+    }
+    Ok(records)
+}
+
+fn parse_linux_persistence(
+    text: &str,
+    logical_path: &str,
+    source_name: &str,
+    cap: usize,
+) -> Result<Vec<DerivedRecord>> {
+    super::progress::check_cancellation()?;
+    let lower_name = source_name.to_ascii_lowercase();
+    let lower_path = logical_path.replace('\\', "/").to_ascii_lowercase();
+    let account = infer_account_from_home_path(logical_path);
+    let mut records = Vec::new();
+
+    // 1. SSH authorized_keys / authorized_keys2 (public keys only; hash key blob)
+    if lower_name == "authorized_keys" || lower_name == "authorized_keys2" {
+        const KEY_TYPES: &[&str] = &[
+            "ssh-ed25519",
+            "ssh-rsa",
+            "ssh-dss",
+            "ecdsa-sha2-nistp256",
+            "ecdsa-sha2-nistp384",
+            "ecdsa-sha2-nistp521",
+            "sk-ssh-ed25519@openssh.com",
+            "sk-ecdsa-sha2-nistp256@openssh.com",
+        ];
+        for (idx, raw_line) in text.lines().enumerate() {
+            if idx % 2048 == 0 {
+                super::progress::check_cancellation()?;
+            }
+            if records.len() >= cap {
+                break;
+            }
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            let Some(kt_pos) = tokens.iter().position(|t| KEY_TYPES.contains(t)) else {
+                continue;
+            };
+            let key_type = tokens[kt_pos];
+            let Some(&key_blob) = tokens.get(kt_pos + 1) else {
+                continue;
+            };
+            let comment = if tokens.len() > kt_pos + 2 {
+                Some(tokens[kt_pos + 2..].join(" "))
+            } else {
+                None
+            };
+            let has_options = kt_pos > 0;
+            let key_sha256 = sha256_hex(key_blob.as_bytes());
+            let mut fields = Map::new();
+            insert_opt_str(&mut fields, "username", account.clone());
+            fields.insert("program".to_string(), Value::String("sshd".to_string()));
+            fields.insert(
+                "action".to_string(),
+                Value::String("ssh_authorized_key".to_string()),
+            );
+            fields.insert("key_type".to_string(), Value::String(key_type.to_string()));
+            fields.insert(
+                "public_key_sha256".to_string(),
+                Value::String(key_sha256.clone()),
+            );
+            fields.insert("has_key_options".to_string(), Value::Bool(has_options));
+            insert_opt_str(
+                &mut fields,
+                "key_comment",
+                comment.clone().map(|c| bounded_str(&c, 256)),
+            );
+            fields.insert(
+                "source_log".to_string(),
+                Value::String(source_name.to_string()),
+            );
+            fields.insert("line_number".to_string(), json!(idx + 1));
+            let msg = format!(
+                "{key_type} comment={} sha256={}",
+                comment.as_deref().unwrap_or("-"),
+                &key_sha256[..16]
+            );
+            fields.insert("message".to_string(), Value::String(bounded_str(&msg, 512)));
+            records.push(linux_record(
+                "linux_persistence_entry",
+                format!(
+                    "SSH authorized key ({})",
+                    bounded_str(comment.as_deref().unwrap_or(key_type), 120)
+                ),
+                None,
+                Value::Object(fields),
+            ));
+        }
+        return Ok(records);
+    }
+
+    // 2. /etc/ld.so.preload
+    if lower_name == "ld.so.preload" {
+        for (idx, raw_line) in text.lines().enumerate() {
+            if idx % 2048 == 0 {
+                super::progress::check_cancellation()?;
+            }
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            for lib in line.split_whitespace() {
+                if records.len() >= cap {
+                    break;
+                }
+                let mut fields = Map::new();
+                fields.insert("program".to_string(), Value::String("ld.so".to_string()));
+                fields.insert(
+                    "action".to_string(),
+                    Value::String("ld_so_preload".to_string()),
+                );
+                fields.insert(
+                    "executable".to_string(),
+                    Value::String(bounded_str(lib, 512)),
+                );
+                fields.insert("command".to_string(), Value::String(bounded_str(lib, 512)));
+                fields.insert(
+                    "source_log".to_string(),
+                    Value::String(source_name.to_string()),
+                );
+                fields.insert("line_number".to_string(), json!(idx + 1));
+                fields.insert(
+                    "message".to_string(),
+                    Value::String(format!(
+                        "Preloaded shared object: {}",
+                        bounded_str(lib, 512)
+                    )),
+                );
+                records.push(linux_record(
+                    "linux_persistence_entry",
+                    format!("ld.so.preload: {}", bounded_str(lib, 120)),
+                    None,
+                    Value::Object(fields),
+                ));
+            }
+        }
+        return Ok(records);
+    }
+
+    // 3. /etc/sudoers and /etc/sudoers.d/*
+    if lower_name == "sudoers" || lower_path.contains("/etc/sudoers.d/") {
+        for (idx, raw_line) in text.lines().enumerate() {
+            if idx % 2048 == 0 {
+                super::progress::check_cancellation()?;
+            }
+            if records.len() >= cap {
+                break;
+            }
+            let line = raw_line.trim();
+            // `#include`/`#includedir` are sudoers directives, not comments.
+            let is_include = line.starts_with("@include")
+                || line.starts_with("#include")
+                || line.starts_with("@includedir")
+                || line.starts_with("#includedir");
+            if line.is_empty()
+                || (!is_include && line.starts_with('#'))
+                || line.starts_with("Defaults")
+                || line.starts_with("Host_Alias")
+                || line.starts_with("User_Alias")
+                || line.starts_with("Cmnd_Alias")
+                || line.starts_with("Runas_Alias")
+            {
+                continue;
+            }
+            let mut fields = Map::new();
+            let safe_line = sanitize_command_secrets(line, &mut fields, "sudoers_secret");
+            fields.insert("program".to_string(), Value::String("sudo".to_string()));
+            if is_include {
+                fields.insert(
+                    "action".to_string(),
+                    Value::String("sudoers_include".to_string()),
+                );
+            } else {
+                let subject = line
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("sudoers")
+                    .to_string();
+                fields.insert(
+                    "action".to_string(),
+                    Value::String("sudoers_rule".to_string()),
+                );
+                fields.insert(
+                    "username".to_string(),
+                    Value::String(bounded_str(&subject, 128)),
+                );
+            }
+            fields.insert(
+                "command".to_string(),
+                Value::String(bounded_str(&safe_line, MAX_MESSAGE_CHARS)),
+            );
+            fields.insert(
+                "source_log".to_string(),
+                Value::String(source_name.to_string()),
+            );
+            fields.insert("line_number".to_string(), json!(idx + 1));
+            fields.insert(
+                "message".to_string(),
+                Value::String(bounded_str(&safe_line, MAX_MESSAGE_CHARS)),
+            );
+            records.push(linux_record(
+                "linux_persistence_entry",
+                format!("sudoers: {}", bounded_str(&safe_line, 100)),
+                None,
+                Value::Object(fields),
+            ));
+        }
+        return Ok(records);
+    }
+
+    // 4. rc.local and shell startup files (.bashrc, .profile, /etc/profile, /etc/profile.d/*.sh)
+    let action_label = if lower_name == "rc.local" {
+        "rc_local_command"
+    } else {
+        "shell_startup_entry"
+    };
+    for (idx, raw_line) in text.lines().enumerate() {
+        if idx % 2048 == 0 {
+            super::progress::check_cancellation()?;
+        }
+        if records.len() >= cap {
+            break;
+        }
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with('#')
+            || matches!(
+                line,
+                "exit 0" | "fi" | "done" | "esac" | "then" | "else" | "{" | "}"
+            )
+        {
+            continue;
+        }
+        let mut fields = Map::new();
+        let safe_cmd = sanitize_command_secrets(line, &mut fields, "startup_secret");
+        insert_opt_str(&mut fields, "username", account.clone());
+        fields.insert("program".to_string(), Value::String("sh".to_string()));
+        fields.insert(
+            "action".to_string(),
+            Value::String(action_label.to_string()),
+        );
+        fields.insert(
+            "command".to_string(),
+            Value::String(bounded_str(&safe_cmd, MAX_MESSAGE_CHARS)),
+        );
+        fields.insert(
+            "source_log".to_string(),
+            Value::String(source_name.to_string()),
+        );
+        fields.insert("line_number".to_string(), json!(idx + 1));
+        fields.insert(
+            "message".to_string(),
+            Value::String(bounded_str(&safe_cmd, MAX_MESSAGE_CHARS)),
+        );
+        records.push(linux_record(
+            "linux_persistence_entry",
+            bounded_str(&format!("{source_name}: {safe_cmd}"), 120),
+            None,
+            Value::Object(fields),
+        ));
+    }
+    Ok(records)
+}
+
+fn parse_linux_container(
+    text: &str,
+    logical_path: &str,
+    source_name: &str,
+) -> Result<Vec<DerivedRecord>> {
+    super::progress::check_cancellation()?;
+    let lower_name = source_name.to_ascii_lowercase();
+    let lower_path = logical_path.replace('\\', "/").to_ascii_lowercase();
+
+    // 1. Docker /var/lib/docker/containers/<id>/config.v2.json
+    if lower_name == "config.v2.json" {
+        let doc: Value =
+            serde_json::from_str(text).context("parsing Docker container config.v2.json")?;
+        let container_id = doc
+            .get("ID")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let short_id: String = container_id.chars().take(12).collect();
+        let container_name = doc
+            .get("Name")
+            .and_then(Value::as_str)
+            .map(|s| s.trim_start_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+        let created_raw = doc
+            .get("Created")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let ts_utc = created_raw.as_deref().and_then(normalize_rfc3339_utc);
+        let cfg = doc.get("Config").unwrap_or(&Value::Null);
+        let image = cfg
+            .get("Image")
+            .or_else(|| doc.get("Image"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let hostname = cfg
+            .get("Hostname")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let user = cfg
+            .get("User")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let entry_path = doc.get("Path").and_then(Value::as_str).unwrap_or("");
+        let args: Vec<&str> = doc
+            .get("Args")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let state = doc.get("State").unwrap_or(&Value::Null);
+        let running = state.get("Running").and_then(Value::as_bool);
+        let status_label = match running {
+            Some(true) => "running",
+            Some(false) => "stopped",
+            None => "recorded",
+        };
+        let pid = state
+            .get("Pid")
+            .and_then(Value::as_i64)
+            .filter(|&p| p > 0)
+            .map(|p| p.to_string());
+
+        let mut fields = Map::new();
+        // Args are discrete argv elements: sanitize them as tokens so a
+        // secret argument containing spaces is withheld whole instead of
+        // leaking every word after the first.
+        let mut cmd_tokens: Vec<String> = Vec::new();
+        if !entry_path.is_empty() {
+            cmd_tokens.push(entry_path.to_string());
+        }
+        cmd_tokens.extend(args.iter().map(|arg| (*arg).to_string()));
+        let safe_cmd = sanitize_command_secret_tokens(cmd_tokens, &mut fields, "arg_secret");
+
+        // Never store raw container Env values: record key names only and emit
+        // withheld SHA-256 summaries for sensitive variable names.
+        if let Some(env_arr) = cfg.get("Env").and_then(Value::as_array) {
+            let mut env_keys = Vec::new();
+            for item in env_arr.iter().filter_map(Value::as_str) {
+                if let Some((ek, ev)) = item.split_once('=') {
+                    let clean_ek = ek.trim();
+                    env_keys.push(bounded_str(clean_ek, 128));
+                    if is_sensitive_linux_key(clean_ek) {
+                        fields.insert(
+                            format!(
+                                "env_{}",
+                                bounded_field_key(&clean_ek.to_ascii_lowercase(), 64)
+                            ),
+                            withheld_secret_value(ev),
+                        );
+                    }
+                }
+            }
+            if !env_keys.is_empty() {
+                fields.insert(
+                    "environment_keys".to_string(),
+                    Value::String(bounded_str(&env_keys.join(","), 1024)),
+                );
+            }
+        }
+
+        insert_opt_str(&mut fields, "raw_timestamp", created_raw);
+        fields.insert("program".to_string(), Value::String("docker".to_string()));
+        fields.insert(
+            "action".to_string(),
+            Value::String("docker_container".to_string()),
+        );
+        fields.insert(
+            "result".to_string(),
+            Value::String(status_label.to_string()),
+        );
+        if !container_id.is_empty() {
+            fields.insert(
+                "container_id".to_string(),
+                Value::String(bounded_str(&container_id, 128)),
+            );
+        }
+        insert_opt_str(&mut fields, "container_name", container_name.clone());
+        insert_opt_str(&mut fields, "image", image.clone());
+        insert_opt_str(&mut fields, "hostname", hostname);
+        insert_opt_str(&mut fields, "username", user);
+        insert_opt_str(&mut fields, "pid", pid);
+        if !entry_path.is_empty() {
+            fields.insert(
+                "executable".to_string(),
+                Value::String(bounded_str(entry_path, 256)),
+            );
+        }
+        if !safe_cmd.is_empty() {
+            fields.insert(
+                "command".to_string(),
+                Value::String(bounded_str(&safe_cmd, MAX_MESSAGE_CHARS)),
+            );
+        }
+        fields.insert(
+            "source_log".to_string(),
+            Value::String(source_name.to_string()),
+        );
+        let disp = container_name
+            .clone()
+            .or_else(|| (!short_id.is_empty()).then_some(short_id.clone()))
+            .unwrap_or_else(|| "docker-container".to_string());
+        let msg = format!(
+            "container={} id={} image={} state={} cmd={}",
+            disp,
+            if short_id.is_empty() { "-" } else { &short_id },
+            image.as_deref().unwrap_or("-"),
+            status_label,
+            if safe_cmd.is_empty() { "-" } else { &safe_cmd }
+        );
+        fields.insert(
+            "message".to_string(),
+            Value::String(bounded_str(&msg, MAX_MESSAGE_CHARS)),
+        );
+        return Ok(vec![linux_record(
+            "linux_container_record",
+            format!(
+                "Docker container {disp} ({})",
+                image.as_deref().unwrap_or("image unknown")
+            ),
+            ts_utc,
+            Value::Object(fields),
+        )]);
+    }
+
+    // 2. /etc/docker/daemon.json
+    if lower_name == "daemon.json" {
+        let doc: Value = serde_json::from_str(text).context("parsing /etc/docker/daemon.json")?;
+        let mut fields = Map::new();
+        fields.insert("program".to_string(), Value::String("dockerd".to_string()));
+        fields.insert(
+            "action".to_string(),
+            Value::String("docker_daemon_config".to_string()),
+        );
+        if let Some(obj) = doc.as_object() {
+            let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+            fields.insert(
+                "config_keys".to_string(),
+                Value::String(bounded_str(&keys.join(","), 1024)),
+            );
+            for safe_key in ["storage-driver", "log-driver", "data-root", "cgroup-driver"] {
+                if let Some(val) = obj.get(safe_key).and_then(Value::as_str) {
+                    fields.insert(
+                        safe_key.replace('-', "_"),
+                        Value::String(bounded_str(val, 256)),
+                    );
+                }
+            }
+            if let Some(insec) = obj.get("insecure-registries").and_then(Value::as_array) {
+                let list: Vec<&str> = insec.iter().filter_map(Value::as_str).collect();
+                if !list.is_empty() {
+                    fields.insert(
+                        "insecure_registries".to_string(),
+                        Value::String(bounded_str(&list.join(","), 512)),
+                    );
+                }
+            }
+        }
+        fields.insert(
+            "source_log".to_string(),
+            Value::String(source_name.to_string()),
+        );
+        fields.insert(
+            "message".to_string(),
+            Value::String(format!("Docker daemon configuration ({logical_path})")),
+        );
+        return Ok(vec![linux_record(
+            "linux_container_record",
+            "Docker daemon.json".to_string(),
+            None,
+            Value::Object(fields),
+        )]);
+    }
+
+    // 3. Kubernetes static pod manifests, Podman registries.conf, or runtime markers (.dockerenv / .containerenv)
+    let mut fields = Map::new();
+    let (prog, action) = if lower_path.contains("/etc/kubernetes/manifests/") {
+        let mut images: Vec<String> = Vec::new();
+        let mut dashed_names: Vec<String> = Vec::new();
+        for (line_idx, raw_line) in text.lines().enumerate() {
+            if line_idx % 2048 == 0 {
+                super::progress::check_cancellation()?;
+            }
+            let line = raw_line.trim();
+            let (content, is_dashed_item) = match line.strip_prefix("- ") {
+                Some(rest) => (rest.trim(), true),
+                None => (line, false),
+            };
+            if let Some(img) = content.strip_prefix("image:") {
+                let cleaned = img.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !cleaned.is_empty() && images.len() < 32 {
+                    let bounded = bounded_str(cleaned, 256);
+                    if !images.contains(&bounded) {
+                        images.push(bounded);
+                    }
+                }
+            } else if let Some(nm) = content.strip_prefix("name:") {
+                let cleaned = nm.trim().trim_matches(|c| c == '"' || c == '\'');
+                if cleaned.is_empty() {
+                    continue;
+                }
+                if is_dashed_item {
+                    let bounded = bounded_str(cleaned, 128);
+                    if dashed_names.len() < 32 && !dashed_names.contains(&bounded) {
+                        dashed_names.push(bounded);
+                    }
+                } else if !fields.contains_key("container_name") {
+                    fields.insert(
+                        "container_name".to_string(),
+                        Value::String(bounded_str(cleaned, 128)),
+                    );
+                }
+            }
+        }
+        if !images.is_empty() {
+            fields.insert(
+                "image".to_string(),
+                Value::String(bounded_str(&images.join(", "), 512)),
+            );
+        }
+        if !dashed_names.is_empty() {
+            fields.insert(
+                "container_names".to_string(),
+                Value::String(bounded_str(&dashed_names.join(","), 512)),
+            );
+        }
+        ("kubelet", "k8s_static_pod_manifest")
+    } else if lower_name == "registries.conf" {
+        // Podman/CRI registries.conf: record registry/mirror locations and
+        // insecure flags (never any credential material; the format has none).
+        let mut locations: Vec<String> = Vec::new();
+        let mut insecure = false;
+        for (line_idx, raw_line) in text.lines().enumerate() {
+            if line_idx % 2048 == 0 {
+                super::progress::check_cancellation()?;
+            }
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim().trim_matches(|c| c == '"' || c == '\'');
+                match key.as_str() {
+                    "location" if !val.is_empty() && locations.len() < 32 => {
+                        let bounded = bounded_str(val, 256);
+                        if !locations.contains(&bounded) {
+                            locations.push(bounded);
+                        }
+                    }
+                    "insecure" if val.eq_ignore_ascii_case("true") => {
+                        insecure = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !locations.is_empty() {
+            fields.insert(
+                "registry_locations".to_string(),
+                Value::String(bounded_str(&locations.join(","), 512)),
+            );
+        }
+        if insecure {
+            fields.insert("insecure".to_string(), Value::Bool(true));
+        }
+        ("containers", "container_registries_config")
+    } else {
+        for (line_idx, raw_line) in text.lines().enumerate() {
+            if line_idx % 2048 == 0 {
+                super::progress::check_cancellation()?;
+            }
+            if let Some((k, v)) = raw_line.trim().split_once('=') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim().trim_matches('"');
+                if matches!(key.as_str(), "engine" | "name" | "id" | "image") && !val.is_empty() {
+                    let mapped = match key.as_str() {
+                        "name" => "container_name",
+                        "id" => "container_id",
+                        other => other,
+                    };
+                    fields.insert(mapped.to_string(), Value::String(bounded_str(val, 256)));
+                }
+            }
+        }
+        ("container-runtime", "container_environment_marker")
+    };
+    fields.insert("program".to_string(), Value::String(prog.to_string()));
+    fields.insert("action".to_string(), Value::String(action.to_string()));
+    fields.insert(
+        "source_log".to_string(),
+        Value::String(source_name.to_string()),
+    );
+    fields.insert(
+        "message".to_string(),
+        Value::String(format!("Container artifact {source_name} ({action})")),
+    );
+    Ok(vec![linux_record(
+        "linux_container_record",
+        format!("{prog}: {source_name}"),
+        None,
+        Value::Object(fields),
+    )])
 }
 
 fn parse_aws_profile(text: &str) -> Vec<DerivedRecord> {
@@ -2090,9 +3563,7 @@ fn parse_aws_profile(text: &str) -> Vec<DerivedRecord> {
                 key,
                 json!({
                     "value_withheld": true,
-                    "value_length_bytes": value.len(),
-                    "value_sha256": sha256_hex(value.as_bytes()),
-                    "hash_basis": "exact UTF-8 bytes from the structured source field"
+                    "value_present": !value.is_empty()
                 }),
             );
         } else if [
@@ -2320,76 +3791,147 @@ fn safe_search_text(fields: &Value) -> String {
     }
 }
 
-fn commit_source_records(
-    case_path: &Path,
+fn commit_source_records_batch(
+    conn: &mut rusqlite::Connection,
+    case_id: i64,
     evidence_id: i64,
-    candidate: &Candidate,
-    records: &[DerivedRecord],
+    candidates: &[Candidate],
+    batch: &[(usize, Vec<DerivedRecord>)],
 ) -> Result<()> {
-    let mut conn = open_existing_case(case_path)?;
-    let case_id = active_case_id(&conn)?;
-    ensure_evidence_source(&conn, case_id, evidence_id)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute(
-        "DELETE FROM filesystem_entries WHERE case_id=?1 AND evidence_id=?2 AND json_valid(metadata_json)=1 AND COALESCE(json_extract(metadata_json,'$.linux_cloud_derived'),0)=1 AND json_extract(metadata_json,'$.linux_cloud_source_entry_id')=?3",
-        params![case_id, evidence_id, candidate.entry_id],
-    )?;
-    for (index, record) in records.iter().enumerate() {
-        let root = if candidate.kind.family() == "linux" {
-            "Linux"
-        } else {
-            "AWS"
-        };
-        let logical_path = format!(
-            "/Parsed Artifacts/{root}/{}/{:08}.record",
-            candidate.entry_id,
-            index + 1
-        );
-        let timeline_type = record
-            .timestamp_utc
-            .as_ref()
-            .map(|_| "artifact event time (UTC)");
-        let mut metadata = json!({
-            "artifact_kind": record.artifact_kind,
-            "linux_cloud_derived": true,
-            "linux_cloud_processor": PARSER_NAME,
-            "linux_cloud_family": candidate.kind.family(),
-            "linux_cloud_source_entry_id": candidate.entry_id,
-            "source_entry_id": candidate.entry_id,
-            "source_path_exact": candidate.logical_path,
-            "source_name": candidate.name,
-            "category_main": record.category_main,
-            "category_sub": record.category_sub,
-            "artifact_time_utc": record.timestamp_utc,
-            "timeline_timestamp_type": timeline_type,
-            "normalized_fields": record.fields,
-            "raw_source_value_disclosure": "not copied; normalized safe fields only"
-        });
-        if candidate.kind == SourceKind::AwsProfile {
-            metadata["sensitive_value_disclosure"] = json!("withheld");
+    {
+        // Upsert stable logical paths first so unchanged records keep their
+        // entry ids and examiner bookmark links across reruns. Surplus rows
+        // from a shorter replacement generation are retired afterwards.
+        let mut upsert_entry_stmt = tx.prepare_cached(
+            "INSERT INTO filesystem_entries(
+                 case_id, evidence_id, logical_path, name, entry_kind, is_deleted,
+                 metadata_json, discovered_by_job_id
+             ) VALUES(?1, ?2, ?3, ?4, 'record', 0, ?5, ?6)
+             ON CONFLICT(evidence_id, logical_path) DO UPDATE SET
+                 name = excluded.name,
+                 metadata_json = excluded.metadata_json,
+                 discovered_by_job_id = excluded.discovered_by_job_id
+             RETURNING id",
+        )?;
+        let mut upsert_segment_stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO filesystem_entry_text_segments(
+                 entry_id, parser_name, segment_index, part_name, content,
+                 content_encoding, segment_kind, provenance_json
+             ) VALUES(?1, ?2, 0, 'normalized-fields', ?3, 'utf-8', 'artifact_text', ?4)",
+        )?;
+
+        for (candidate_idx, records) in batch {
+            let candidate = &candidates[*candidate_idx];
+            let root = if candidate.kind.family() == "linux" {
+                "Linux"
+            } else {
+                "AWS"
+            };
+            let prefix_start = format!("/Parsed Artifacts/{root}/{}/", candidate.entry_id);
+            let prefix_end = format!("/Parsed Artifacts/{root}/{}0", candidate.entry_id);
+            let provenance_json = json!({
+                "parser": PARSER_NAME,
+                "source_entry_id": candidate.entry_id,
+                "content_scope": "normalized non-secret fields"
+            })
+            .to_string();
+
+            for (index, record) in records.iter().enumerate() {
+                let logical_path = format!("{prefix_start}{:08}.record", index + 1);
+                let timeline_type = record
+                    .timestamp_utc
+                    .as_ref()
+                    .map(|_| "artifact event time (UTC)");
+                let mut metadata = json!({
+                    "artifact_kind": record.artifact_kind,
+                    "linux_cloud_derived": true,
+                    "linux_cloud_processor": PARSER_NAME,
+                    "linux_cloud_family": candidate.kind.family(),
+                    "linux_cloud_source_entry_id": candidate.entry_id,
+                    "source_entry_id": candidate.entry_id,
+                    "source_path_exact": candidate.logical_path,
+                    "source_name": candidate.name,
+                    "category_main": record.category_main,
+                    "category_sub": record.category_sub,
+                    "artifact_time_utc": record.timestamp_utc,
+                    "timeline_timestamp_type": timeline_type,
+                    "normalized_fields": record.fields,
+                    "raw_source_value_disclosure": "not copied; normalized safe fields only"
+                });
+                let has_withheld_secrets = candidate.kind == SourceKind::AwsProfile
+                    || record.fields.as_object().is_some_and(|map| {
+                        map.values().any(|value| {
+                            value.get("value_withheld").and_then(Value::as_bool) == Some(true)
+                        })
+                    });
+                if has_withheld_secrets {
+                    metadata["sensitive_value_disclosure"] = json!("withheld");
+                    metadata["secrets_withheld"] = json!(true);
+                }
+                if record.artifact_kind == "linux_unsupported_source" {
+                    metadata["diagnostic_only"] = json!(true);
+                }
+                let entry_id: i64 = upsert_entry_stmt.query_row(
+                    params![
+                        case_id,
+                        evidence_id,
+                        &logical_path,
+                        &record.name,
+                        metadata.to_string(),
+                        candidate.source_job_id
+                    ],
+                    |row| row.get(0),
+                )?;
+                upsert_segment_stmt.execute(params![
+                    entry_id,
+                    PARSER_NAME,
+                    record.search_text.as_bytes(),
+                    &provenance_json
+                ])?;
+            }
+
+            let stale_start = format!("{prefix_start}{:08}.record", records.len() + 1);
+            tx.execute(
+                "UPDATE filesystem_entries
+                    SET metadata_json = json_set(
+                        metadata_json,
+                        '$.linux_cloud_generation_stale', 1,
+                        '$.linux_cloud_generation_stale_reason',
+                        'superseded parser row retained because an examiner bookmark references it')
+                  WHERE evidence_id = ?1
+                    AND logical_path >= ?2 AND logical_path < ?3
+                    AND case_id = ?4
+                    AND json_valid(metadata_json) = 1
+                    AND COALESCE(json_extract(metadata_json, '$.linux_cloud_derived'), 0) = 1
+                    AND json_extract(metadata_json, '$.linux_cloud_source_entry_id') = ?5
+                    AND EXISTS (SELECT 1 FROM bookmark_items WHERE bookmark_items.entry_id = filesystem_entries.id)",
+                params![
+                    evidence_id,
+                    &stale_start,
+                    &prefix_end,
+                    case_id,
+                    candidate.entry_id
+                ],
+            )?;
+            tx.execute(
+                "DELETE FROM filesystem_entries
+                  WHERE evidence_id = ?1
+                    AND logical_path >= ?2 AND logical_path < ?3
+                    AND case_id = ?4
+                    AND json_valid(metadata_json) = 1
+                    AND COALESCE(json_extract(metadata_json, '$.linux_cloud_derived'), 0) = 1
+                    AND json_extract(metadata_json, '$.linux_cloud_source_entry_id') = ?5
+                    AND NOT EXISTS (SELECT 1 FROM bookmark_items WHERE bookmark_items.entry_id = filesystem_entries.id)",
+                params![
+                    evidence_id,
+                    &stale_start,
+                    &prefix_end,
+                    case_id,
+                    candidate.entry_id
+                ],
+            )?;
         }
-        if record.artifact_kind == "linux_unsupported_source" {
-            metadata["diagnostic_only"] = json!(true);
-        }
-        tx.execute(
-            "INSERT INTO filesystem_entries(case_id,evidence_id,logical_path,name,entry_kind,is_deleted,metadata_json,discovered_by_job_id)
-             VALUES(?1,?2,?3,?4,'record',0,?5,?6)
-             ON CONFLICT(evidence_id,logical_path) DO UPDATE SET name=excluded.name,metadata_json=excluded.metadata_json,discovered_by_job_id=excluded.discovered_by_job_id",
-            params![case_id,evidence_id,logical_path,record.name,metadata.to_string(),candidate.source_job_id],
-        )?;
-        let entry_id: i64 = tx.query_row(
-            "SELECT id FROM filesystem_entries WHERE evidence_id=?1 AND logical_path=?2",
-            params![evidence_id, logical_path],
-            |row| row.get(0),
-        )?;
-        tx.execute(
-            "DELETE FROM filesystem_entry_text_segments WHERE entry_id=?1 AND parser_name=?2",
-            params![entry_id, PARSER_NAME],
-        )?;
-        tx.execute(
-            "INSERT INTO filesystem_entry_text_segments(entry_id,parser_name,segment_index,part_name,content,content_encoding,segment_kind,provenance_json) VALUES(?1,?2,0,'normalized-fields',?3,'utf-8','artifact_text',?4)",
-            params![entry_id,PARSER_NAME,record.search_text.as_bytes(),json!({"parser":PARSER_NAME,"source_entry_id":candidate.entry_id,"content_scope":"normalized non-secret fields"}).to_string()],
-        )?;
     }
     tx.commit()?;
     Ok(())
@@ -2832,6 +4374,420 @@ mod tests {
 
         let _ = fs::remove_file(&case_path);
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn linux_services_scheduled_tasks_persistence_and_containers_normalize_safely() -> Result<()> {
+        let filter = LinuxCloudArtifactFilter {
+            linux_system_artifacts: true,
+            aws_cloud_artifacts: false,
+        };
+        assert_eq!(
+            classify_source(
+                "/etc/systemd/system/webapp.service",
+                "webapp.service",
+                filter
+            ),
+            Some(SourceKind::LinuxServiceUnit)
+        );
+        assert_eq!(
+            classify_source("/etc/systemd/system/backup.timer", "backup.timer", filter),
+            Some(SourceKind::LinuxScheduledTask)
+        );
+        assert_eq!(
+            classify_source("/etc/crontab", "crontab", filter),
+            Some(SourceKind::LinuxScheduledTask)
+        );
+        assert_eq!(
+            classify_source("/etc/cron.d/cleanup", "cleanup", filter),
+            Some(SourceKind::LinuxScheduledTask)
+        );
+        assert_eq!(
+            classify_source("/var/spool/cron/crontabs/alice", "alice", filter),
+            Some(SourceKind::LinuxScheduledTask)
+        );
+        assert_eq!(
+            classify_source("/etc/rc.local", "rc.local", filter),
+            Some(SourceKind::LinuxPersistence)
+        );
+        assert_eq!(
+            classify_source("/etc/ld.so.preload", "ld.so.preload", filter),
+            Some(SourceKind::LinuxPersistence)
+        );
+        assert_eq!(
+            classify_source(
+                "/etc/sudoers.d/90-cloud-init-users",
+                "90-cloud-init-users",
+                filter
+            ),
+            Some(SourceKind::LinuxPersistence)
+        );
+        assert_eq!(
+            classify_source(
+                "/home/alice/.ssh/authorized_keys",
+                "authorized_keys",
+                filter
+            ),
+            Some(SourceKind::LinuxPersistence)
+        );
+        // SSH private keys must NEVER be indexed or classified by Linux persistence discovery!
+        assert_eq!(
+            classify_source("/home/alice/.ssh/id_rsa", "id_rsa", filter),
+            None
+        );
+        assert_eq!(
+            classify_source("/home/alice/.ssh/id_ed25519", "id_ed25519", filter),
+            None
+        );
+        assert_eq!(
+            classify_source(
+                "/var/lib/docker/containers/0123456789abcdef/config.v2.json",
+                "config.v2.json",
+                filter
+            ),
+            Some(SourceKind::LinuxContainer)
+        );
+
+        // 1. Systemd service unit with secret Environment=
+        let svc = parse_systemd_service(
+            "[Unit]\nDescription=Forensic Agent\n[Service]\nType=simple\nUser=svcuser\nEnvironment=\"API_TOKEN=TOP_SECRET_SVC_TOKEN\" \"LOG_LEVEL=info\"\nExecStart=/usr/local/bin/agent --mode daemon\n[Install]\nWantedBy=multi-user.target\n",
+            "/etc/systemd/system/agent.service",
+            "agent.service",
+        )?;
+        assert_eq!(svc.len(), 1);
+        assert_eq!(svc[0].artifact_kind, "linux_service_unit");
+        assert_eq!(svc[0].category_sub, "Services");
+        assert_eq!(svc[0].fields["username"], "svcuser");
+        assert_eq!(svc[0].fields["executable"], "/usr/local/bin/agent");
+        let svc_json = serde_json::to_string(&svc)?;
+        assert!(!svc_json.contains("TOP_SECRET_SVC_TOKEN"));
+        assert!(svc_json.contains("value_withheld"));
+
+        // 2. Cron scheduled task (no fabricated UTC timestamp!)
+        let cron = parse_linux_scheduled_task(
+            "SHELL=/bin/bash\n15 3 * * * root /usr/local/sbin/backup.sh --token SUPER_SECRET_CRON_TOKEN\n",
+            "/etc/crontab",
+            "crontab",
+            100,
+        )?;
+        assert_eq!(cron.len(), 1);
+        assert_eq!(cron[0].artifact_kind, "linux_scheduled_task");
+        assert_eq!(cron[0].timestamp_utc, None);
+        assert_eq!(cron[0].fields["schedule"], "15 3 * * *");
+        assert_eq!(cron[0].fields["username"], "root");
+        let cron_json = serde_json::to_string(&cron)?;
+        assert!(!cron_json.contains("SUPER_SECRET_CRON_TOKEN"));
+
+        // 3. Persistence: authorized_keys + .bashrc secret export
+        let auth_keys = parse_linux_persistence(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestPublicKeyBlob alice@workstation\n",
+            "/home/alice/.ssh/authorized_keys",
+            "authorized_keys",
+            100,
+        )?;
+        assert_eq!(auth_keys.len(), 1);
+        assert_eq!(auth_keys[0].artifact_kind, "linux_persistence_entry");
+        assert_eq!(auth_keys[0].fields["username"], "alice");
+        assert_eq!(auth_keys[0].fields["key_type"], "ssh-ed25519");
+        assert!(auth_keys[0].fields["public_key_sha256"].as_str().is_some());
+
+        let bashrc = parse_linux_persistence(
+            "export AWS_SECRET_ACCESS_KEY=NEVER_LEAK_BASHRC_SECRET\n/tmp/.hidden/implant &\n",
+            "/home/alice/.bashrc",
+            ".bashrc",
+            100,
+        )?;
+        assert_eq!(bashrc.len(), 2);
+        let bashrc_json = serde_json::to_string(&bashrc)?;
+        assert!(!bashrc_json.contains("NEVER_LEAK_BASHRC_SECRET"));
+
+        // 4. Container: Docker config.v2.json with proven RFC3339 Created UTC + Env secret
+        let docker = parse_linux_container(
+            r#"{
+                "ID": "abcdef0123456789abcdef0123456789",
+                "Created": "2026-04-01T14:20:00.000000000Z",
+                "Name": "/redis-cache",
+                "Path": "redis-server",
+                "Args": ["--appendonly", "yes"],
+                "State": { "Running": true, "Pid": 4242 },
+                "Config": {
+                    "Hostname": "redis01",
+                    "Image": "redis:7.2-alpine",
+                    "User": "redis",
+                    "Env": [
+                        "PATH=/usr/local/sbin:/usr/bin",
+                        "REDIS_PASSWORD=NEVER_LEAK_CONTAINER_PASS"
+                    ]
+                }
+            }"#,
+            "/var/lib/docker/containers/abcdef0123456789abcdef0123456789/config.v2.json",
+            "config.v2.json",
+        )?;
+        assert_eq!(docker.len(), 1);
+        assert_eq!(docker[0].artifact_kind, "linux_container_record");
+        assert_eq!(
+            docker[0].timestamp_utc.as_deref(),
+            Some("2026-04-01T14:20:00.000000Z")
+        );
+        assert_eq!(docker[0].fields["container_name"], "redis-cache");
+        assert_eq!(docker[0].fields["image"], "redis:7.2-alpine");
+        assert_eq!(docker[0].fields["result"], "running");
+        assert_eq!(docker[0].fields["pid"], "4242");
+        let docker_json = serde_json::to_string(&docker)?;
+        assert!(!docker_json.contains("NEVER_LEAK_CONTAINER_PASS"));
+        assert!(docker_json.contains("value_withheld"));
+        Ok(())
+    }
+
+    #[test]
+    fn quoted_flag_and_url_secrets_do_not_leak_from_new_linux_parsers() -> Result<()> {
+        // Quoted multi-word secret values must be withheld as one whole value,
+        // not split on whitespace so later fragments leak into normalized rows.
+        let cron = parse_linux_scheduled_task(
+            "0 2 * * * root /usr/bin/agent --token \"SYNTH_QUOTED_TOKEN_ALPHA SYNTH_QUOTED_TOKEN_BETA\" --client-secret SYNTH_CLIENT_SECRET_GAMMA\n0 3 * * * root curl -H \"Authorization: Bearer SYNTH_BEARER_TOKEN\" https://user:SYNTH_URL_PASSWORD@example.invalid/x\n0 4 * * * root wget https://example.invalid:8443/@synthetic-user\n",
+            "/etc/crontab",
+            "crontab",
+            100,
+        )?;
+        assert_eq!(cron.len(), 3);
+        let cron_json = serde_json::to_string(&cron)?;
+        for fragment in [
+            "SYNTH_QUOTED_TOKEN_ALPHA",
+            "SYNTH_QUOTED_TOKEN_BETA",
+            "SYNTH_CLIENT_SECRET_GAMMA",
+            "SYNTH_BEARER_TOKEN",
+            "SYNTH_URL_PASSWORD",
+        ] {
+            assert!(
+                !cron_json.contains(fragment),
+                "secret fragment {fragment} leaked into cron record: {cron_json}"
+            );
+        }
+        assert!(cron_json.contains("value_withheld"));
+        // A port colon and path '@' are not URL userinfo credentials.
+        assert!(cron_json.contains("https://example.invalid:8443/@synthetic-user"));
+
+        let startup = parse_linux_persistence(
+            "export API_TOKEN=\"SYNTH_STARTUP_ALPHA SYNTH_STARTUP_BETA\"\n",
+            "/home/alice/.bashrc",
+            ".bashrc",
+            100,
+        )?;
+        let startup_json = serde_json::to_string(&startup)?;
+        assert!(!startup_json.contains("SYNTH_STARTUP_ALPHA"));
+        assert!(
+            !startup_json.contains("SYNTH_STARTUP_BETA"),
+            "quoted startup secret fragment leaked: {startup_json}"
+        );
+
+        // systemd Environment= with a quoted multi-word value: the withheld
+        // hash must cover the whole inner value, not just its first word.
+        let svc = parse_systemd_service(
+            "[Service]\nEnvironment=\"DEPLOY_SECRET=SYNTH_ENV_ALPHA SYNTH_ENV_BETA\"\nExecStart=/usr/bin/agent --auth-token \"SYNTH_EXEC_ALPHA SYNTH_EXEC_BETA\"\n",
+            "/etc/systemd/system/agent.service",
+            "agent.service",
+        )?;
+        let svc_json = serde_json::to_string(&svc)?;
+        for fragment in [
+            "SYNTH_ENV_ALPHA",
+            "SYNTH_ENV_BETA",
+            "SYNTH_EXEC_ALPHA",
+            "SYNTH_EXEC_BETA",
+        ] {
+            assert!(
+                !svc_json.contains(fragment),
+                "secret fragment {fragment} leaked into service record: {svc_json}"
+            );
+        }
+        assert_eq!(
+            svc[0].fields["env_deploy_secret"]["value_present"],
+            json!(true)
+        );
+        assert!(svc[0].fields["env_deploy_secret"]
+            .get("value_sha256")
+            .is_none());
+
+        // Shell history normalized copies withhold structured secrets too,
+        // while plain commands keep their exact text.
+        let history = parse_bash_history(
+            "ls -la\ndeploy --api-token SYNTH_HISTORY_SECRET\n",
+            "/home/alice/.bash_history",
+            ".bash_history",
+            100,
+        )?;
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].fields["command"], "ls -la");
+        let history_json = serde_json::to_string(&history)?;
+        assert!(
+            !history_json.contains("SYNTH_HISTORY_SECRET"),
+            "shell-history secret leaked: {history_json}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn anacron_command_starts_at_fourth_token_not_last_substring_match() -> Result<()> {
+        // The first command token ("nightly") also appears later in the
+        // command; locating it by last-substring-match truncated the command.
+        let records = parse_linux_scheduled_task(
+            "7 10 nightly nightly --run nightly\n",
+            "/etc/anacrontab",
+            "anacrontab",
+            100,
+        )?;
+        assert_eq!(records.len(), 1);
+        let command = records[0].fields["command"].as_str().unwrap_or("");
+        assert!(
+            command.contains("nightly --run nightly"),
+            "anacron command was truncated to a substring match: {command:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn systemd_continuation_and_execstart_reset_are_truthful() -> Result<()> {
+        let svc = parse_systemd_service(
+            "[Unit]\nDescription=Agent\n[Service]\nExecStart=/usr/bin/old-agent\nExecStart=\nExecStart=/usr/bin/agent \\\n  --mode daemon\n",
+            "/etc/systemd/system/agent.service",
+            "agent.service",
+        )?;
+        assert_eq!(svc.len(), 1);
+        let command = svc[0].fields["command"].as_str().unwrap_or("");
+        assert!(
+            command.contains("--mode daemon"),
+            "continuation line lost from ExecStart: {command:?}"
+        );
+        assert!(
+            !command.contains("old-agent"),
+            "reset ExecStart value must not survive: {command:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn joined_host_fields_are_bounded() -> Result<()> {
+        // Docker daemon.json key list must be bounded like every other field.
+        let mut daemon = String::from("{");
+        for i in 0..2_000 {
+            if i > 0 {
+                daemon.push(',');
+            }
+            daemon.push_str(&format!("\"synthetic-key-{i:04}\":1"));
+        }
+        daemon.push('}');
+        let daemon_records =
+            parse_linux_container(&daemon, "/etc/docker/daemon.json", "daemon.json")?;
+        let config_keys = daemon_records[0].fields["config_keys"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            config_keys.chars().count() <= 1_040,
+            "config_keys exceeded its bound: {} chars",
+            config_keys.chars().count()
+        );
+
+        // systemd Environment key list must likewise be bounded.
+        let mut unit = String::from("[Service]\nExecStart=/usr/bin/agent\n");
+        for i in 0..300 {
+            unit.push_str(&format!("Environment=SYNTHKEY{i}=v{i}\n"));
+        }
+        let svc =
+            parse_systemd_service(&unit, "/etc/systemd/system/agent.service", "agent.service")?;
+        let env_keys = svc[0].fields["environment_keys"].as_str().unwrap_or("");
+        assert!(
+            env_keys.chars().count() <= 1_040,
+            "environment_keys exceeded its bound: {} chars",
+            env_keys.chars().count()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn docker_args_k8s_images_and_registries_conf_normalize_fully() -> Result<()> {
+        // A Docker Args element containing spaces is one argument: a secret
+        // passed as the next argument must be withheld whole.
+        let docker = parse_linux_container(
+            r#"{"ID":"abcdef0123456789","Created":"2026-04-01T14:20:00Z","Name":"/agent","Path":"agent","Args":["--token","SYNTH_DOCKER_ARG_ALPHA SYNTH_DOCKER_ARG_BETA"],"State":{"Running":true,"Pid":42},"Config":{"Image":"agent:1"}}"#,
+            "/var/lib/docker/containers/abcdef0123456789/config.v2.json",
+            "config.v2.json",
+        )?;
+        let docker_json = serde_json::to_string(&docker)?;
+        assert!(!docker_json.contains("SYNTH_DOCKER_ARG_ALPHA"));
+        assert!(
+            !docker_json.contains("SYNTH_DOCKER_ARG_BETA"),
+            "second word of Docker arg secret leaked: {docker_json}"
+        );
+
+        // Kubernetes static-pod manifest: every container image is recorded,
+        // not only the first.
+        let manifest = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: static-pod\nspec:\n  containers:\n  - name: sidecar\n    image: example.invalid/sidecar:1\n  - name: agent\n    image: example.invalid/agent:2\n";
+        let k8s =
+            parse_linux_container(manifest, "/etc/kubernetes/manifests/pod.yaml", "pod.yaml")?;
+        let images = k8s[0].fields["image"].as_str().unwrap_or("");
+        assert!(images.contains("example.invalid/sidecar:1"), "{images}");
+        assert!(images.contains("example.invalid/agent:2"), "{images}");
+        let names = k8s[0].fields["container_names"].as_str().unwrap_or("");
+        assert!(names.contains("sidecar"), "{names}");
+        assert!(names.contains("agent"), "{names}");
+
+        // Podman registries.conf: locations and insecure flags are recorded.
+        let registries = parse_linux_container(
+            "[[registry]]\nlocation = \"mirror.example.invalid\"\ninsecure = true\n",
+            "/etc/containers/registries.conf",
+            "registries.conf",
+        )?;
+        let locations = registries[0].fields["registry_locations"]
+            .as_str()
+            .unwrap_or("");
+        assert!(locations.contains("mirror.example.invalid"), "{locations}");
+        assert_eq!(registries[0].fields["insecure"], json!(true));
+        Ok(())
+    }
+
+    #[test]
+    fn classifier_and_persistence_edge_cases_are_bounded_and_truthful() -> Result<()> {
+        let filter = LinuxCloudArtifactFilter {
+            linux_system_artifacts: true,
+            aws_cloud_artifacts: false,
+        };
+        // A .dockerenv at the root of a collected container rootfs exported
+        // below the evidence root is still a runtime marker.
+        assert_eq!(
+            classify_source("/export/container-rootfs/.dockerenv", ".dockerenv", filter),
+            Some(SourceKind::LinuxContainer)
+        );
+
+        // authorized_keys record names must stay bounded even with a huge comment.
+        let long_comment = "a".repeat(300);
+        let auth_keys = parse_linux_persistence(
+            &format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest {long_comment}\n"),
+            "/home/alice/.ssh/authorized_keys",
+            "authorized_keys",
+            100,
+        )?;
+        assert_eq!(auth_keys.len(), 1);
+        assert!(
+            auth_keys[0].name.chars().count() <= 160,
+            "authorized_keys record name exceeded its bound: {} chars",
+            auth_keys[0].name.chars().count()
+        );
+
+        // sudoers @include is a directive (not a username), and secret-looking
+        // command arguments on rules are withheld like other commands.
+        let sudoers = parse_linux_persistence(
+            "@include /etc/sudoers.d/synthetic-dropin\nalice ALL=(root) NOPASSWD: /usr/bin/id --token SYNTH_SUDO_SECRET\n",
+            "/etc/sudoers",
+            "sudoers",
+            100,
+        )?;
+        assert_eq!(sudoers.len(), 2);
+        assert_eq!(sudoers[0].fields["action"], "sudoers_include");
+        let sudoers_json = serde_json::to_string(&sudoers)?;
+        assert!(
+            !sudoers_json.contains("SYNTH_SUDO_SECRET"),
+            "sudoers command secret leaked: {sudoers_json}"
+        );
         Ok(())
     }
 }

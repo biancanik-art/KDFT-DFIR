@@ -44,10 +44,19 @@ const EVTXECMD_TEXT_PARSER_NAME: &str = "EvtxECmd examiner-supplied adapter";
 const EVTXECMD_JSON_FILE_NAME: &str = "kdft-evtxecmd-full.json";
 const EVTXECMD_MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const CANDIDATE_PAGE_SIZE: i64 = 128;
+const MAX_ARTIFACT_PARSER_WORKERS: usize = 4;
 const DIAGNOSTIC_SAMPLE_LIMIT: usize = 32;
 const DIAGNOSTIC_TEXT_BYTES: usize = 2_048;
 const TEMPORARY_FILE_CREATE_ATTEMPTS: usize = 1_024;
 static TEMPORARY_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+const EVTX_NATIVE_RECORD_LOOKUP_SQL: &str = "SELECT id, metadata_json
+    FROM filesystem_entries
+    WHERE json_extract(metadata_json, '$.windows_artifact_derived') = 1
+      AND CAST(json_extract(metadata_json, '$.windows_artifact_source_entry_id') AS INTEGER) = ?1
+      AND CAST(json_extract(metadata_json, '$.evtx_record_id') AS INTEGER) = ?2
+    ORDER BY id
+    LIMIT 2";
 
 const CANDIDATE_FILTER_SQL: &str = r#"
     AND entry_kind = 'file'
@@ -747,6 +756,16 @@ fn parse_windows_artifacts_impl(
     // paying that cost once per source replacement. Source writes remain
     // isolated in their existing short, source-scoped transactions.
     let mut coordinator_conn = open_existing_case(case_path)?;
+    // Keep the long-lived coordinator bounded even when a single source emits
+    // hundreds of thousands of records. Temporary b-trees belong on disk and
+    // the negative cache_size is an explicit kibibyte ceiling (64 MiB).
+    coordinator_conn
+        .execute_batch(
+            "PRAGMA temp_store = FILE;
+             PRAGMA cache_size = -65536;
+             PRAGMA wal_autocheckpoint = 1000;",
+        )
+        .context("configuring bounded Windows artifact coordinator storage")?;
     let coordinator_case_id = active_case_id(&coordinator_conn)?;
     ensure_evidence_source(&coordinator_conn, coordinator_case_id, evidence_id)?;
     let coordinator_actor = audit_actor(&coordinator_conn, coordinator_case_id)?;
@@ -762,7 +781,7 @@ fn parse_windows_artifacts_impl(
         source_kind == "image",
         filter,
     )?;
-    let worker_threads = available_processing_worker_count();
+    let worker_threads = available_processing_worker_count().min(MAX_ARTIFACT_PARSER_WORKERS);
     let worker_queue_capacity = worker_threads.saturating_mul(2).max(1);
     super::progress::progress_set_unit("Windows artifact sources");
     super::progress::progress_set_total(Some(snapshot.count));
@@ -1087,6 +1106,10 @@ fn parse_windows_artifacts_impl(
                         });
                 }
 
+                // Only parser workers may retain a receiver. If every worker
+                // failed to start, recovery must get a disconnected channel
+                // instead of blocking forever behind an orphaned receiver.
+                drop(recovery_rx);
                 // Drop coordinator's own sender so only active workers hold references
                 drop(coordinator_tx);
 
@@ -1201,6 +1224,21 @@ fn parse_windows_artifacts_impl(
                                                     warning,
                                                 ));
                                             }
+                                        }
+                                        Err(_)
+                                            if active_tracker.as_ref().is_some_and(|tracker| {
+                                                tracker.is_cancellation_requested()
+                                            }) =>
+                                        {
+                                            // Interrupted SQL rolls back the source transaction.
+                                            // Cancellation is not a failed parser and must not
+                                            // replace the previous committed source generation.
+                                            result_ref.status = "cancelled".to_string();
+                                            result_ref.cancelled_sources =
+                                                result_ref.cancelled_sources.saturating_add(1);
+                                            super::progress::progress_terminal_outcome(
+                                                super::progress::ProgressTerminalOutcome::Cancelled,
+                                            );
                                         }
                                         Err(error) => {
                                             let message = format!(
@@ -1648,7 +1686,7 @@ fn pass_safety_bounds() -> serde_json::Value {
     let prefetch = PrefetchParserOptions::default();
     let usn = UsnParseOptions::default();
     let jump = JumpListParseOptions::default();
-    let worker_threads = available_processing_worker_count();
+    let worker_threads = available_processing_worker_count().min(MAX_ARTIFACT_PARSER_WORKERS);
     serde_json::json!({
         "default_coverage_cap": null,
         "candidate_snapshot": "exact COUNT(*) plus MAX(id) over the supported source predicate",
@@ -1762,7 +1800,8 @@ fn parse_source_to_staging_database(
     conn.execute_batch(
         "PRAGMA journal_mode = OFF;
          PRAGMA synchronous = OFF;
-         PRAGMA temp_store = MEMORY;
+         PRAGMA temp_store = FILE;
+         PRAGMA cache_size = -32768;
          CREATE TABLE filesystem_entries (
              id INTEGER PRIMARY KEY,
              case_id INTEGER NOT NULL,
@@ -1841,6 +1880,13 @@ fn replace_source_transaction(
         )
     })?;
     let replacement_result = (|| -> Result<SourceParseSummary> {
+        if let Some(tracker) = super::progress::active_job_progress() {
+            conn.progress_handler(10_000, Some(move || tracker.is_cancellation_requested()))
+                .context("installing source-merge SQL cancellation handler")?;
+        }
+        if super::progress::is_cancellation_requested_active() {
+            bail!("Windows artifact source replacement cancelled by examiner");
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (previous_entries, previous_segments) = source_derived_counts(&tx, candidate.entry_id)?;
         delete_source_derived(&tx, case_id, candidate.evidence_id, candidate.entry_id)?;
@@ -1855,6 +1901,9 @@ fn replace_source_transaction(
             bail!(
                 "source spool import count mismatch: imported {imported_entries}/{expected_entries} derived entries and {imported_segments}/{expected_segments} text segments"
             );
+        }
+        if super::progress::is_cancellation_requested_active() {
+            bail!("Windows artifact source replacement cancelled by examiner");
         }
 
         let recovery_complete =
@@ -1940,6 +1989,11 @@ fn replace_source_transaction(
         Ok(summary)
     })();
 
+    // Keep cancellation scoped to this source transaction: diagnostics and
+    // DETACH must remain usable after the interrupted transaction rolled back.
+    let reset_result = conn
+        .progress_handler(0, None::<fn() -> bool>)
+        .context("clearing source-merge SQL cancellation handler");
     let detach_result = conn
         .execute_batch("DETACH DATABASE windows_source_stage")
         .with_context(|| {
@@ -1948,6 +2002,7 @@ fn replace_source_transaction(
                 staging_database_path.display()
             )
         });
+    let detach_result = reset_result.and(detach_result);
     match (replacement_result, detach_result) {
         (Ok(summary), Ok(())) => Ok(summary),
         (Err(error), Ok(())) => Err(error),
@@ -2403,7 +2458,6 @@ fn parse_evtx_source(
         records_seen = records_seen.saturating_add(1);
         match record {
             Ok(record) => {
-                let rendered_json = record.data.clone();
                 let ordinal =
                     usize::try_from(records_seen).context("EVTX record ordinal exceeds usize")?;
                 let mut entry = evtx_import_entry_from_record(
@@ -2430,20 +2484,26 @@ fn parse_evtx_source(
                     recognized_records = recognized_records.saturating_add(1);
                     entry.metadata["supported_scope_complete"] = serde_json::json!(true);
                 }
-                // The complete rendered event remains in the searchable text segment below.
-                // Duplicating the same JSON inside metadata doubled the dominant storage cost on
-                // large event-log sets (hundreds of thousands of records) without adding evidence.
-                entry.metadata["evtx_rendered_json_storage"] = serde_json::json!(
-                    "filesystem_entry_text_segments: kdft-windows-artifacts-v1/record"
-                );
-                entry.metadata["supported_scope"] =
-                    serde_json::json!(source_supported_scope(candidate.kind));
-                entry.metadata["safety_bounds"] = serde_json::json!({
-                    "record_count_cap": null,
-                    "materialization": "one evtx-rendered event JSON value at a time"
-                });
-                let search_text = serde_json::to_string(&rendered_json)
-                    .context("rendering searchable EVTX event JSON")?;
+                // Per-source coverage and parser policy are committed once on the source entry.
+                // Repeating those static strings on every event accounted for a material share
+                // of large case databases. EventData/UserData remain authoritative in the full
+                // rendered JSON segment, while `evtx_fields` keeps their normalized, examiner-
+                // friendly values in the record metadata used by table columns.
+                if let Some(metadata) = entry.metadata.as_object_mut() {
+                    for key in [
+                        "evtx_parser_scope",
+                        "evtx_event_id_curation",
+                        "evtx_event_correlation",
+                        "evtx_message_template_resolution",
+                        "evtx_rendered_json_storage",
+                        "source_artifact_path",
+                        "evtx_event_data",
+                        "evtx_user_data",
+                    ] {
+                        metadata.remove(key);
+                    }
+                }
+                let search_text = entry.rendered_json;
                 insert_derived_entry(
                     tx,
                     candidate,
@@ -2546,7 +2606,7 @@ fn apply_evtxecmd_adapter(
         .map(|value| value.to_string_lossy().into_owned())
         .collect();
 
-    let run = match super::external_tools::run_bounded(
+    let run = match super::external_tools::run_bounded_diagnostics(
         &tool_path,
         arguments.iter(),
         &adapter_directory,
@@ -2617,6 +2677,11 @@ fn apply_evtxecmd_adapter(
     let file = File::open(&output_path)
         .with_context(|| format!("opening EvtxECmd JSON output {}", output_path.display()))?;
     let mut reader = BufReader::new(file);
+    // The private spool intentionally has no case-wide catalog indexes. Build
+    // this narrow two-key index ONCE, after native parsing, before matching
+    // adapter rows. An index on source ID alone still scans every event in the
+    // same log for every adapter record, causing quadratic work on large logs.
+    ensure_evtx_adapter_match_index(tx)?;
     let mut derived_entries = 0_u64;
     let mut text_segments = 0_u64;
     let mut ordinal = 0_u64;
@@ -2706,6 +2771,19 @@ fn apply_evtxecmd_adapter(
     })
 }
 
+fn ensure_evtx_adapter_match_index(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS ix_windows_stage_evtx_record_match
+         ON filesystem_entries(
+             CAST(json_extract(metadata_json, '$.windows_artifact_source_entry_id') AS INTEGER),
+             CAST(json_extract(metadata_json, '$.evtx_record_id') AS INTEGER),
+             id
+         )
+         WHERE json_extract(metadata_json, '$.windows_artifact_derived') = 1;",
+    )
+    .context("creating bounded EVTX adapter/native-record lookup index")
+}
+
 fn persist_evtxecmd_record(
     tx: &Transaction<'_>,
     candidate: &WindowsArtifactCandidate,
@@ -2715,6 +2793,9 @@ fn persist_evtxecmd_record(
     derived_entries: &mut u64,
     text_segments: &mut u64,
 ) -> Result<()> {
+    if super::progress::is_cancellation_requested_active() {
+        bail!("EVTX adapter JSON ingestion cancelled by examiner");
+    }
     details.records_seen = details.records_seen.saturating_add(1);
     let raw_json = serde_json::to_string(record).context("serializing EvtxECmd JSON record")?;
     let record_id = evtxecmd_record_id(record);
@@ -2725,15 +2806,7 @@ fn persist_evtxecmd_record(
     let matches = match record_id {
         Some(record_id) => match i64::try_from(record_id) {
             Ok(record_id) => {
-                let mut statement = tx.prepare_cached(
-                    "SELECT id, metadata_json
-                     FROM filesystem_entries
-                     WHERE json_extract(metadata_json, '$.windows_artifact_derived') = 1
-                       AND CAST(json_extract(metadata_json, '$.windows_artifact_source_entry_id') AS INTEGER) = ?1
-                       AND CAST(json_extract(metadata_json, '$.evtx_record_id') AS INTEGER) = ?2
-                     ORDER BY id
-                     LIMIT 2",
-                )?;
+                let mut statement = tx.prepare_cached(EVTX_NATIVE_RECORD_LOOKUP_SQL)?;
                 let mut rows = statement.query(params![candidate.entry_id, record_id])?;
                 let mut found = Vec::<(i64, String)>::new();
                 while let Some(row) = rows.next()? {
@@ -2898,6 +2971,12 @@ fn read_bounded_json_line<R: BufRead>(
     let mut exceeded = false;
     let mut saw_bytes = false;
     loop {
+        if super::progress::is_cancellation_requested_active() {
+            return Err(std::io::Error::new(
+                ErrorKind::Interrupted,
+                "EVTX adapter JSON ingestion cancelled by examiner",
+            ));
+        }
         let (consume, line_complete) = {
             let available = reader.fill_buf()?;
             if available.is_empty() {
@@ -4308,6 +4387,118 @@ mod tests {
     }
 
     #[test]
+    fn evtx_adapter_lookup_uses_both_keys_and_never_rescans_one_log_per_record() -> Result<()> {
+        // Model the PRIVATE spool, not a fully indexed case. Earlier plan tests
+        // only checked the case's source-only index, masking the quadratic scan.
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE filesystem_entries(id INTEGER PRIMARY KEY, metadata_json TEXT NOT NULL);",
+        )?;
+        let tx = conn.transaction()?;
+        for record_id in 0..10_000 {
+            tx.execute("INSERT INTO filesystem_entries(metadata_json) VALUES(?1)", [
+                serde_json::json!({"windows_artifact_derived": 1, "windows_artifact_source_entry_id": 77, "evtx_record_id": record_id}).to_string()
+            ])?;
+        }
+        tx.commit()?;
+        let unindexed_steps = {
+            let mut statement = conn.prepare(EVTX_NATIVE_RECORD_LOOKUP_SQL)?;
+            let matches = statement
+                .query_map(params![77_i64, 9999_i64], |row| row.get::<_, i64>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            assert_eq!(matches.len(), 1);
+            statement.get_status(rusqlite::StatementStatus::VmStep)
+        };
+        ensure_evtx_adapter_match_index(&conn)?;
+        let plan = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {EVTX_NATIVE_RECORD_LOOKUP_SQL}"
+            ))?
+            .query_map(params![77_i64, 9999_i64], |row| row.get::<_, String>(3))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert!(
+            plan.iter().any(
+                |detail| detail.contains("ix_windows_stage_evtx_record_match")
+                    && detail.contains("<expr>=? AND <expr>=?")
+            ),
+            "lookup must constrain BOTH source and record IDs: {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|detail| detail.contains("SCAN ") || detail.contains("TEMP B-TREE")),
+            "lookup must not scan/sort the source: {plan:?}"
+        );
+        for record_id in [0_i64, 5000, 9999, 10001] {
+            let mut statement = conn.prepare(EVTX_NATIVE_RECORD_LOOKUP_SQL)?;
+            let matches = statement
+                .query_map(params![77_i64, record_id], |row| row.get::<_, i64>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            assert_eq!(matches.len(), usize::from(record_id < 10_000));
+            assert!(
+                statement.get_status(rusqlite::StatementStatus::VmStep) < 100,
+                "indexed hits AND misses must use bounded VM work"
+            );
+        }
+        assert!(
+            unindexed_steps > 100_000,
+            "regression setup must expose the original full scan"
+        );
+        // Keep duplicate record IDs ambiguous rather than enriching an arbitrary row.
+        conn.execute("INSERT INTO filesystem_entries(metadata_json) VALUES(?1)", [serde_json::json!({"windows_artifact_derived":1,"windows_artifact_source_entry_id":77,"evtx_record_id":9999}).to_string()])?;
+        let ambiguous = conn
+            .prepare(EVTX_NATIVE_RECORD_LOOKUP_SQL)?
+            .query_map(params![77_i64, 9999_i64], |row| row.get::<_, i64>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(ambiguous.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn evtx_adapter_json_import_obeys_cancellation_before_record_and_line_reads() -> Result<()> {
+        let mut conn = test_connection()?;
+        let tx = conn.transaction()?;
+        let candidate = candidate(
+            10,
+            "/synthetic.evtx",
+            "synthetic.evtx",
+            "synthetic.evtx",
+            WindowsArtifactKind::Evtx,
+        );
+        let tracker = super::super::progress::JobProgressTracker::new(
+            "evtx-import-cancellation",
+            "windows_artifacts",
+            None,
+        );
+        tracker.request_cancellation();
+        let mut details = EvtxEcmdAdapterDetails::not_configured();
+        let mut entries = 0;
+        let mut segments = 0;
+        let error = super::super::progress::with_job_progress(&tracker, || {
+            persist_evtxecmd_record(
+                &tx,
+                &candidate,
+                &serde_json::json!({"RecordNumber":1}),
+                1,
+                &mut details,
+                &mut entries,
+                &mut segments,
+            )
+        })
+        .expect_err("cancelled enrichment must stop immediately");
+        assert!(error.to_string().contains("cancelled"));
+        assert_eq!(details.records_seen, 0);
+        assert_eq!((entries, segments), (0, 0));
+        let mut reader = BufReader::new(std::io::Cursor::new(b"oversized-line-without-newline"));
+        let error = super::super::progress::with_job_progress(&tracker, || {
+            read_bounded_json_line(&mut reader, 2)
+        })
+        .expect_err("line draining must honor cancellation too");
+        assert_eq!(error.kind(), ErrorKind::Interrupted);
+        Ok(())
+    }
+
+    #[test]
     fn classification_is_exact_and_case_insensitive() {
         let empty = serde_json::json!({});
         assert_eq!(
@@ -4939,9 +5130,181 @@ mod tests {
         )?;
         assert_eq!(audit_count, 2);
 
+        // Interrupt INSIDE a running SQL statement, not just before/after a
+        // source. The replacement transaction must roll back to prior output.
+        let cancel_stage = directory.join("cancelled.sqlite");
+        let cancel_summary =
+            parse_source_to_staging_database(&candidate, &source_path, &cancel_stage)?;
+        conn.execute_batch(
+            "CREATE TRIGGER synthetic_slow_insert AFTER INSERT ON filesystem_entries
+             BEGIN
+                 SELECT sum(value) FROM (
+                     WITH RECURSIVE slow(value) AS (
+                         VALUES(1) UNION ALL SELECT value + 1 FROM slow WHERE value < 100000000
+                     ) SELECT value FROM slow
+                 );
+             END;",
+        )?;
+        let tracker = super::super::progress::JobProgressTracker::new(
+            "sql-merge-cancellation",
+            "windows_artifacts",
+            None,
+        );
+        let cancel_signal = tracker.clone();
+        let started = std::time::Instant::now();
+        let error = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                cancel_signal.request_cancellation();
+            });
+            super::super::progress::with_job_progress(&tracker, || {
+                replace_source_transaction(
+                    &mut conn,
+                    1,
+                    "test-examiner",
+                    &candidate,
+                    &cancel_stage,
+                    &recovery,
+                    cancel_summary,
+                )
+            })
+        })
+        .expect_err("in-flight merge must be interruptible");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancellation must interrupt SQL, not wait for statement completion"
+        );
+        assert!(
+            format!("{error:#}").contains("interrupt") || error.to_string().contains("cancelled")
+        );
+        conn.execute_batch("DROP TRIGGER synthetic_slow_insert;")?;
+        let tx = conn.transaction()?;
+        assert_eq!(source_derived_counts(&tx, candidate.entry_id)?, (1, 1));
+        tx.commit()?;
+        assert_eq!(conn.query_row("SELECT count(*) FROM audit_events WHERE event_type = 'evidence.windows_artifact_source_replaced'", [], |row| row.get::<_, i64>(0))?, 2);
+        fs::remove_file(cancel_stage)?;
+
         fs::remove_file(source_path)?;
         fs::remove_file(database_path)?;
         fs::remove_dir(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "100,000-record disk-backed ingestion stress test; run explicitly"]
+    fn bulk_source_merge_100k_records_never_feeds_live_fts() -> Result<()> {
+        let started = std::time::Instant::now();
+        let (directory, source_path) =
+            create_unique_recovery_destination("kdft-bulk-merge-regression", 1, "lnk")?;
+        let case_path = directory.join("scratch-case.sqlite");
+        let stage_path = directory.join("parsed.sqlite");
+        crate::create_case(
+            &case_path,
+            crate::CreateCaseOptions {
+                name: "Synthetic ingestion regression".to_string(),
+                examiner_name: None,
+                case_number: None,
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )?;
+        let mut bytes = vec![0_u8; 128];
+        bytes[0..4].copy_from_slice(&0x4C_u32.to_le_bytes());
+        bytes[4..20].copy_from_slice(&LnkParser::SHELL_LINK_CLSID);
+        bytes[20..24].copy_from_slice(&0x80_u32.to_le_bytes());
+        fs::write(&source_path, &bytes)?;
+        let evidence_id = crate::add_evidence(
+            &case_path,
+            crate::AddEvidenceOptions {
+                path: source_path.clone(),
+                kind: crate::EvidenceKind::Auto,
+                read_file_system_requested: false,
+                notes: None,
+            },
+        )?;
+        let mut conn = crate::open_existing_case(&case_path)?;
+        conn.execute_batch("PRAGMA temp_store = FILE; PRAGMA cache_size = -65536;")?;
+        conn.execute(
+            "INSERT INTO filesystem_entries(id, case_id, evidence_id, logical_path, name, entry_kind)
+             VALUES(1, 1, ?1, '/synthetic.lnk', 'synthetic.lnk', 'file')",
+            [evidence_id],
+        )?;
+        let mut candidate = candidate(
+            1,
+            "/synthetic.lnk",
+            "synthetic.lnk",
+            "synthetic.lnk",
+            WindowsArtifactKind::ShellLink,
+        );
+        candidate.evidence_id = evidence_id;
+        let mut summary = parse_source_to_staging_database(&candidate, &source_path, &stage_path)?;
+        let mut stage = Connection::open(&stage_path)?;
+        stage.execute_batch(
+            "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;
+             PRAGMA temp_store = FILE; PRAGMA cache_size = -32768;
+             DELETE FROM filesystem_entry_text_segments;
+             DELETE FROM filesystem_entries WHERE id <> 1;",
+        )?;
+        let payload = "synthetic-payload-value ".repeat(128);
+        let tx = stage.transaction()?;
+        for ordinal in 0..100_000 {
+            insert_derived_entry(
+                &tx,
+                &candidate,
+                &format!("/Synthetic/{ordinal:08}.record"),
+                "Synthetic event",
+                "record",
+                serde_json::json!({"artifact_kind": "evtx_event_record", "evtx_record_id": ordinal, "evtx_fields": {"Payload": payload}}),
+                &payload,
+            )?;
+        }
+        tx.commit()?;
+        drop(stage);
+        summary.derived_entries = 100_000;
+        summary.text_segments = 100_000;
+        let staging_elapsed = started.elapsed();
+        let committed = replace_source_transaction(
+            &mut conn,
+            1,
+            "regression-test",
+            &candidate,
+            &stage_path,
+            &RecoverEntryResult {
+                entry_id: 1,
+                evidence_id,
+                output_path: source_path.to_string_lossy().into_owned(),
+                bytes_written: bytes.len() as u64,
+                total_size: bytes.len() as u64,
+                status: "completed".to_string(),
+            },
+            summary,
+        )?;
+        assert_eq!(committed.derived_entries, 100_000);
+        assert_eq!(committed.text_segments, 100_000);
+        assert!(!crate::deep_search_projection_is_current(&conn)?);
+        let fts_rows: i64 =
+            conn.query_row("SELECT count(*) FROM deep_search_entry_search", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(
+            fts_rows, 0,
+            "bulk merge must not invoke live trigram indexing"
+        );
+        let segments: i64 = conn.query_row(
+            "SELECT count(*) FROM filesystem_entry_text_segments",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(segments, 100_000);
+        println!(
+            "Synthetic records=100000; staging_ms={}; merge_ms={}; no live FTS writes",
+            staging_elapsed.as_millis(),
+            (started.elapsed() - staging_elapsed).as_millis()
+        );
+        // Retain the generated case/spool for local memory and integrity inspection.
         Ok(())
     }
 

@@ -757,7 +757,9 @@ mod tests {
 
     #[test]
     fn test_read_and_seek() {
-        let mut testfs1 = crate::helpers::tests::testfs1();
+        let Some(mut testfs1) = crate::helpers::tests::testfs1() else {
+            return;
+        };
         let mut ntfs = Ntfs::new(&mut testfs1).unwrap();
         ntfs.read_upcase_table(&mut testfs1).unwrap();
         let root_dir = ntfs.root_directory(&mut testfs1).unwrap();
@@ -789,7 +791,7 @@ mod tests {
         let mut buf = [0xCCu8; 1001];
         let bytes_read = data_attribute_value.read(&mut testfs1, &mut buf).unwrap();
         assert_eq!(bytes_read, 1000);
-        assert_eq!(&buf[..1000], &[b'1', b'2', b'3', b'4', b'5'].repeat(200));
+        assert_eq!(&buf[..1000], &b"12345".repeat(200));
         assert_eq!(buf[1000], 0xCC);
 
         // The internal position should have stopped directly after the last byte of the file,
@@ -835,7 +837,9 @@ mod tests {
 
     #[test]
     fn test_sparse_file() {
-        let mut testfs1 = crate::helpers::tests::testfs1();
+        let Some(mut testfs1) = crate::helpers::tests::testfs1() else {
+            return;
+        };
         let mut ntfs = Ntfs::new(&mut testfs1).unwrap();
         ntfs.read_upcase_table(&mut testfs1).unwrap();
         let root_dir = ntfs.root_directory(&mut testfs1).unwrap();

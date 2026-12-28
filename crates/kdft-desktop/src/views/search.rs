@@ -96,10 +96,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut SearchViewState, has_case: bool) -> S
         ui.group(|ui| {
             ui.horizontal(|ui| {
                 ui.label("Search Query:");
-                let text_resp = ui.add(egui::TextEdit::singleline(&mut state.query).desired_width(320.0));
+                let text_resp = ui.add_enabled(!state.loading, egui::TextEdit::singleline(&mut state.query).desired_width(320.0));
 
                 ui.label("Match Mode:");
-                egui::ComboBox::from_id_salt("search_match_mode_combo")
+                ui.add_enabled_ui(!state.loading, |ui| { egui::ComboBox::from_id_salt("search_match_mode_combo")
                     .selected_text(match state.match_mode {
                         NativeMatchMode::Contains => "Contains",
                         NativeMatchMode::Exact => "Exact Match",
@@ -109,10 +109,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut SearchViewState, has_case: bool) -> S
                         ui.selectable_value(&mut state.match_mode, NativeMatchMode::Contains, "Contains");
                         ui.selectable_value(&mut state.match_mode, NativeMatchMode::Exact, "Exact Match");
                         ui.selectable_value(&mut state.match_mode, NativeMatchMode::WholeWord, "Whole Word");
-                    });
+                    }); });
 
-                if ui.button(RichText::new("Search").strong()).clicked()
-                    || text_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                if ui.add_enabled(!state.loading, egui::Button::new(RichText::new("Search").strong())).clicked()
+                    || !state.loading && text_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
                 {
                     action = SearchViewAction::ExecuteSearch;
                 }
@@ -149,7 +149,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut SearchViewState, has_case: bool) -> S
 
         // Results count
         if let Some(total) = state.total_matches {
-            ui.label(format!("Found {total} matching items across indexed records."));
+            ui.label(format!("{total} matching items on this page."));
+            if state.has_more {
+                ui.weak("Search is not complete. Continue search resumes from the last scanned record.");
+            }
         }
 
         // Results list. This deliberately uses bounded, examiner-oriented
@@ -159,11 +162,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut SearchViewState, has_case: bool) -> S
             .max_height(450.0)
             .show(ui, |ui| {
                 if state.results.is_empty() {
-                    if !state.loading && !state.query.trim().is_empty() {
+                    if !state.loading && state.has_more {
+                        ui.label("No matches in this scanned batch. Continue search to examine the remaining records.");
+                    } else if !state.loading && state.error.is_none() && state.total_matches == Some(0) {
                         ui.group(|ui| {
                             ui.colored_label(
                                 Color32::from_rgb(255, 180, 0),
-                                RichText::new(format!("No search results found for \"{}\".", state.query.trim())).strong(),
+                                RichText::new("No matching records in the completed search.").strong(),
                             );
                             ui.add_space(4.0);
                             ui.strong("Search Coverage Disclosure:");
@@ -279,7 +284,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut SearchViewState, has_case: bool) -> S
             });
 
         // Pagination
-        if !state.results.is_empty() || state.page_index > 0 {
+        if !state.results.is_empty() || state.page_index > 0 || state.has_more {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.label(format!("Page {}", state.page_index + 1));
@@ -292,7 +297,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut SearchViewState, has_case: bool) -> S
                 }
 
                 if ui
-                    .add_enabled(state.has_more, egui::Button::new("Next >"))
+                    .add_enabled(state.has_more && !state.loading, egui::Button::new("Continue search >"))
                     .clicked()
                 {
                     action = SearchViewAction::NextPage;

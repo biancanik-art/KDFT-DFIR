@@ -42,6 +42,59 @@ pub(crate) struct StructuredLead {
     pub artifact_time_utc: Option<String>,
 }
 
+/// Conservative key preselection for the identity projection. Value selection
+/// below excludes unrelated (including secret) values before rendering them.
+pub(crate) fn registry_identity_key_is_relevant(hive: &str, path: &str) -> bool {
+    let path = path.replace('\\', "/").to_ascii_lowercase();
+    (hive.eq_ignore_ascii_case("system")
+        && (path.contains("/control/computername/computername")
+            || path.contains("/services/tcpip/parameters")))
+        || (hive.eq_ignore_ascii_case("software")
+            && path.contains("/microsoft/windows nt/currentversion"))
+}
+
+pub(crate) fn registry_identity_value_is_relevant(hive: &str, path: &str, name: &str) -> bool {
+    let path = path.replace('\\', "/").to_ascii_lowercase();
+    let name = name.to_ascii_lowercase();
+    if hive.eq_ignore_ascii_case("system") {
+        (path.contains("/control/computername/computername") && name == "computername")
+            || (path.contains("/services/tcpip/parameters")
+                && matches!(
+                    name.as_str(),
+                    "hostname"
+                        | "nv hostname"
+                        | "domain"
+                        | "dhcpdomain"
+                        | "searchlist"
+                        | "ipaddress"
+                        | "dhcpipaddress"
+                        | "defaultgateway"
+                        | "dhcpdefaultgateway"
+                        | "nameserver"
+                        | "dhcpnameserver"
+                        | "dhcpserver"
+                ))
+    } else if hive.eq_ignore_ascii_case("software") {
+        (path.contains("/microsoft/windows nt/currentversion/networklist/profiles/")
+            && matches!(
+                name.as_str(),
+                "profilename" | "description" | "dnssuffixname"
+            ))
+            || (path.contains("/microsoft/windows nt/currentversion")
+                && matches!(name.as_str(), "registeredowner" | "registeredorganization"))
+            || (path.ends_with("/microsoft/windows nt/currentversion/winlogon")
+                && matches!(
+                    name.as_str(),
+                    "defaultusername"
+                        | "defaultdomainname"
+                        | "altdefaultusername"
+                        | "altdefaultdomainname"
+                ))
+    } else {
+        false
+    }
+}
+
 pub(crate) fn derive_registry_leads(
     hive_name: &str,
     observations: &[RegistryObservation],
@@ -1338,6 +1391,23 @@ mod secret_tests {
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].qualified_account, "CONTOSO\\alice");
         assert_eq!(accounts[0].source_user_value, "DefaultUserName");
+
+        let projected = observations
+            .iter()
+            .filter(|observation| {
+                registry_identity_key_is_relevant("SOFTWARE", &observation.key_path)
+                    && registry_identity_value_is_relevant(
+                        "SOFTWARE",
+                        &observation.key_path,
+                        &observation.value_name,
+                    )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            serde_json::to_value(&accounts).unwrap(),
+            serde_json::to_value(derive_registry_domain_accounts("SOFTWARE", &projected)).unwrap()
+        );
 
         let unpaired = derive_registry_domain_accounts("SOFTWARE", &observations[..1]);
         assert!(unpaired.is_empty());

@@ -173,6 +173,8 @@ pub enum ArtifactsWorkerResult {
 
 #[derive(Debug)]
 pub struct SearchWorkerResult {
+    /// Nonterminal progress samples leave the same receiver and cancel token active.
+    pub progress_message: Option<String>,
     pub results: Result<Vec<DeepSearchResultSummary>, String>,
     pub next_cursor: Option<kdft_case::DeepSearchCursor>,
     pub has_more: bool,

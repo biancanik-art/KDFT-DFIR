@@ -2,6 +2,11 @@
 
 //! Fully native KDFT case and evidence workflow.
 
+#[cfg(not(target_os = "windows"))]
+compile_error!(
+    "kdft-desktop is Windows-only. Use the cross-platform kdft-ui browser workbench or kdft CLI on Linux and macOS."
+);
+
 pub mod app;
 pub mod dialogs;
 pub mod inspector;
@@ -2699,12 +2704,68 @@ mod tests {
         });
 
         let all_text = collect_rendered_texts(&output.shapes).join(" ");
-        println!("DEBUG: all_text={:?}", all_text);
         output.textures_delta.clear();
 
-        assert!(all_text.contains("No search results found for \"forensic_target\""));
+        assert!(all_text.contains("No matching records in the completed search."));
         assert!(all_text.contains("Search Coverage Disclosure:"));
         assert!(all_text.contains("Exclusions: Files without captured content heads or content beyond prefix limits were not searched"));
+
+        state.total_matches = None;
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            views::search::show(ui, &mut state, true);
+        });
+        let unsubmitted_text = collect_rendered_texts(&output.shapes).join(" ");
+        assert!(!unsubmitted_text.contains("No matching records"));
+    }
+
+    #[test]
+    fn search_worker_drains_progress_without_losing_terminal_completion() {
+        let mut app = KDFTDesktopApp::empty();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.search_pending = Some(receiver);
+        app.search_cancel = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            false,
+        )));
+        app.search_state.loading = true;
+        sender
+            .send(crate::workers::SearchWorkerResult {
+                progress_message: Some("Searched 1 bounded batch".to_string()),
+                results: Ok(Vec::new()),
+                next_cursor: None,
+                has_more: true,
+                total_matches: None,
+                coverage_statement: None,
+            })
+            .expect("send progress");
+        app.poll_search_worker();
+        assert!(app.search_state.loading);
+        assert!(app.search_cancel.is_some());
+        assert!(app.search_pending.is_some());
+        sender
+            .send(crate::workers::SearchWorkerResult {
+                progress_message: Some("Searched 2 bounded batches".to_string()),
+                results: Ok(Vec::new()),
+                next_cursor: None,
+                has_more: true,
+                total_matches: None,
+                coverage_statement: None,
+            })
+            .expect("send progress");
+        sender
+            .send(crate::workers::SearchWorkerResult {
+                progress_message: None,
+                results: Ok(Vec::new()),
+                next_cursor: None,
+                has_more: false,
+                total_matches: Some(0),
+                coverage_statement: Some("Complete".to_string()),
+            })
+            .expect("send completion");
+        app.poll_search_worker();
+        assert!(!app.search_state.loading);
+        assert!(app.search_pending.is_none());
+        assert!(app.search_cancel.is_none());
+        assert_eq!(app.search_state.total_matches, Some(0));
     }
 
     #[test]
@@ -2930,7 +2991,7 @@ mod tests {
             preset: kdft_desktop_core::processing::ProcessingPreset::FullForensicAnalysis,
             groups: kdft_desktop_core::processing::ProcessorGroupSelection::default(),
             content_capture_enabled: true,
-            capture_limit: "64 KiB".to_string(),
+            capture_limit: "4 KiB".to_string(),
             max_entries: "0".to_string(),
             error: None,
         };
@@ -3037,7 +3098,7 @@ mod tests {
             preset: kdft_desktop_core::processing::ProcessingPreset::FullForensicAnalysis,
             groups: kdft_desktop_core::processing::ProcessorGroupSelection::default(),
             content_capture_enabled: true,
-            capture_limit: "64 KiB".to_string(),
+            capture_limit: "4 KiB".to_string(),
             max_entries: "0".to_string(),
             error: None,
         };
@@ -3302,6 +3363,11 @@ mod tests {
                     linux_host_process: None,
                     linux_action_result: None,
                     linux_details_source: None,
+                    exec_time_utc: None,
+                    exec_target: None,
+                    exec_arguments: None,
+                    exec_context: None,
+                    exec_details_source: None,
                     source_entry_id: None,
                     source_logical_path: None,
                     source_volume_index: None,

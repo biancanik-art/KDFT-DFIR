@@ -218,6 +218,8 @@ impl Seek for MultiSparseReader {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
     use crate::descriptor::SparseEntry;
     use std::io::Write as _;

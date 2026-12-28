@@ -4,6 +4,7 @@
 
 mod browser_history;
 mod btrfs_reader;
+pub mod case_lock;
 pub mod collected_triage;
 mod external_tools;
 mod identity_network;
@@ -324,7 +325,15 @@ fn test_maybe_request_cancellation_before_finalization() {
 // separate on-demand read against the image (see raw_disk_search).
 pub const CONTENT_INDEX_BYTES: usize = 4_096;
 pub const SEARCH_RESPONSE_PAGE_MAX: usize = 1_000;
-const DEEP_SEARCH_PROJECTION_VERSION: i64 = 1;
+// Version 2 deliberately stopped maintaining the trigram FTS index row by row.
+// Large artifact imports can add hundreds of thousands of rows in one stage;
+// feeding each row (and its complete JSON metadata) through FTS triggers made
+// ingestion both quadratic-looking and capable of exhausting workstation RAM.
+// The projection is now invalidated by the first mutation and rebuilt in
+// bounded, disk-backed chunks when an examiner actually performs a search.
+const DEEP_SEARCH_PROJECTION_VERSION: i64 = 2;
+const DEEP_SEARCH_PROJECTION_DIRTY_VERSION: i64 = -1;
+const DEEP_SEARCH_PROJECTION_BUILDING_VERSION: i64 = -2;
 const DEEP_SEARCH_PROJECTION_BUILD_CHUNK: i64 = 10_000;
 const BITLOCKER_LOCKED_FILESYSTEM: &str = "BitLocker (locked)";
 const BITLOCKER_LOCKED_STATUS: &str =
@@ -718,7 +727,23 @@ fn targeted_triage_path_decision(path: &str, is_directory: bool) -> TriagePathDe
         "programdata/microsoft/windows/start menu/programs/startup",
         "var/log",
         "var/lib/cloud",
+        "var/lib/docker/containers",
+        "var/spool/cron",
         "opt/aws",
+        "etc/systemd/system",
+        "lib/systemd/system",
+        "usr/lib/systemd/system",
+        "run/systemd/system",
+        "etc/cron.d",
+        "etc/cron.hourly",
+        "etc/cron.daily",
+        "etc/cron.weekly",
+        "etc/cron.monthly",
+        "etc/sudoers.d",
+        "etc/profile.d",
+        "etc/docker",
+        "etc/containers",
+        "etc/kubernetes/manifests",
     ];
     let exact_files = [
         "windows/system32/config/sam",
@@ -731,6 +756,15 @@ fn targeted_triage_path_decision(path: &str, is_directory: bool) -> TriagePathDe
         "etc/hostname",
         "etc/hosts",
         "etc/crontab",
+        "etc/anacrontab",
+        "etc/rc.local",
+        "etc/rc.d/rc.local",
+        "etc/ld.so.preload",
+        "etc/sudoers",
+        "etc/profile",
+        "etc/bash.bashrc",
+        ".dockerenv",
+        "run/.containerenv",
     ];
     let mut target = exact_files.iter().any(|candidate| normalized == *candidate)
         || recursive_roots
@@ -771,8 +805,14 @@ fn targeted_triage_path_decision(path: &str, is_directory: bool) -> TriagePathDe
             ancestor = true;
         } else {
             let suffix = parts[suffix_start..].join("/");
-            let roots = [".aws", ".ssh"];
-            let exact = [".bash_history", ".zsh_history"];
+            let roots = [".aws", ".ssh", ".config/systemd/user"];
+            let exact = [
+                ".bash_history",
+                ".zsh_history",
+                ".bashrc",
+                ".bash_profile",
+                ".profile",
+            ];
             target |= exact.iter().any(|candidate| suffix == *candidate)
                 || roots
                     .iter()
@@ -850,6 +890,26 @@ mod targeted_triage_path_tests {
         );
         assert_eq!(
             targeted_triage_path_decision("home/alice/.aws/credentials", false),
+            TriagePathDecision::Include
+        );
+        assert_eq!(
+            targeted_triage_path_decision("etc/systemd/system/nginx.service", false),
+            TriagePathDecision::Include
+        );
+        assert_eq!(
+            targeted_triage_path_decision("etc/cron.d/nightly-backup", false),
+            TriagePathDecision::Include
+        );
+        assert_eq!(
+            targeted_triage_path_decision("etc/rc.local", false),
+            TriagePathDecision::Include
+        );
+        assert_eq!(
+            targeted_triage_path_decision("var/lib/docker/containers/abc123/config.v2.json", false),
+            TriagePathDecision::Include
+        );
+        assert_eq!(
+            targeted_triage_path_decision("home/alice/.ssh/authorized_keys", false),
             TriagePathDecision::Include
         );
     }
@@ -947,13 +1007,13 @@ fn record_image_inventory_path(
     if !image_inventory_scope_matches(evidence_id) {
         return Ok(false);
     }
-    conn.execute(
-        &format!(
+    let mut stmt = conn
+        .prepare_cached(&format!(
             "INSERT OR IGNORE INTO temp.{IMAGE_INVENTORY_SEEN_TABLE}(logical_path) VALUES (?1)"
-        ),
-        params![logical_path],
-    )
-    .with_context(|| format!("recording image-inventory path {logical_path}"))?;
+        ))
+        .context("preparing image-inventory seen-path statement")?;
+    stmt.execute(params![logical_path])
+        .with_context(|| format!("recording image-inventory path {logical_path}"))?;
     Ok(true)
 }
 
@@ -1741,7 +1801,7 @@ pub fn create_case(case_path: &Path, options: CreateCaseOptions) -> Result<i64> 
 }
 
 pub fn case_info(case_path: &Path) -> Result<CaseInfo> {
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     let case_id = active_case_id(&conn)?;
     let info = conn.query_row(
         "SELECT c.id, c.name, c.examiner_name, c.case_number, c.case_type, c.description,
@@ -1771,7 +1831,7 @@ pub fn case_info(case_path: &Path) -> Result<CaseInfo> {
 }
 
 pub fn global_options(case_path: &Path) -> Result<GlobalOptions> {
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     read_global_options(&conn)
 }
 
@@ -1826,7 +1886,7 @@ pub fn update_global_options(
 }
 
 pub fn list_installed_resources(case_path: &Path) -> Result<Vec<InstalledResource>> {
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     let mut stmt = conn.prepare(
         "SELECT id, resource_key, display_name, config_file_name, resource_kind,
                 storage_scope, version, enabled, notes
@@ -2132,7 +2192,7 @@ fn acquisition_manifest_from_row(
 }
 
 pub fn list_evidence(case_path: &Path) -> Result<Vec<EvidenceSource>> {
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     let mut stmt = conn.prepare(
         "SELECT e.id, e.case_id, e.source_kind, e.source_path, e.display_name, e.size_bytes,
                 e.read_file_system_requested, e.attach_status, e.encryption_status, e.attached_at,
@@ -5499,10 +5559,12 @@ fn parse_one_identity_hive(
                 candidate.logical_path
             )
         })?;
-        collect_registry_hive_import(
+        collect_registry_hive_import_projected_with_cancel(
             &staging_path,
             &candidate.name,
             MAX_IDENTITY_HIVE_REGISTRY_ENTRIES,
+            RegistryImportProjection::Identity,
+            progress::is_cancellation_requested_active,
         )
     })();
     let cleanup = staging.cleanup();
@@ -11492,19 +11554,6 @@ fn process_evidence_with_profile_inner(
                 evidence.source_kind
             ))
         } else {
-            tx.execute(
-                "DELETE FROM filesystem_entries
-                 WHERE case_id = ?1 AND evidence_id = ?2
-                   AND (
-                       logical_path LIKE '/Collected Triage/%'
-                       OR json_extract(metadata_json, '$.artifact_kind') IN (
-                           'collected_triage_manifest',
-                           'collected_triage_candidate',
-                           'triage_unsupported_candidate'
-                       )
-                   )",
-                params![case_id, evidence.id],
-            )?;
             collected_triage::process_collected_triage_in_tx(
                 &tx,
                 case_id,
@@ -14856,13 +14905,8 @@ pub fn deep_search(case_path: &Path, options: DeepSearchOptions) -> Result<Vec<D
         }
         let fetch_limit = remaining.min(page_size);
         let page = deep_search_page(case_path, options.clone(), cursor, fetch_limit)?;
-        let page_results_len = page.results.len();
         results.extend(page.results);
-        if page.complete
-            || page.next_cursor.is_none()
-            || page_results_len == 0
-            || results.len() >= max_results
-        {
+        if page.complete || page.next_cursor.is_none() || results.len() >= max_results {
             break;
         }
         cursor = page.next_cursor;
@@ -14942,6 +14986,60 @@ fn deep_search_metadata_text(metadata: &serde_json::Value, keys: &[&str]) -> Opt
             .filter(|value| !value.is_empty())
             .map(str::to_string)
     })
+}
+
+/// Same scalar-value policy as the FTS projection. JSON field names and
+/// static parser/coverage boilerplate are not evidence search terms.
+fn deep_search_metadata_search_text(metadata: &serde_json::Value) -> String {
+    fn append(value: &serde_json::Value, output: &mut String) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                for (key, value) in fields {
+                    if value.is_object()
+                        || value.is_array()
+                        || !matches!(
+                            key.as_str(),
+                            "parser_name"
+                                | "parser_status"
+                                | "evtx_parser"
+                                | "evtx_parser_status"
+                                | "evtx_parser_scope"
+                                | "supported_scope"
+                                | "supported_scope_complete"
+                                | "safety_bounds"
+                                | "evtx_event_id_curation"
+                                | "evtx_event_correlation"
+                                | "evtx_message_template_resolution"
+                                | "evtx_rendered_json_storage"
+                                | "windows_artifact_derived"
+                                | "windows_artifact_source_entry_id"
+                                | "source_entry_id"
+                                | "source_is_deleted"
+                        )
+                    {
+                        append(value, output);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    append(item, output);
+                }
+            }
+            serde_json::Value::String(text) => {
+                output.push_str(text);
+                output.push('\u{1f}');
+            }
+            serde_json::Value::Number(number) => {
+                output.push_str(&number.to_string());
+                output.push('\u{1f}');
+            }
+            _ => {}
+        }
+    }
+    let mut output = String::new();
+    append(metadata, &mut output);
+    output
 }
 
 fn deep_search_record_context(metadata: &serde_json::Value) -> Option<DeepSearchRecordContext> {
@@ -15043,6 +15141,7 @@ fn deep_search_record_context_json(metadata_json: &str) -> Option<DeepSearchReco
 
 fn deep_search_scope_token(options: &DeepSearchOptions, max_file_bytes: u64) -> Result<String> {
     serde_json::to_string(&(
+        "rowid-scan-v2",
         options.query.trim(),
         options.evidence_id,
         options.include_content,
@@ -15116,16 +15215,56 @@ pub fn deep_search_page(
     deep_search_page_with_cancel(case_path, options, cursor, page_size, &|| false)
 }
 
-/// Cancellable form of [`deep_search_page`]. The callback is polled between
-/// bounded database/result chunks and during a legacy projection backfill, so
-/// an examiner cancellation rolls back unpublished projection state and does
-/// not leave a worker scanning the case in the background.
+/// Strictly read-only Deep Search page query for CLI and read-only callers.
+/// Uses the deep-search projection if already current, otherwise falls back to
+/// read-only SQL queries without opening the case read-write or modifying
+/// headers, pragmas, WAL/SHM state, or tables.
+pub fn deep_search_page_read_only(
+    case_path: &Path,
+    options: DeepSearchOptions,
+    cursor: Option<DeepSearchCursor>,
+    page_size: usize,
+) -> Result<DeepSearchPage> {
+    deep_search_page_impl(
+        case_path,
+        options,
+        cursor,
+        page_size,
+        &|| false,
+        false,
+        2_000,
+    )
+}
+
+/// Cancellable form of [`deep_search_page`]. A page also has a bounded scan
+/// budget; an empty page with a continuation is NOT proof of no matches.
+/// Searching never implicitly rebuilds or writes the search projection.
 pub fn deep_search_page_with_cancel(
     case_path: &Path,
     options: DeepSearchOptions,
     cursor: Option<DeepSearchCursor>,
     page_size: usize,
     is_cancelled: &dyn Fn() -> bool,
+) -> Result<DeepSearchPage> {
+    deep_search_page_impl(
+        case_path,
+        options,
+        cursor,
+        page_size,
+        is_cancelled,
+        true,
+        15_000,
+    )
+}
+
+fn deep_search_page_impl(
+    case_path: &Path,
+    options: DeepSearchOptions,
+    cursor: Option<DeepSearchCursor>,
+    page_size: usize,
+    is_cancelled: &dyn Fn() -> bool,
+    _allow_projection_backfill: bool,
+    busy_timeout_ms: u64,
 ) -> Result<DeepSearchPage> {
     check_deep_search_cancellation(is_cancelled)?;
     let (resolved_query, match_mode) =
@@ -15154,8 +15293,11 @@ pub fn deep_search_page_with_cancel(
     let hex_mode = hex_needle.is_some();
     let path_projection_ready = if hex_mode {
         false
+    } else if deep_search_projection_query_eligible(query) {
+        let probe_conn = open_existing_case_read_only(case_path, busy_timeout_ms)?;
+        deep_search_projection_is_current(&probe_conn)?
     } else {
-        prepare_deep_search_projection(case_path, query, is_cancelled)?
+        false
     };
 
     let (mut phase, mut after) = if let Some(cursor) = cursor.as_ref() {
@@ -15181,7 +15323,7 @@ pub fn deep_search_page_with_cancel(
         (first_deep_search_phase(hex_mode), None)
     };
 
-    let conn = open_case_read_only(case_path)?;
+    let conn = open_existing_case_read_only(case_path, busy_timeout_ms)?;
     let case_id = active_case_id(&conn)?;
     if let Some(evidence_id) = options.evidence_id {
         ensure_evidence_source(&conn, case_id, evidence_id)?;
@@ -15189,6 +15331,7 @@ pub fn deep_search_page_with_cancel(
     let scope = SearchScope::new(options.category.as_deref(), options.file_types.as_deref())?;
     let query_lower = query.to_ascii_lowercase();
     let mut results = Vec::new();
+    let mut scan_windows = 0_usize;
 
     loop {
         check_deep_search_cancellation(is_cancelled)?;
@@ -15205,6 +15348,38 @@ pub fn deep_search_page_with_cancel(
         let phase_limit = remaining
             .checked_add(1)
             .context("Deep Search page size is too large")?;
+        // SQL LIMIT bounds returned matches, not the work needed to find them.
+        // Bound the input rowid interval as well, so an absent string cannot
+        // leave SQLite scanning gigabytes before the first cancellation check.
+        // Keep the cursor at the last SCANNED row, including empty match pages.
+        let scan_window = if phase == DeepSearchPhase::Path && path_projection_ready {
+            None
+        } else {
+            let keys = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, evidence_id, logical_path FROM filesystem_entries
+                      WHERE case_id = ?1 AND id > ?2 ORDER BY id LIMIT 128",
+                )?;
+                let rows = stmt.query_map(
+                    params![case_id, after.as_ref().map_or(0, |key| key.entry_id)],
+                    |row| {
+                        Ok(DeepSearchKey {
+                            entry_id: row.get(0)?,
+                            evidence_id: row.get(1)?,
+                            logical_path: row.get(2)?,
+                        })
+                    },
+                )?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            keys.last().cloned()
+        };
+        let bounded_scope = SearchScope {
+            sql_clause: match scan_window.as_ref() {
+                Some(key) => format!("{} AND fe.id <= {}", scope.sql_clause, key.entry_id),
+                None => scope.sql_clause.clone(),
+            },
+        };
         let batch = match phase {
             DeepSearchPhase::Path => path_search_page_results(
                 &conn,
@@ -15213,7 +15388,7 @@ pub fn deep_search_page_with_cancel(
                 query,
                 &query_lower,
                 match_mode,
-                &scope,
+                &bounded_scope,
                 after.as_ref(),
                 phase_limit,
                 path_projection_ready,
@@ -15226,7 +15401,7 @@ pub fn deep_search_page_with_cancel(
                 query,
                 &query_lower,
                 match_mode,
-                &scope,
+                &bounded_scope,
                 after.as_ref(),
                 phase_limit,
                 is_cancelled,
@@ -15238,7 +15413,7 @@ pub fn deep_search_page_with_cancel(
                 query,
                 max_file_bytes,
                 match_mode,
-                &scope,
+                &bounded_scope,
                 after.as_ref(),
                 phase_limit,
                 is_cancelled,
@@ -15251,7 +15426,7 @@ pub fn deep_search_page_with_cancel(
                     .as_deref()
                     .context("missing hex search pattern")?,
                 max_file_bytes,
-                &scope,
+                &bounded_scope,
                 after.as_ref(),
                 phase_limit,
                 is_cancelled,
@@ -15271,6 +15446,27 @@ pub fn deep_search_page_with_cancel(
         }
         results.extend(batch.results);
         debug_assert!(batch.exhausted);
+        if let Some(last_scanned) = scan_window {
+            after = Some(last_scanned);
+            scan_windows += 1;
+            let more_input: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM filesystem_entries WHERE case_id = ?1 AND id > ?2)",
+                params![case_id, after.as_ref().map_or(0, |key| key.entry_id)],
+                |row| row.get::<_, i64>(0).map(|value| value != 0),
+            )?;
+            if more_input {
+                if scan_windows >= 8 || results.len() == page_size {
+                    return Ok(DeepSearchPage {
+                        results,
+                        next_cursor: Some(deep_search_cursor(phase, after.as_ref(), &scope_token)),
+                        complete: false,
+                        page_size,
+                        coverage: deep_search_coverage(),
+                    });
+                }
+                continue;
+            }
+        }
         let Some(next_phase) = next_deep_search_phase(phase, options.include_content) else {
             return Ok(DeepSearchPage {
                 results,
@@ -15357,6 +15553,62 @@ fn deep_search_projection_is_current(conn: &Connection) -> Result<bool> {
     .context("checking Deep Search projection version")
 }
 
+fn deep_search_projection_schema_is_current(conn: &Connection) -> Result<bool> {
+    if !sqlite_table_exists(conn, "deep_search_projection_state")?
+        || !sqlite_table_exists(conn, "deep_search_entry_search")?
+    {
+        return Ok(false);
+    }
+    let standalone_projection: bool = conn.query_row(
+        "SELECT instr(lower(COALESCE(sql, '')), 'content=') = 0
+           FROM sqlite_master
+          WHERE type = 'table' AND name = 'deep_search_entry_search'",
+        [],
+        |row| row.get::<_, i64>(0).map(|value| value != 0),
+    )?;
+    let maintenance_triggers: i64 = conn.query_row(
+        "SELECT COUNT(*)
+           FROM sqlite_master
+          WHERE type = 'trigger'
+            AND name IN (
+                'kdft_deep_search_entry_invalidate_insert_v2',
+                'kdft_deep_search_entry_invalidate_update_v2',
+                'kdft_deep_search_entry_invalidate_delete_v2'
+            )",
+        [],
+        |row| row.get(0),
+    )?;
+    let legacy_triggers: i64 = conn.query_row(
+        "SELECT COUNT(*)
+           FROM sqlite_master
+          WHERE type = 'trigger'
+            AND name IN (
+                'kdft_deep_search_entry_insert_v1',
+                'kdft_deep_search_entry_update_v1',
+                'kdft_deep_search_entry_delete_v1'
+            )",
+        [],
+        |row| row.get(0),
+    )?;
+    let incompatible_state: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM deep_search_projection_state
+              WHERE singleton = 1
+                AND projection_version NOT IN (?1, ?2, ?3)
+         )",
+        params![
+            DEEP_SEARCH_PROJECTION_VERSION,
+            DEEP_SEARCH_PROJECTION_DIRTY_VERSION,
+            DEEP_SEARCH_PROJECTION_BUILDING_VERSION
+        ],
+        |row| row.get::<_, i64>(0).map(|value| value != 0),
+    )?;
+    Ok(standalone_projection
+        && maintenance_triggers == 3
+        && legacy_triggers == 0
+        && !incompatible_state)
+}
+
 /// Bounded readiness probe used by UIs to disclose a one-time legacy-case
 /// projection build before starting the search worker.
 pub fn deep_search_projection_ready(case_path: &Path) -> bool {
@@ -15366,19 +15618,33 @@ pub fn deep_search_projection_ready(case_path: &Path) -> bool {
 }
 
 /// Creates the reproducible Deep Search projection without scanning existing
-/// entries. New empty cases are marked current immediately, after which the
-/// triggers maintain the projection as processing inserts rows. Legacy cases
-/// remain explicitly incomplete until the first eligible search performs the
-/// bounded transactional backfill below.
+/// entries. Mutation triggers only invalidate the projection. They never feed
+/// FTS during evidence processing. This makes the first mutation O(1), while
+/// every later row in the same bulk import bypasses projection maintenance.
 fn ensure_deep_search_projection_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS kdft_deep_search_entry_insert_v1;
+         DROP TRIGGER IF EXISTS kdft_deep_search_entry_update_v1;
+         DROP TRIGGER IF EXISTS kdft_deep_search_entry_delete_v1;",
+    )?;
+    let legacy_external_content = sqlite_table_exists(conn, "deep_search_entry_search")?
+        && conn.query_row(
+            "SELECT instr(lower(COALESCE(sql, '')), 'content=') > 0
+               FROM sqlite_master
+              WHERE type = 'table' AND name = 'deep_search_entry_search'",
+            [],
+            |row| row.get::<_, i64>(0).map(|value| value != 0),
+        )?;
+    if legacy_external_content {
+        conn.execute_batch("DROP TABLE deep_search_entry_search;")
+            .context("replacing legacy live-maintained Deep Search projection")?;
+    }
     conn.execute_batch(
         "CREATE VIRTUAL TABLE IF NOT EXISTS deep_search_entry_search
              USING fts5(
                  logical_path,
                  name,
                  metadata_json,
-                 content='filesystem_entries',
-                 content_rowid='id',
                  tokenize='trigram'
              );
          CREATE TABLE IF NOT EXISTS deep_search_projection_state (
@@ -15390,48 +15656,47 @@ fn ensure_deep_search_projection_schema(conn: &Connection) -> Result<()> {
     .context("ensuring Deep Search projection schema")?;
 
     conn.execute_batch(&format!(
-        "CREATE TRIGGER IF NOT EXISTS kdft_deep_search_entry_insert_v1
+        "DROP TRIGGER IF EXISTS kdft_deep_search_entry_insert_v1;
+         DROP TRIGGER IF EXISTS kdft_deep_search_entry_update_v1;
+         DROP TRIGGER IF EXISTS kdft_deep_search_entry_delete_v1;
+         DROP TRIGGER IF EXISTS kdft_deep_search_entry_invalidate_insert_v2;
+         DROP TRIGGER IF EXISTS kdft_deep_search_entry_invalidate_update_v2;
+         DROP TRIGGER IF EXISTS kdft_deep_search_entry_invalidate_delete_v2;
+         CREATE TRIGGER kdft_deep_search_entry_invalidate_insert_v2
              AFTER INSERT ON filesystem_entries
-             WHEN EXISTS(
-                 SELECT 1 FROM deep_search_projection_state
-                  WHERE singleton = 1
-                    AND projection_version = {DEEP_SEARCH_PROJECTION_VERSION}
-             )
+             WHEN (SELECT projection_version
+                     FROM deep_search_projection_state
+                    WHERE singleton = 1)
+                  IN ({DEEP_SEARCH_PROJECTION_VERSION}, {DEEP_SEARCH_PROJECTION_BUILDING_VERSION})
          BEGIN
-             INSERT INTO deep_search_entry_search(
-                 rowid, logical_path, name, metadata_json
-             ) VALUES(NEW.id, NEW.logical_path, NEW.name, NEW.metadata_json);
+             UPDATE deep_search_projection_state
+                SET projection_version = {DEEP_SEARCH_PROJECTION_DIRTY_VERSION},
+                    completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+              WHERE singleton = 1;
          END;
-         CREATE TRIGGER IF NOT EXISTS kdft_deep_search_entry_update_v1
+         CREATE TRIGGER kdft_deep_search_entry_invalidate_update_v2
              AFTER UPDATE OF logical_path, name, metadata_json ON filesystem_entries
-             WHEN EXISTS(
-                 SELECT 1 FROM deep_search_projection_state
-                  WHERE singleton = 1
-                    AND projection_version = {DEEP_SEARCH_PROJECTION_VERSION}
-             )
+             WHEN (SELECT projection_version
+                     FROM deep_search_projection_state
+                    WHERE singleton = 1)
+                  IN ({DEEP_SEARCH_PROJECTION_VERSION}, {DEEP_SEARCH_PROJECTION_BUILDING_VERSION})
          BEGIN
-             INSERT INTO deep_search_entry_search(
-                 deep_search_entry_search, rowid, logical_path, name, metadata_json
-             ) VALUES(
-                 'delete', OLD.id, OLD.logical_path, OLD.name, OLD.metadata_json
-             );
-             INSERT INTO deep_search_entry_search(
-                 rowid, logical_path, name, metadata_json
-             ) VALUES(NEW.id, NEW.logical_path, NEW.name, NEW.metadata_json);
+             UPDATE deep_search_projection_state
+                SET projection_version = {DEEP_SEARCH_PROJECTION_DIRTY_VERSION},
+                    completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+              WHERE singleton = 1;
          END;
-         CREATE TRIGGER IF NOT EXISTS kdft_deep_search_entry_delete_v1
+         CREATE TRIGGER kdft_deep_search_entry_invalidate_delete_v2
              AFTER DELETE ON filesystem_entries
-             WHEN EXISTS(
-                 SELECT 1 FROM deep_search_projection_state
-                  WHERE singleton = 1
-                    AND projection_version = {DEEP_SEARCH_PROJECTION_VERSION}
-             )
+             WHEN (SELECT projection_version
+                     FROM deep_search_projection_state
+                    WHERE singleton = 1)
+                  IN ({DEEP_SEARCH_PROJECTION_VERSION}, {DEEP_SEARCH_PROJECTION_BUILDING_VERSION})
          BEGIN
-             INSERT INTO deep_search_entry_search(
-                 deep_search_entry_search, rowid, logical_path, name, metadata_json
-             ) VALUES(
-                 'delete', OLD.id, OLD.logical_path, OLD.name, OLD.metadata_json
-             );
+             UPDATE deep_search_projection_state
+                SET projection_version = {DEEP_SEARCH_PROJECTION_DIRTY_VERSION},
+                    completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+              WHERE singleton = 1;
          END;"
     ))
     .context("ensuring Deep Search projection maintenance")?;
@@ -15440,14 +15705,33 @@ fn ensure_deep_search_projection_schema(conn: &Connection) -> Result<()> {
         conn.query_row("SELECT COUNT(*) FROM filesystem_entries", [], |row| {
             row.get(0)
         })?;
-    if entry_count == 0 {
-        conn.execute(
-            "INSERT OR IGNORE INTO deep_search_projection_state(
-                 singleton, projection_version, completed_at
-             ) VALUES(1, ?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
-            [DEEP_SEARCH_PROJECTION_VERSION],
-        )?;
-    }
+    let initial_version = if entry_count == 0 {
+        DEEP_SEARCH_PROJECTION_VERSION
+    } else {
+        DEEP_SEARCH_PROJECTION_DIRTY_VERSION
+    };
+    conn.execute(
+        "INSERT INTO deep_search_projection_state(
+             singleton, projection_version, completed_at
+         ) VALUES(1, ?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         ON CONFLICT(singleton) DO UPDATE SET
+             projection_version = CASE
+                 WHEN deep_search_projection_state.projection_version IN (?2, ?3, ?4)
+                 THEN deep_search_projection_state.projection_version
+                 ELSE ?3
+             END,
+             completed_at = CASE
+                 WHEN deep_search_projection_state.projection_version IN (?2, ?3, ?4)
+                 THEN deep_search_projection_state.completed_at
+                 ELSE excluded.completed_at
+             END",
+        params![
+            initial_version,
+            DEEP_SEARCH_PROJECTION_VERSION,
+            DEEP_SEARCH_PROJECTION_DIRTY_VERSION,
+            DEEP_SEARCH_PROJECTION_BUILDING_VERSION
+        ],
+    )?;
     Ok(())
 }
 
@@ -15467,21 +15751,28 @@ where
         return Ok(());
     }
 
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .context("starting Deep Search projection rebuild")?;
     check_cancelled()?;
-    tx.execute(
-        "INSERT INTO deep_search_entry_search(deep_search_entry_search)
-         VALUES('delete-all')",
-        [],
-    )
-    .context("clearing incomplete Deep Search projection")?;
+    {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("starting Deep Search projection rebuild")?;
+        tx.execute(
+            "UPDATE deep_search_projection_state
+                SET projection_version = ?1,
+                    completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+              WHERE singleton = 1",
+            [DEEP_SEARCH_PROJECTION_BUILDING_VERSION],
+        )?;
+        tx.execute("DELETE FROM deep_search_entry_search", [])
+            .context("clearing incomplete Deep Search projection")?;
+        tx.commit()
+            .context("committing cleared Deep Search projection")?;
+    }
 
     let mut after_id = 0_i64;
     loop {
         check_cancelled()?;
-        let upper_id = tx
+        let upper_id = conn
             .query_row(
                 "SELECT MAX(id)
                    FROM (
@@ -15498,56 +15789,83 @@ where
         let Some(upper_id) = upper_id else {
             break;
         };
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("starting bounded Deep Search projection batch")?;
         tx.execute(
             "INSERT INTO deep_search_entry_search(
                  rowid, logical_path, name, metadata_json
              )
-             SELECT id, logical_path, name, metadata_json
-               FROM filesystem_entries
-              WHERE id > ?1 AND id <= ?2
-              ORDER BY id",
+             SELECT entry.id, entry.logical_path, entry.name,
+                    COALESCE((
+                        SELECT group_concat(CAST(value.atom AS TEXT), char(31))
+                          FROM json_tree(entry.metadata_json) AS value
+                         WHERE value.atom IS NOT NULL
+                           AND value.type IN ('text', 'integer', 'real')
+                           AND COALESCE(CAST(value.key AS TEXT), '') NOT IN (
+                               'parser_name', 'parser_status', 'evtx_parser',
+                               'evtx_parser_status', 'evtx_parser_scope',
+                               'supported_scope', 'supported_scope_complete',
+                               'safety_bounds', 'evtx_event_id_curation',
+                               'evtx_event_correlation',
+                               'evtx_message_template_resolution',
+                               'evtx_rendered_json_storage',
+                               'windows_artifact_derived',
+                               'windows_artifact_source_entry_id',
+                               'source_entry_id', 'source_is_deleted'
+                           )
+                    ), '')
+               FROM filesystem_entries AS entry
+              WHERE entry.id > ?1 AND entry.id <= ?2
+              ORDER BY entry.id",
             params![after_id, upper_id],
         )
         .with_context(|| {
             format!("building Deep Search projection through filesystem entry {upper_id}")
         })?;
+        tx.commit().with_context(|| {
+            format!("committing Deep Search projection through entry {upper_id}")
+        })?;
         after_id = upper_id;
         check_cancelled()?;
     }
 
-    tx.execute(
-        "INSERT OR REPLACE INTO deep_search_projection_state(
-             singleton, projection_version, completed_at
-         ) VALUES(1, ?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
-        [DEEP_SEARCH_PROJECTION_VERSION],
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .context("finalizing Deep Search projection rebuild")?;
+    let marked_current = tx.execute(
+        "UPDATE deep_search_projection_state
+            SET projection_version = ?1,
+                completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          WHERE singleton = 1 AND projection_version = ?2",
+        params![
+            DEEP_SEARCH_PROJECTION_VERSION,
+            DEEP_SEARCH_PROJECTION_BUILDING_VERSION
+        ],
     )?;
+    if marked_current != 1 {
+        bail!(
+            "Deep Search projection changed while it was being rebuilt; retry after processing completes"
+        );
+    }
     tx.commit()
         .context("committing complete Deep Search projection")?;
     Ok(())
 }
 
-fn prepare_deep_search_projection(
+/// Explicit local maintenance operation. Ordinary search pages never trigger
+/// this potentially lengthy rebuild. Callers must disclose it to the examiner.
+pub fn rebuild_deep_search_projection(
     case_path: &Path,
-    query: &str,
     is_cancelled: &dyn Fn() -> bool,
-) -> Result<bool> {
-    if !deep_search_projection_query_eligible(query) {
-        return Ok(false);
-    }
-
-    let read_conn = open_case_read_only(case_path)?;
-    if deep_search_projection_is_current(&read_conn)? {
-        return Ok(true);
-    }
-    drop(read_conn);
-
+) -> Result<()> {
+    check_deep_search_cancellation(is_cancelled)?;
     let mut write_conn = open_existing_case(case_path)?;
     ensure_deep_search_projection_with_cancel(
         &mut write_conn,
         DEEP_SEARCH_PROJECTION_BUILD_CHUNK,
         || check_deep_search_cancellation(is_cancelled),
-    )?;
-    Ok(true)
+    )
 }
 
 fn deep_search_fts_phrase(value: &str) -> String {
@@ -15637,10 +15955,9 @@ fn path_search_page_results(
                     OR instr(lower(fe.metadata_json), ?8) > 0
                     OR (?9 != '' AND instr(lower(fe.metadata_json), ?9) > 0))
                AND ?10 IS ?10
-               AND (?4 IS NULL OR fe.evidence_id > ?4
-                    OR (fe.evidence_id = ?4 AND fe.logical_path > ?5)
-                    OR (fe.evidence_id = ?4 AND fe.logical_path = ?5 AND fe.id > ?6)){}
-             ORDER BY fe.evidence_id, fe.logical_path, fe.id
+               AND ?4 IS ?4 AND ?5 IS ?5
+               AND fe.id > coalesce(?6, 0){}
+             ORDER BY fe.id
              LIMIT ?7",
             scope.sql_clause
         )
@@ -15732,9 +16049,13 @@ fn path_search_page_results(
                 continue;
             }
 
+            let metadata_search_text = metadata
+                .as_ref()
+                .map(deep_search_metadata_search_text)
+                .unwrap_or_default();
             let metadata_offset = match match_mode {
                 SearchMatchMode::Contains => {
-                    let metadata_lower = metadata_json.to_ascii_lowercase();
+                    let metadata_lower = metadata_search_text.to_ascii_lowercase();
                     metadata_lower
                         .find(query_lower)
                         .or_else(|| metadata_lower.find(&query_norm))
@@ -15744,11 +16065,13 @@ fn path_search_page_results(
                                 .flatten()
                         })
                 }
-                SearchMatchMode::WholeWord => find_whole_word_offset(&metadata_json, query)
-                    .or_else(|| find_whole_word_offset(&metadata_json, &query_norm))
+                SearchMatchMode::WholeWord => find_whole_word_offset(&metadata_search_text, query)
+                    .or_else(|| find_whole_word_offset(&metadata_search_text, &query_norm))
                     .or_else(|| {
                         (!query_json_escaped.is_empty())
-                            .then(|| find_whole_word_offset(&metadata_json, &query_json_escaped))
+                            .then(|| {
+                                find_whole_word_offset(&metadata_search_text, &query_json_escaped)
+                            })
                             .flatten()
                     }),
                 SearchMatchMode::Exact => None,
@@ -15766,7 +16089,7 @@ fn path_search_page_results(
                     match_kind: "metadata".to_string(),
                     selection_offset: None,
                     selection_length: None,
-                    data_preview: Some(content_preview(&metadata_json, offset, query.len())),
+                    data_preview: Some(content_preview(&metadata_search_text, offset, query.len())),
                     parsed_segment_kind: None,
                     parsed_segment_provenance: None,
                     record_context,
@@ -15810,7 +16133,25 @@ fn parsed_text_search_page_results(
     let not_matched_clause = if match_mode == SearchMatchMode::Contains {
         "AND NOT (instr(lower(fe.logical_path), ?3) > 0
                   OR instr(lower(fe.name), ?3) > 0
-                  OR instr(lower(fe.metadata_json), ?3) > 0)"
+                  OR EXISTS (
+                      SELECT 1
+                        FROM json_tree(fe.metadata_json) AS value
+                       WHERE value.atom IS NOT NULL
+                         AND value.type IN ('text', 'integer', 'real')
+                         AND COALESCE(CAST(value.key AS TEXT), '') NOT IN (
+                             'parser_name', 'parser_status', 'evtx_parser',
+                             'evtx_parser_status', 'evtx_parser_scope',
+                             'supported_scope', 'supported_scope_complete',
+                             'safety_bounds', 'evtx_event_id_curation',
+                             'evtx_event_correlation',
+                             'evtx_message_template_resolution',
+                             'evtx_rendered_json_storage',
+                             'windows_artifact_derived',
+                             'windows_artifact_source_entry_id',
+                             'source_entry_id', 'source_is_deleted'
+                         )
+                         AND instr(lower(CAST(value.atom AS TEXT)), ?3) > 0
+                  ))"
     } else {
         ""
     };
@@ -15823,10 +16164,9 @@ fn parsed_text_search_page_results(
            AND fe.entry_kind IN ('file', 'record')
            {not_matched_clause}
            AND EXISTS (SELECT 1 FROM filesystem_entry_text_segments WHERE entry_id = fe.id)
-           AND (?4 IS NULL OR fe.evidence_id > ?4
-                OR (fe.evidence_id = ?4 AND fe.logical_path > ?5)
-                OR (fe.evidence_id = ?4 AND fe.logical_path = ?5 AND fe.id > ?6)){scope_clause}
-         ORDER BY fe.evidence_id, fe.logical_path, fe.id
+            AND ?4 IS ?4 AND ?5 IS ?5
+            AND fe.id > coalesce(?6, 0){scope_clause}
+          ORDER BY fe.id
          LIMIT ?7",
         not_matched_clause = not_matched_clause,
         scope_clause = scope.sql_clause
@@ -15894,7 +16234,10 @@ fn parsed_text_search_page_results(
                     continue;
                 }
                 if match_mode == SearchMatchMode::WholeWord
-                    && find_whole_word_offset(&metadata_json, query).is_some()
+                    && metadata.as_ref().is_some_and(|value| {
+                        find_whole_word_offset(&deep_search_metadata_search_text(value), query)
+                            .is_some()
+                    })
                 {
                     continue;
                 }
@@ -16013,7 +16356,25 @@ fn content_search_page_results(
     let not_matched_clause = if match_mode == SearchMatchMode::Contains {
         "AND NOT (instr(lower(fe.logical_path), ?3) > 0
                   OR instr(lower(fe.name), ?3) > 0
-                  OR instr(lower(fe.metadata_json), ?3) > 0)"
+                  OR EXISTS (
+                      SELECT 1
+                        FROM json_tree(fe.metadata_json) AS value
+                       WHERE value.atom IS NOT NULL
+                         AND value.type IN ('text', 'integer', 'real')
+                         AND COALESCE(CAST(value.key AS TEXT), '') NOT IN (
+                             'parser_name', 'parser_status', 'evtx_parser',
+                             'evtx_parser_status', 'evtx_parser_scope',
+                             'supported_scope', 'supported_scope_complete',
+                             'safety_bounds', 'evtx_event_id_curation',
+                             'evtx_event_correlation',
+                             'evtx_message_template_resolution',
+                             'evtx_rendered_json_storage',
+                             'windows_artifact_derived',
+                             'windows_artifact_source_entry_id',
+                             'source_entry_id', 'source_is_deleted'
+                         )
+                         AND instr(lower(CAST(value.atom AS TEXT)), ?3) > 0
+                  ))"
     } else {
         ""
     };
@@ -16027,10 +16388,9 @@ fn content_search_page_results(
            AND fe.entry_kind = 'file'
            AND fe.content_head IS NOT NULL
            {not_matched_clause}
-           AND (?4 IS NULL OR fe.evidence_id > ?4
-                OR (fe.evidence_id = ?4 AND fe.logical_path > ?5)
-                OR (fe.evidence_id = ?4 AND fe.logical_path = ?5 AND fe.id > ?6)){scope_clause}
-         ORDER BY fe.evidence_id, fe.logical_path, fe.id
+            AND ?4 IS ?4 AND ?5 IS ?5
+            AND fe.id > coalesce(?6, 0){scope_clause}
+          ORDER BY fe.id
          LIMIT ?7",
         not_matched_clause = not_matched_clause,
         scope_clause = scope.sql_clause
@@ -16112,7 +16472,10 @@ fn content_search_page_results(
                     continue;
                 }
                 if match_mode == SearchMatchMode::WholeWord
-                    && find_whole_word_offset(&metadata_json, query).is_some()
+                    && metadata.as_ref().is_some_and(|value| {
+                        find_whole_word_offset(&deep_search_metadata_search_text(value), query)
+                            .is_some()
+                    })
                 {
                     continue;
                 }
@@ -16222,10 +16585,9 @@ fn content_hex_search_page_results(
            AND (?2 IS NULL OR fe.evidence_id = ?2)
            AND fe.entry_kind = 'file'
            AND fe.content_head IS NOT NULL
-           AND (?3 IS NULL OR fe.evidence_id > ?3
-                OR (fe.evidence_id = ?3 AND fe.logical_path > ?4)
-                OR (fe.evidence_id = ?3 AND fe.logical_path = ?4 AND fe.id > ?5)){}
-         ORDER BY fe.evidence_id, fe.logical_path, fe.id
+           AND ?3 IS ?3 AND ?4 IS ?4
+           AND fe.id > coalesce(?5, 0){}
+         ORDER BY fe.id
          LIMIT ?6",
         scope.sql_clause
     );
@@ -17568,7 +17930,7 @@ fn list_filesystem_entries_limited_inner(
     limit: Option<usize>,
     include_records: bool,
 ) -> Result<Vec<FilesystemEntry>> {
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     let case_id = active_case_id(&conn)?;
     if let Some(evidence_id) = evidence_id {
         ensure_evidence_source(&conn, case_id, evidence_id)?;
@@ -17696,7 +18058,10 @@ fn timeline_time_range_sql_clause() -> String {
     // would misorder exact-boundary matches (e.g. "...T00:00:00+00:00"
     // sorts before "...T00:00:00Z" byte-for-byte, even though they're the
     // same instant), silently excluding entries right at a range edge.
-    // datetime() normalizes both sides to a comparable UTC form first.
+    // strftime('%s') normalizes timezone offsets to UTC seconds. The explicit
+    // six-digit component preserves microseconds; SQLite's datetime()
+    // formatter discards them and used to make every event in the same second
+    // compare as equal.
     //
     // json_each parses each row's metadata_json ONCE and walks its top-level
     // keys; the previous per-key `datetime(json_extract(...)) OR ...` chain
@@ -17708,10 +18073,27 @@ fn timeline_time_range_sql_clause() -> String {
         .map(|key| format!("'{key}'"))
         .collect::<Vec<_>>()
         .join(", ");
+    let value_micros = timestamp_micros_sql("json_each.value");
+    let from_micros = timestamp_micros_sql(":from");
+    let to_micros = timestamp_micros_sql(":to");
     format!(
         "EXISTS (SELECT 1 FROM json_each(metadata_json)
                  WHERE json_each.key IN ({key_list})
-                   AND datetime(json_each.value) BETWEEN datetime(:from) AND datetime(:to))"
+                   AND ({value_micros}) BETWEEN ({from_micros}) AND ({to_micros}))"
+    )
+}
+
+fn timestamp_micros_sql(value_sql: &str) -> String {
+    let dot = format!("instr({value_sql}, '.')");
+    let fraction = (1..=6)
+        .map(|position| {
+            let digit = format!("substr({value_sql}, {dot} + {position}, 1)");
+            format!("CASE WHEN {dot} > 0 AND {digit} GLOB '[0-9]' THEN {digit} ELSE '0' END")
+        })
+        .collect::<Vec<_>>()
+        .join(" || ");
+    format!(
+        "(CAST(strftime('%s', {value_sql}) AS INTEGER) * 1000000 + CAST(({fraction}) AS INTEGER))"
     )
 }
 
@@ -17730,7 +18112,7 @@ pub fn list_filesystem_entries_for_timeline(
     limit: Option<usize>,
     time_range: Option<(&str, &str)>,
 ) -> Result<Vec<FilesystemEntry>> {
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     let case_id = active_case_id(&conn)?;
     let limit_value: i64 = limit
         .and_then(|value| i64::try_from(value).ok())
@@ -17815,7 +18197,7 @@ pub fn count_filesystem_entries_for_timeline(
     case_path: &Path,
     time_range: Option<(&str, &str)>,
 ) -> Result<i64> {
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     let case_id = active_case_id(&conn)?;
     let (from, to) = match time_range {
         Some((from, to)) => (Some(from.to_string()), Some(to.to_string())),
@@ -17852,7 +18234,7 @@ pub fn count_filesystem_entries_for_timeline(
 /// UI can't rely on its own in-memory entry cache to look them up. Returns
 /// `Ok(None)` (not an error) when the id doesn't exist in this case.
 pub fn filesystem_entry_by_id(case_path: &Path, entry_id: i64) -> Result<Option<FilesystemEntry>> {
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     let case_id = active_case_id(&conn)?;
     let mut stmt = conn.prepare(
         "SELECT id, case_id, evidence_id, parent_id, logical_path, name, entry_kind,
@@ -18536,7 +18918,7 @@ pub fn filesystem_entry_disk_location(
     case_path: &Path,
     entry_id: i64,
 ) -> Result<EntryDiskLocation> {
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     let case_id = active_case_id(&conn)?;
     let entry = read_entry_for_bytes(&conn, case_id, entry_id)?;
     if entry.entry_kind != "file" {
@@ -19743,7 +20125,7 @@ pub fn list_bookmark_folders_page(
     offset: usize,
     limit: usize,
 ) -> Result<(Vec<BookmarkFolder>, usize, bool)> {
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     let case_id = active_case_id(&conn)?;
     let total_count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM bookmark_folders WHERE case_id = ?1",
@@ -19854,7 +20236,7 @@ pub fn list_bookmarks_page(
     offset: usize,
     limit: usize,
 ) -> Result<(Vec<Bookmark>, usize, bool)> {
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     let case_id = active_case_id(&conn)?;
     let total_count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM bookmarks b WHERE b.case_id = ?1 AND (?2 IS NULL OR b.folder_id = ?2)",
@@ -20255,7 +20637,7 @@ pub fn list_bookmark_items_page(
     offset: usize,
     limit: usize,
 ) -> Result<(Vec<BookmarkItem>, usize, bool)> {
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     let case_id = active_case_id(&conn)?;
     if let Some(bookmark_id) = bookmark_id {
         ensure_bookmark(&conn, case_id, bookmark_id)?;
@@ -20326,7 +20708,7 @@ pub fn list_bookmark_items(
 
 pub fn report_data(case_path: &Path) -> Result<ReportData> {
     let case = case_info(case_path)?;
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     let case_id = active_case_id(&conn)?;
 
     let mut folder_stmt = conn.prepare(
@@ -20605,7 +20987,7 @@ pub fn report_data_with_directory_structure(
     max_lines_per_evidence: usize,
 ) -> Result<ReportData> {
     let mut report = report_data(case_path)?;
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     let case_id = active_case_id(&conn)?;
     let mut trees = Vec::new();
     for evidence in &report.evidence {
@@ -21149,11 +21531,24 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 pub fn filesystem_entry_count(case_path: &Path) -> Result<i64> {
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     conn.query_row("SELECT COUNT(*) FROM filesystem_entries", [], |row| {
         row.get(0)
     })
     .context("counting filesystem entries")
+}
+
+pub fn filesystem_entry_count_for_evidence(case_path: &Path, evidence_id: i64) -> Result<u64> {
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
+    let case_id = active_case_id(&conn)?;
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM filesystem_entries WHERE case_id = ?1 AND evidence_id = ?2",
+            params![case_id, evidence_id],
+            |row| row.get(0),
+        )
+        .context("counting filesystem entries for evidence")?;
+    Ok(u64::try_from(count.max(0)).unwrap_or(0))
 }
 
 /// Count of real file/folder evidence entries shown by the Entries browser.
@@ -21161,7 +21556,7 @@ pub fn filesystem_entry_count(case_path: &Path) -> Result<i64> {
 /// Timeline, search, bookmarks, and reports, but are not duplicate evidence
 /// tree nodes.
 pub fn evidence_tree_entry_count(case_path: &Path) -> Result<i64> {
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     let case_id = active_case_id(&conn)?;
     conn.query_row(
         "SELECT COUNT(*) FROM filesystem_entries
@@ -21177,7 +21572,7 @@ pub fn evidence_tree_entry_count(case_path: &Path) -> Result<i64> {
 /// new rows with fresh ids, so (count, max_id) changing invalidates caches
 /// derived from the entry table.
 pub fn max_filesystem_entry_id(case_path: &Path) -> Result<i64> {
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     conn.query_row(
         "SELECT COALESCE(MAX(id), 0) FROM filesystem_entries",
         [],
@@ -21209,7 +21604,7 @@ pub fn read_case_generation(conn: &Connection, case_id: Option<i64>) -> Result<i
 /// transaction, including in-place metadata updates that do not change the
 /// filesystem-entry count or maximum id.
 pub fn case_mutation_generation(case_path: &Path) -> Result<i64> {
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     let case_id = active_case_id(&conn).ok();
     read_case_generation(&conn, case_id)
 }
@@ -21482,7 +21877,7 @@ fn category_entry_page_completeness(
 /// bucket. This scans every row's metadata_json, so callers should cache the
 /// result on large cases (see `max_filesystem_entry_id`).
 pub fn category_entry_counts(case_path: &Path) -> Result<Vec<CategoryCount>> {
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     let mut stmt = conn.prepare(
         "SELECT COALESCE(json_extract(metadata_json, '$.category_main'), 'Uncategorized'),
                 COALESCE(json_extract(metadata_json, '$.category_sub'), ''),
@@ -21548,7 +21943,7 @@ pub fn list_entries_by_category_filtered(
 ) -> Result<CategoryEntryPage> {
     let requested_limit = limit;
     let requested_offset = offset;
-    let mut conn = open_existing_case(case_path)?;
+    let mut conn = open_existing_case_read_only(case_path, 2_000)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
     let case_id = active_case_id(&tx)?;
     let audit_generation: i64 = read_case_generation(&tx, Some(case_id))
@@ -23042,11 +23437,9 @@ fn normalize_indexed_partition_numbering(metadata: &mut serde_json::Value) {
         });
 }
 
-fn metadata_json_with_path_identity(logical_path: &str, metadata_json: &str) -> Result<String> {
-    let mut metadata: serde_json::Value = serde_json::from_str(metadata_json)
-        .with_context(|| format!("parsing metadata for internal path {logical_path}"))?;
-    normalize_indexed_partition_numbering(&mut metadata);
-    let source_path_exact = source_path_exact_from_metadata(&metadata);
+fn apply_path_identity_to_metadata_value(logical_path: &str, metadata: &mut serde_json::Value) {
+    normalize_indexed_partition_numbering(metadata);
+    let source_path_exact = source_path_exact_from_metadata(metadata);
     if let Some(object) = metadata.as_object_mut() {
         object.insert(
             "internal_path_key".to_string(),
@@ -23061,6 +23454,13 @@ fn metadata_json_with_path_identity(logical_path: &str, metadata_json: &str) -> 
             );
         }
     }
+}
+
+#[allow(dead_code)]
+fn metadata_json_with_path_identity(logical_path: &str, metadata_json: &str) -> Result<String> {
+    let mut metadata: serde_json::Value = serde_json::from_str(metadata_json)
+        .with_context(|| format!("parsing metadata for internal path {logical_path}"))?;
+    apply_path_identity_to_metadata_value(logical_path, &mut metadata);
     Ok(metadata.to_string())
 }
 
@@ -30479,6 +30879,67 @@ pub(crate) fn collect_registry_hive_import_with_cancel<F>(
     path: &Path,
     display_name: &str,
     max_entries: usize,
+    cancellation_requested: F,
+) -> Result<RegistryImportData>
+where
+    F: FnMut() -> bool,
+{
+    collect_registry_hive_import_projected_with_cancel(
+        path,
+        display_name,
+        max_entries,
+        RegistryImportProjection::Full,
+        cancellation_requested,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RegistryImportProjection {
+    Full,
+    TargetedArtifacts,
+    Identity,
+}
+
+impl RegistryImportProjection {
+    fn retain_key(self, hive: &str, path: &str) -> bool {
+        match self {
+            Self::Full => true,
+            Self::TargetedArtifacts => {
+                windows_registry_artifacts::targeted_registry_key_is_relevant(hive, path)
+            }
+            Self::Identity => {
+                let path = path.replace('\\', "/").to_ascii_lowercase();
+                (hive.eq_ignore_ascii_case("sam") && path.contains("/domains/account/users/names/"))
+                    || (hive.eq_ignore_ascii_case("software")
+                        && path.contains("/microsoft/windows nt/currentversion/profilelist/"))
+                    || identity_network::registry_identity_key_is_relevant(hive, &path)
+            }
+        }
+    }
+
+    fn retain_value(self, hive: &str, path: &str, name: &str) -> bool {
+        match self {
+            Self::Identity => {
+                let path = path.replace('\\', "/").to_ascii_lowercase();
+                (hive.eq_ignore_ascii_case("software")
+                    && path.contains("/microsoft/windows nt/currentversion/profilelist/")
+                    && name.eq_ignore_ascii_case("ProfileImagePath"))
+                    || identity_network::registry_identity_value_is_relevant(hive, &path, name)
+            }
+            Self::Full | Self::TargetedArtifacts => true,
+        }
+    }
+}
+
+/// Walk the allocated hive, but retain only fields needed by this projection.
+/// Filtering happens before JSON/value rendering and path de-duplication, not
+/// after constructing a multi-million-row generic tree. The traversal limit
+/// still counts skipped entries; a projection must not hide a truncated scan.
+pub(crate) fn collect_registry_hive_import_projected_with_cancel<F>(
+    path: &Path,
+    display_name: &str,
+    max_entries: usize,
+    projection: RegistryImportProjection,
     mut cancellation_requested: F,
 ) -> Result<RegistryImportData>
 where
@@ -30518,7 +30979,13 @@ where
             if collector.truncated {
                 break;
             }
-            let key_logical_path = collector.push_key(&key)?;
+            let retain_key = projection.retain_key(display_name, &key.path);
+            let key_logical_path = if retain_key {
+                collector.push_key(&key)?
+            } else {
+                collector.should_stop_before_push();
+                String::new()
+            };
             for value in key.value_iter() {
                 if cancellation_requested() {
                     return Err(anyhow::Error::new(progress::JobCancelled)
@@ -30527,7 +30994,13 @@ where
                 if collector.truncated {
                     break;
                 }
-                collector.push_value(&key, &key_logical_path, value)?;
+                if retain_key
+                    && projection.retain_value(display_name, &key.path, &value.get_pretty_name())
+                {
+                    collector.push_value(&key, &key_logical_path, value)?;
+                } else {
+                    collector.should_stop_before_push();
+                }
             }
         }
     }
@@ -30557,7 +31030,7 @@ struct RegistryImportCollector {
 impl RegistryImportCollector {
     fn should_stop_before_push(&mut self) -> bool {
         self.total_entries_seen = self.total_entries_seen.saturating_add(1);
-        if self.entries.len() >= self.max_entries {
+        if self.total_entries_seen > self.max_entries {
             self.truncated = true;
             true
         } else {
@@ -37986,7 +38459,7 @@ fn list_ext_directory_page_from_fs(
     } else {
         format!("/{relative}")
     };
-    let dir_inode = ext4_resolve_inode(&fs, &path)?;
+    let dir_inode = ext4_resolve_inode(fs, &path)?;
     let enhanced = fs
         .enhance(&dir_inode)
         .map_err(|err| anyhow!("reading ext directory {path}: {err}"))?;
@@ -38128,7 +38601,7 @@ fn image_evidence_path(case_path: &Path, evidence_id: i64) -> Result<PathBuf> {
 }
 
 fn read_local_live_evidence(case_path: &Path, evidence_id: i64) -> Result<LocalLiveEvidence> {
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     let case_id = active_case_id(&conn)?;
     let source = conn
         .query_row(
@@ -45013,7 +45486,7 @@ fn process_ext_filesystem_entries(
     while let Some((ext_path, parent_logical)) = queue.pop_front() {
         progress::check_cancellation()?;
         dirs_walked += 1;
-        let children = match ext4_list_dir(&fs, &ext_path) {
+        let children = match ext4_list_dir(fs, &ext_path) {
             Ok(children) => children,
             Err(error) => {
                 if error_chain_is_job_cancelled(&error) {
@@ -45292,7 +45765,7 @@ fn process_ext_filesystem_entries(
                 case_id,
                 evidence_id,
                 job_id,
-                &fs,
+                fs,
                 &ext_path,
                 &children,
                 volume_index_zero_based,
@@ -52058,7 +52531,9 @@ fn read_image_ext_entry_bytes(
             )?;
             open_ext4_superblock_from_reader(reader, 0, partition_size)?
         } else {
-            let start_offset = cache_key.partition_start.expect("non-LVM partition start");
+            let start_offset = cache_key.partition_start.ok_or_else(|| {
+                anyhow!("non-LVM EXT reader is missing its partition start offset")
+            })?;
             open_ext4_superblock_bounded(
                 Path::new(&entry.source_path),
                 start_offset,
@@ -52073,7 +52548,7 @@ fn read_image_ext_entry_bytes(
     let fs = &session
         .cached_ext4
         .as_ref()
-        .expect("cached ext4 filesystem")
+        .ok_or_else(|| anyhow!("EXT reader cache was not initialized"))?
         .filesystem;
     let (bytes, total_size) = ext4_read_file_range(fs, ext_path, offset, length)
         .map_err(|err| anyhow!("reading ext entry {}: {err}", entry.logical_path))?;
@@ -53710,8 +54185,8 @@ fn upsert_filesystem_entry_with_deleted(
         }
     }
     record_image_inventory_ntfs_identity(conn, evidence_id, logical_path, &metadata_value)?;
-    let metadata_json =
-        metadata_json_with_path_identity(logical_path, &metadata_value.to_string())?;
+    apply_path_identity_to_metadata_value(logical_path, &mut metadata_value);
+    let metadata_json = metadata_value.to_string();
 
     if has_rfc822_generation {
         conn.execute_batch("SAVEPOINT kdft_rfc822_entry_generation")
@@ -53732,27 +54207,31 @@ fn upsert_filesystem_entry_with_deleted(
             }
             return Ok(());
         }
-        conn.execute(
-            "INSERT INTO filesystem_entries(
-             case_id, evidence_id, logical_path, name, entry_kind, size_bytes, is_deleted,
-             metadata_json, discovered_by_job_id, content_head
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-         ON CONFLICT(evidence_id, logical_path) DO UPDATE SET
-             name = excluded.name,
-             entry_kind = excluded.entry_kind,
-             size_bytes = excluded.size_bytes,
-             is_deleted = excluded.is_deleted,
-             metadata_json = excluded.metadata_json,
-             discovered_by_job_id = excluded.discovered_by_job_id,
-             content_head = excluded.content_head
-         WHERE filesystem_entries.name IS NOT excluded.name
-            OR filesystem_entries.entry_kind IS NOT excluded.entry_kind
-            OR filesystem_entries.size_bytes IS NOT excluded.size_bytes
-            OR filesystem_entries.is_deleted IS NOT excluded.is_deleted
-            OR filesystem_entries.metadata_json IS NOT excluded.metadata_json
-            OR filesystem_entries.content_head IS NOT excluded.content_head
-            OR (?11 = 0 AND filesystem_entries.discovered_by_job_id IS NOT excluded.discovered_by_job_id)",
-            params![
+        let mut upsert_stmt = conn
+            .prepare_cached(
+                "INSERT INTO filesystem_entries(
+                 case_id, evidence_id, logical_path, name, entry_kind, size_bytes, is_deleted,
+                 metadata_json, discovered_by_job_id, content_head
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(evidence_id, logical_path) DO UPDATE SET
+                 name = excluded.name,
+                 entry_kind = excluded.entry_kind,
+                 size_bytes = excluded.size_bytes,
+                 is_deleted = excluded.is_deleted,
+                 metadata_json = excluded.metadata_json,
+                 discovered_by_job_id = excluded.discovered_by_job_id,
+                 content_head = excluded.content_head
+             WHERE filesystem_entries.name IS NOT excluded.name
+                OR filesystem_entries.entry_kind IS NOT excluded.entry_kind
+                OR filesystem_entries.size_bytes IS NOT excluded.size_bytes
+                OR filesystem_entries.is_deleted IS NOT excluded.is_deleted
+                OR filesystem_entries.metadata_json IS NOT excluded.metadata_json
+                OR filesystem_entries.content_head IS NOT excluded.content_head
+                OR (?11 = 0 AND filesystem_entries.discovered_by_job_id IS NOT excluded.discovered_by_job_id)",
+            )
+            .context("preparing filesystem entry upsert statement")?;
+        upsert_stmt
+            .execute(params![
                 case_id,
                 evidence_id,
                 logical_path,
@@ -53768,9 +54247,8 @@ fn upsert_filesystem_entry_with_deleted(
                 } else {
                     0
                 },
-            ],
-        )
-        .with_context(|| format!("indexing filesystem entry {logical_path}"))?;
+            ])
+            .with_context(|| format!("indexing filesystem entry {logical_path}"))?;
 
         if has_rfc822_generation {
             persist_rfc822_generation(
@@ -56110,6 +56588,10 @@ fn runtime_schema_is_current(conn: &Connection) -> Result<bool> {
         }
     }
 
+    if !deep_search_projection_schema_is_current(conn)? {
+        return Ok(false);
+    }
+
     let needs_hash_scope_backfill = conn
         .query_row(
             "SELECT EXISTS(
@@ -56811,16 +57293,69 @@ pub fn open_existing_case(case_path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-fn open_case_read_only(case_path: &Path) -> Result<Connection> {
+/// Opens an existing KDFT case strictly read-only with a bounded SQLite busy
+/// timeout. Read-only CLI commands (such as `kdft case info`) use this path so
+/// they never block for minutes or attempt write/WAL-mode locks while Desktop
+/// or another KDFT process has the case open.
+pub fn open_existing_case_read_only(case_path: &Path, busy_timeout_ms: u64) -> Result<Connection> {
     if !case_path.exists() {
         bail!("case does not exist: {}", case_path.display());
     }
     let conn = Connection::open_with_flags(case_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("opening case database read-only {}", case_path.display()))?;
-    validate_kdft_case_identity(&conn, case_path)?;
-    conn.execute_batch("PRAGMA busy_timeout = 15000; PRAGMA query_only = ON;")
-        .context("configuring SQLite read-only connection")?;
+    conn.execute_batch(&format!(
+        "PRAGMA busy_timeout = {busy_timeout_ms}; PRAGMA query_only = ON;"
+    ))
+    .map_err(|err| map_sqlite_busy(case_path, err, "configuring SQLite read-only connection"))?;
+    validate_kdft_case_identity(&conn, case_path).map_err(|err| {
+        if is_sqlite_busy_anyhow(&err) {
+            case_lock::CaseBusyError::from_sqlite_busy(
+                case_path.to_path_buf(),
+                format!(
+                    "case is busy: read-only open timed out after {busy_timeout_ms} ms on {}",
+                    case_path.display()
+                ),
+            )
+            .into()
+        } else {
+            err
+        }
+    })?;
     Ok(conn)
+}
+
+fn is_sqlite_busy_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+fn is_sqlite_busy_anyhow(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<rusqlite::Error>()
+            .is_some_and(is_sqlite_busy_error)
+    })
+}
+
+fn map_sqlite_busy(case_path: &Path, err: rusqlite::Error, context_msg: &str) -> anyhow::Error {
+    if is_sqlite_busy_error(&err) {
+        case_lock::CaseBusyError::from_sqlite_busy(
+            case_path.to_path_buf(),
+            format!(
+                "case is busy while {context_msg} on {}: {err}",
+                case_path.display()
+            ),
+        )
+        .into()
+    } else {
+        anyhow::Error::new(err).context(context_msg.to_string())
+    }
+}
+
+fn open_case_read_only(case_path: &Path) -> Result<Connection> {
+    open_existing_case_read_only(case_path, 15_000)
 }
 
 /// Returns true for an older KDFT case that predates application_id. The
@@ -61821,21 +62356,145 @@ mod tests {
     }
 
     #[test]
-    fn legacy_case_without_application_id_is_recognized_and_marked() -> Result<()> {
+    fn legacy_case_without_application_id_is_recognized_read_only_and_marked_only_on_mutating_open(
+    ) -> Result<()> {
         let path = unique_case_path("legacy-application-id");
         create_test_case(&path)?;
         {
             let conn = Connection::open(&path)?;
             conn.pragma_update(None, "application_id", 0_i64)?;
         }
+        let wal_path = PathBuf::from(format!("{}-wal", path.display()));
+        let shm_path = PathBuf::from(format!("{}-shm", path.display()));
+        let journal_path = PathBuf::from(format!("{}-journal", path.display()));
+        assert!(!wal_path.exists());
+        assert!(!shm_path.exists());
+        assert!(!journal_path.exists());
+        let before_bytes = fs::read(&path)?;
+        let before_sha256 = sha256_hex(&before_bytes);
 
+        // Read-only commands must recognize the valid legacy case without mutating anything.
         assert_eq!(case_info(&path)?.id, 1);
-        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let application_id: i64 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
-        assert_eq!(application_id, KDFT_APPLICATION_ID);
-        drop(conn);
+        assert!(list_evidence(&path)?.is_empty());
+        assert_eq!(global_options(&path)?.id, 1);
+        let _ = list_installed_resources(&path)?;
+        assert!(list_bookmarks(&path)?.is_empty());
+        assert_eq!(report_data(&path)?.case.id, 1);
+        let _ = deep_search_page_read_only(
+            &path,
+            DeepSearchOptions {
+                query: "needle".to_string(),
+                evidence_id: None,
+                include_content: false,
+                max_results: 10,
+                max_file_bytes: 4096,
+                category: None,
+                file_types: None,
+                match_mode: None,
+            },
+            None,
+            10,
+        )?;
+
+        let after_ro_bytes = fs::read(&path)?;
+        assert_eq!(sha256_hex(&after_ro_bytes), before_sha256);
+        assert_eq!(after_ro_bytes, before_bytes);
+        assert!(!wal_path.exists(), "read-only access must not create -wal");
+        assert!(!shm_path.exists(), "read-only access must not create -shm");
+        assert!(
+            !journal_path.exists(),
+            "read-only access must not create -journal"
+        );
+        {
+            let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let application_id: i64 =
+                conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+            assert_eq!(
+                application_id, 0,
+                "read-only case access must leave legacy application_id at 0"
+            );
+        }
+
+        // Only an explicitly mutating open may migrate/mark the legacy application_id.
+        let mutating_conn = open_existing_case(&path)?;
+        let marked_id: i64 =
+            mutating_conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+        assert_eq!(marked_id, KDFT_APPLICATION_ID);
+        drop(mutating_conn);
 
         cleanup_case_path(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_open_preserves_current_case_rejects_invalid_dbs_and_reports_busy() -> Result<()> {
+        // 1. Current-format case remains byte-for-byte unchanged with no WAL/SHM/journal side effects.
+        let current_path = unique_case_path("ro-current-case");
+        create_test_case(&current_path)?;
+        let before_current = fs::read(&current_path)?;
+        let before_sha = sha256_hex(&before_current);
+        assert_eq!(case_info(&current_path)?.id, 1);
+        assert_eq!(sha256_hex(&fs::read(&current_path)?), before_sha);
+        assert!(!PathBuf::from(format!("{}-wal", current_path.display())).exists());
+        assert!(!PathBuf::from(format!("{}-shm", current_path.display())).exists());
+        assert!(!PathBuf::from(format!("{}-journal", current_path.display())).exists());
+
+        // 2. Incompatible nonzero application_id is rejected without modification.
+        let wrong_app_path = unique_case_path("ro-wrong-app-id");
+        create_test_case(&wrong_app_path)?;
+        {
+            let conn = Connection::open(&wrong_app_path)?;
+            conn.pragma_update(None, "application_id", 0x554E_4B4E_i64)?;
+        }
+        let before_wrong = fs::read(&wrong_app_path)?;
+        let err = case_info(&wrong_app_path)
+            .expect_err("incompatible nonzero application_id must be rejected");
+        assert!(format!("{err:#}").contains("not a KDFT case"));
+        assert_eq!(fs::read(&wrong_app_path)?, before_wrong);
+
+        // 3. Unrelated SQLite DB is rejected without modification.
+        let unrelated_path = unique_case_path("ro-unrelated");
+        {
+            let conn = Connection::open(&unrelated_path)?;
+            conn.execute_batch("CREATE TABLE unrelated(id INTEGER PRIMARY KEY);")?;
+        }
+        let before_unrelated = fs::read(&unrelated_path)?;
+        let err = case_info(&unrelated_path)
+            .expect_err("unrelated SQLite database must be rejected read-only");
+        assert!(format!("{err:#}").contains("not a complete KDFT case"));
+        assert_eq!(fs::read(&unrelated_path)?, before_unrelated);
+
+        // 4. Malformed database is rejected without modification.
+        let malformed_path = unique_case_path("ro-malformed");
+        fs::write(&malformed_path, b"not a valid sqlite database header")?;
+        let before_malformed = fs::read(&malformed_path)?;
+        assert!(case_info(&malformed_path).is_err());
+        assert_eq!(fs::read(&malformed_path)?, before_malformed);
+
+        // 5. Busy/exclusively-locked database returns CaseBusyError promptly.
+        let busy_conn = Connection::open(&current_path)?;
+        busy_conn.execute_batch("BEGIN EXCLUSIVE;")?;
+        let started = std::time::Instant::now();
+        let busy_err = open_existing_case_read_only(&current_path, 150)
+            .expect_err("exclusively locked DB must return CaseBusyError");
+        assert!(
+            busy_err
+                .chain()
+                .any(|c| c.downcast_ref::<case_lock::CaseBusyError>().is_some()),
+            "expected CaseBusyError, got: {busy_err:#}"
+        );
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "bounded read-only open must fail promptly, took {:?}",
+            started.elapsed()
+        );
+        busy_conn.execute_batch("ROLLBACK;")?;
+        drop(busy_conn);
+
+        cleanup_case_path(&current_path);
+        cleanup_case_path(&wrong_app_path);
+        cleanup_case_path(&unrelated_path);
+        cleanup_case_path(&malformed_path);
         Ok(())
     }
 
@@ -65590,6 +66249,70 @@ mod tests {
     }
 
     #[test]
+    fn identity_registry_projection_selects_only_consumed_keys_and_values() {
+        let projection = RegistryImportProjection::Identity;
+        let sam = r"ROOT\SAM\Domains\Account\Users\Names\Examiner";
+        assert!(projection.retain_key("SAM", sam));
+        assert!(!projection.retain_value("SAM", sam, "(default)"));
+        let profile = r"ROOT\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-1";
+        assert!(projection.retain_key("SOFTWARE", profile));
+        assert!(projection.retain_value("SOFTWARE", profile, "ProfileImagePath"));
+        assert!(!projection.retain_value("SOFTWARE", profile, "Other"));
+        let winlogon = r"ROOT\Microsoft\Windows NT\CurrentVersion\Winlogon";
+        assert!(projection.retain_key("SOFTWARE", winlogon));
+        assert!(projection.retain_value("SOFTWARE", winlogon, "DefaultUserName"));
+        assert!(!projection.retain_value("SOFTWARE", winlogon, "DefaultPassword"));
+        for ordinal in 0..10_000 {
+            let unrelated = format!(r"ROOT\Classes\Unrelated\{ordinal}");
+            assert!(!projection.retain_key("SOFTWARE", &unrelated));
+            assert!(RegistryImportProjection::Full.retain_key("SOFTWARE", &unrelated));
+        }
+    }
+
+    #[test]
+    fn registry_projection_budget_counts_discarded_entries() -> Result<()> {
+        let mut collector = RegistryImportCollector {
+            entries: Vec::new(),
+            keys_indexed: 0,
+            values_indexed: 0,
+            total_entries_seen: 0,
+            truncated: false,
+            max_entries: 3,
+            root_logical_path: "/Registry/SOFTWARE".to_string(),
+            source_path: "synthetic-test".to_string(),
+            hive_display_name: "SOFTWARE".to_string(),
+            used_paths: HashSet::new(),
+        };
+        collector.push_hive_root()?;
+        assert!(!collector.should_stop_before_push()); // discarded key
+        assert!(!collector.should_stop_before_push()); // discarded value
+        assert!(collector.should_stop_before_push());
+        assert!(collector.truncated);
+        assert_eq!(collector.total_entries_seen, 4);
+        assert_eq!(collector.entries.len(), 1);
+        assert_eq!(collector.used_paths.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn projected_registry_import_honors_cancellation_before_io() {
+        for projection in [
+            RegistryImportProjection::TargetedArtifacts,
+            RegistryImportProjection::Identity,
+        ] {
+            let error = collect_registry_hive_import_projected_with_cancel(
+                Path::new("this-projected-hive-must-never-be-opened.dat"),
+                "SOFTWARE",
+                100,
+                projection,
+                || true,
+            )
+            .expect_err("cancelled projection must not open a source");
+            assert!(error_chain_is_job_cancelled(&error));
+        }
+    }
+
+    #[test]
     fn process_registry_hive_evidence_reports_wrong_magic_as_unsupported() -> Result<()> {
         let case_path = unique_case_path("registry-wrong-magic");
         create_test_case(&case_path)?;
@@ -67279,6 +68002,69 @@ mod tests {
             list_filesystem_entries_for_timeline(&case_path, Some(100), None)?.len(),
             6
         );
+        cleanup_case_path(&case_path);
+        Ok(())
+    }
+
+    #[test]
+    fn timeline_and_category_date_ranges_preserve_fractional_seconds() -> Result<()> {
+        let case_path = unique_case_path("timeline-subsecond-range");
+        create_test_case(&case_path)?;
+        let conn = open_existing_case(&case_path)?;
+        let case_id = active_case_id(&conn)?;
+        conn.execute(
+            "INSERT INTO evidence_sources(
+                 case_id, source_kind, source_path, display_name, read_file_system_requested
+             ) VALUES (?1, 'folder', ?2, 'subsecond-fixture', 1)",
+            params![case_id, "Z:/synthetic/subsecond"],
+        )?;
+        let evidence_id = conn.last_insert_rowid();
+        for (index, fraction) in ["100000", "600000", "900000"].into_iter().enumerate() {
+            let name = format!("event-{fraction}.record");
+            let path = format!("/Parsed Artifacts/Test/{index:02}.record");
+            let metadata = serde_json::json!({
+                "artifact_kind": "synthetic_subsecond_event",
+                "category_main": "Synthetic",
+                "category_sub": "Subsecond",
+                "artifact_time_utc": format!("2026-01-01T00:00:00.{fraction}Z")
+            });
+            conn.execute(
+                "INSERT INTO filesystem_entries(
+                     case_id, evidence_id, logical_path, name, entry_kind, metadata_json
+                 ) VALUES (?1, ?2, ?3, ?4, 'record', ?5)",
+                params![case_id, evidence_id, path, name, metadata.to_string()],
+            )?;
+        }
+        drop(conn);
+
+        let from = "2026-01-01T00:00:00.500000Z";
+        let to = "2026-01-01T00:00:00.800000Z";
+        let timeline =
+            list_filesystem_entries_for_timeline(&case_path, Some(10), Some((from, to)))?;
+        assert_eq!(timeline.len(), 1);
+        assert_eq!(timeline[0].name, "event-600000.record");
+        assert_eq!(
+            count_filesystem_entries_for_timeline(&case_path, Some((from, to)))?,
+            1
+        );
+
+        let page = list_entries_by_category_filtered(
+            &case_path,
+            Some(evidence_id),
+            "Synthetic",
+            Some("Subsecond"),
+            &CategoryEntryFilters {
+                from_utc: Some(from.to_string()),
+                to_utc: Some(to.to_string()),
+                ..CategoryEntryFilters::default()
+            },
+            None,
+            10,
+            0,
+        )?;
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].name, "event-600000.record");
+
         cleanup_case_path(&case_path);
         Ok(())
     }
@@ -76552,7 +77338,7 @@ mod tests {
                 notes: None,
             },
         )?;
-        let conn = open_existing_case(&case_path)?;
+        let mut conn = open_existing_case(&case_path)?;
         let case_id = active_case_id(&conn)?;
         let mut inserted_ids = Vec::new();
         for (logical_path, name, metadata) in [
@@ -76600,6 +77386,9 @@ mod tests {
             )?;
             inserted_ids.push(conn.last_insert_rowid());
         }
+        assert!(!deep_search_projection_is_current(&conn)?);
+        assert_eq!(deep_search_projection_match_count(&conn, "transfer")?, 0);
+        ensure_deep_search_projection_with_cancel(&mut conn, 2, || Ok(()))?;
         assert!(deep_search_projection_is_current(&conn)?);
         let scope = SearchScope::new(None, None)?;
         for (query, mode) in [
@@ -76702,6 +77491,10 @@ mod tests {
             params![case_id, evidence_id],
         )?;
         let entry_id = conn.last_insert_rowid();
+        assert!(!deep_search_projection_is_current(&conn)?);
+        assert_eq!(deep_search_projection_match_count(&conn, "alpha")?, 0);
+        ensure_deep_search_projection_with_cancel(&mut conn, 1, || Ok(()))?;
+        assert!(deep_search_projection_is_current(&conn)?);
         assert_eq!(deep_search_projection_match_count(&conn, "alpha")?, 1);
 
         conn.execute(
@@ -76711,10 +77504,9 @@ mod tests {
               WHERE id = ?1",
             [entry_id],
         )?;
-        assert_eq!(deep_search_projection_match_count(&conn, "alpha")?, 0);
-        assert_eq!(deep_search_projection_match_count(&conn, "beta")?, 1);
+        assert!(!deep_search_projection_is_current(&conn)?);
+        assert_eq!(deep_search_projection_match_count(&conn, "alpha")?, 1);
 
-        conn.execute("DELETE FROM deep_search_projection_state", [])?;
         let mut checks = 0_u32;
         let cancelled = ensure_deep_search_projection_with_cancel(&mut conn, 1, || {
             checks += 1;
@@ -76729,10 +77521,134 @@ mod tests {
 
         ensure_deep_search_projection_with_cancel(&mut conn, 1, || Ok(()))?;
         assert!(deep_search_projection_is_current(&conn)?);
+        assert_eq!(deep_search_projection_match_count(&conn, "alpha")?, 0);
         assert_eq!(deep_search_projection_match_count(&conn, "beta")?, 1);
 
         conn.execute("DELETE FROM filesystem_entries WHERE id = ?1", [entry_id])?;
-        assert_eq!(deep_search_projection_match_count(&conn, "beta")?, 0);
+        assert!(!deep_search_projection_is_current(&conn)?);
+        assert_eq!(deep_search_projection_match_count(&conn, "beta")?, 1);
+        ensure_deep_search_projection_with_cancel(&mut conn, 1, || Ok(()))?;
+        let beta_matches = deep_search_projection_match_count(&conn, "beta")?;
+        let projection_rows = conn
+            .prepare("SELECT rowid, logical_path, name, metadata_json FROM deep_search_entry_search ORDER BY rowid")?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let filesystem_rows = conn
+            .prepare("SELECT id, logical_path, name FROM filesystem_entries ORDER BY id")?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(
+            beta_matches, 0,
+            "projection rows {projection_rows:?}; filesystem rows {filesystem_rows:?}"
+        );
+
+        drop(conn);
+        cleanup_case_path(&case_path);
+        let _ = fs::remove_dir_all(evidence_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn deep_search_bulk_ingest_defers_fts_and_rebuilds_compact_scalar_values() -> Result<()> {
+        let case_path = unique_case_path("deep-search-bulk-ingest");
+        create_test_case(&case_path)?;
+        let evidence_dir = unique_temp_dir("deep-search-bulk-ingest-source");
+        fs::write(evidence_dir.join("placeholder.bin"), b"placeholder")?;
+        let evidence_id = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: evidence_dir.clone(),
+                kind: EvidenceKind::Auto,
+                read_file_system_requested: false,
+                notes: None,
+            },
+        )?;
+        let mut conn = open_existing_case(&case_path)?;
+        let case_id = active_case_id(&conn)?;
+        {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            {
+                let mut insert = tx.prepare_cached(
+                    "INSERT INTO filesystem_entries(
+                         case_id, evidence_id, logical_path, name, entry_kind, metadata_json
+                     ) VALUES(?1, ?2, ?3, ?4, 'record', ?5)",
+                )?;
+                for index in 0..2_000 {
+                    insert.execute(params![
+                        case_id,
+                        evidence_id,
+                        format!("/Parsed/Registry/{index:05}.record"),
+                        format!("Registry value {index:05}"),
+                        serde_json::json!({
+                            "registry_key_path": format!(
+                                "Software\\Policies\\KDFT\\needle-{index:05}"
+                            ),
+                            "evtx_parser_scope": "boilerplate-never-indexed",
+                            "supported_scope": "boilerplate-never-indexed"
+                        })
+                        .to_string()
+                    ])?;
+                }
+            }
+            tx.commit()?;
+        }
+
+        assert!(!deep_search_projection_is_current(&conn)?);
+        let projection_rows: i64 =
+            conn.query_row("SELECT COUNT(*) FROM deep_search_entry_search", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(projection_rows, 0, "bulk inserts must not feed FTS live");
+
+        // A sparse/absent search must return a continuation rather than
+        // rebuilding FTS or scanning the entire case before returning.
+        let query = DeepSearchOptions {
+            query: "needle-01999".to_string(),
+            evidence_id: Some(evidence_id),
+            include_content: false,
+            ..Default::default()
+        };
+        let first = deep_search_page(&case_path, query.clone(), None, 100)?;
+        assert!(first.results.is_empty());
+        assert!(!first.complete);
+        assert!(first.next_cursor.is_some());
+        let second = deep_search_page(&case_path, query.clone(), first.next_cursor, 100)?;
+        assert!(second.complete);
+        assert_eq!(second.results.len(), 1);
+        assert_eq!(deep_search(&case_path, query)?.len(), 1);
+        assert!(!deep_search_projection_is_current(&conn)?);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM deep_search_entry_search", [], |row| {
+                row.get::<_, i64>(0)
+            })?,
+            0,
+            "ordinary search must not implicitly rebuild FTS"
+        );
+
+        ensure_deep_search_projection_with_cancel(&mut conn, 128, || Ok(()))?;
+        assert!(deep_search_projection_is_current(&conn)?);
+        assert_eq!(
+            deep_search_projection_match_count(&conn, "needle-01234")?,
+            1
+        );
+        assert_eq!(
+            deep_search_projection_match_count(&conn, "boilerplate-never-indexed")?,
+            0,
+            "static parser policy must not be duplicated into the trigram index"
+        );
 
         drop(conn);
         cleanup_case_path(&case_path);

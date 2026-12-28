@@ -876,7 +876,7 @@ pub fn build_lvm_xfs_vmdk(
     let xfs_bytes = build_deterministic_xfs_v5_image(label, note_payload, nested_payload);
     let image_bytes = xfs_bytes.len() as u64;
     let extent_count = image_bytes / (EXTENT_SECTORS * SECTOR);
-    if image_bytes == 0 || image_bytes % (EXTENT_SECTORS * SECTOR) != 0 {
+    if image_bytes == 0 || !image_bytes.is_multiple_of(EXTENT_SECTORS * SECTOR) {
         bail!("XFS LVM fixture size must be a positive multiple of 4 MiB");
     }
 
@@ -1176,7 +1176,7 @@ pub fn build_lvm_ext_vmdk(scratch_dir: &Path) -> Result<LvmExtVmdk> {
     let ext_bytes = build_deterministic_linux_ext4_image();
     let image_bytes = ext_bytes.len() as u64;
     let extent_count = image_bytes / (EXTENT_SECTORS * SECTOR);
-    if image_bytes == 0 || image_bytes % (EXTENT_SECTORS * SECTOR) != 0 {
+    if image_bytes == 0 || !image_bytes.is_multiple_of(EXTENT_SECTORS * SECTOR) {
         bail!("EXT LVM fixture size must be a positive multiple of 4 MiB");
     }
 

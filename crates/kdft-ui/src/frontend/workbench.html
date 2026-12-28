@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KDFT-DFIR Local Workbench</title>
+  <style>__KDFT_CSS__</style>
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand-group">
+      <span class="brand-badge">KDFT-DFIR</span>
+      <div class="case-banner">
+        <strong id="hdrCaseName">No case opened</strong>
+        <span id="hdrCaseMeta" class="case-meta">Local read-only forensic workbench</span>
+      </div>
+    </div>
+    <div class="header-actions">
+      <span id="hdrLockBadge" class="pill" hidden>Lock status</span>
+      <button id="btnRefreshCase" class="secondary sm" type="button">Refresh</button>
+      <button id="btnThemeToggle" class="ghost sm" type="button" title="Toggle Dark / Light Theme">Light Theme</button>
+    </div>
+  </header>
+
+  <nav class="primary-nav" role="tablist" aria-label="Workbench Sections">
+    <button class="nav-tab active" data-section="case" role="tab">Case</button>
+    <button class="nav-tab" data-section="evidence" role="tab">Evidence</button>
+    <button class="nav-tab" data-section="browse" role="tab">Browse</button>
+    <button class="nav-tab" data-section="process" role="tab">Process</button>
+    <button class="nav-tab" data-section="artifacts" role="tab">Artifacts</button>
+    <button class="nav-tab" data-section="search" role="tab">Search</button>
+    <button class="nav-tab" data-section="timeline" role="tab">Timeline</button>
+    <button class="nav-tab" data-section="bookmarks" role="tab">Bookmarks</button>
+    <button class="nav-tab" data-section="reports" role="tab">Reports</button>
+  </nav>
+
+  <div id="noticeBar" class="notice-bar">
+    <span id="noticeText">Ready. Open or create a local .kdft case to begin.</span>
+    <span id="hdrStats" class="muted tiny">Evidence: 0 | Entries: 0</span>
+  </div>
+
+  <div class="workspace-shell">
+    <main class="main-viewport">
+      <!-- 1. CASE -->
+      <section id="sec-case" class="view-section active">
+        <div id="caseInterruptedBanner" class="disclosure warn" hidden></div>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h3>Open Existing Case (Read-Only)</h3><span class="pill accent">Non-Mutating</span></div>
+            <div class="form-row">
+              <div class="field">
+                <label for="inpOpenCasePath">Case Database Path (.kdft / .sqlite)</label>
+                <input id="inpOpenCasePath" spellcheck="false" placeholder="/path/to/case.kdft">
+              </div>
+              <button id="btnBrowseOpenCase" class="secondary" type="button">Browse...</button>
+              <button id="btnOpenCase" type="button">Open Case</button>
+            </div>
+            <p class="muted tiny">Opening and inspecting a case uses strictly read-only SQLite access. Legacy cases (application_id = 0) are recognized without silently migrating or creating WAL/SHM files.</p>
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>Create New Case</h3><span class="pill good">New</span></div>
+            <div class="form-row">
+              <div class="field"><label for="inpNewCasePath">Destination File</label><input id="inpNewCasePath" spellcheck="false" placeholder="/path/to/new-case.kdft"></div>
+              <button id="btnBrowseNewCase" class="secondary" type="button">Choose...</button>
+              <div class="field"><label for="inpNewCaseName">Case Name</label><input id="inpNewCaseName" value="Forensic Case"></div>
+            </div>
+            <div class="form-row">
+              <div class="field"><label for="inpNewCaseExaminer">Examiner</label><input id="inpNewCaseExaminer" placeholder="Examiner name"></div>
+              <div class="field"><label for="inpNewCaseNumber">Case Number</label><input id="inpNewCaseNumber" placeholder="e.g. IR-2026-001"></div>
+              <button id="btnCreateCase" type="button">Create Case</button>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h3>Active Case Summary</h3>
+            <div class="form-row">
+              <button id="btnReconcileJobs" class="secondary sm" type="button" hidden>Reconcile Interrupted Jobs</button>
+            </div>
+          </div>
+          <div id="caseSummaryBody" class="kv-grid"><span class="kv-k">Status</span><span class="kv-v">No case loaded.</span></div>
+        </div>
+      </section>
+
+      <!-- 2. EVIDENCE -->
+      <section id="sec-evidence" class="view-section">
+        <div class="card">
+          <div class="card-head"><h3>Attach Evidence (Read-Only)</h3><span class="pill accent">Never Modifies Evidence</span></div>
+          <div class="form-row">
+            <div class="field sm">
+              <label for="selEvidenceKind">Source Type</label>
+              <select id="selEvidenceKind">
+                <option value="image">Disk Image (RAW / E01 / VMDK / VHD / QCOW2)</option>
+                <option value="folder">Local Folder</option>
+                <option value="collected_triage">Collected Triage (KAPE / Binalyze)</option>
+                <option value="file">Single File</option>
+                <option value="auto">Auto-detect (Image / Folder / File)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="inpEvidencePath">Local Path</label>
+              <input id="inpEvidencePath" spellcheck="false" placeholder="Path to image or triage folder">
+            </div>
+            <button id="btnBrowseEvidence" class="secondary" type="button">Browse...</button>
+            <div class="field">
+              <label for="inpEvidenceNotes">Notes (Optional)</label>
+              <input id="inpEvidenceNotes" placeholder="Acquisition / host notes">
+            </div>
+            <button id="btnAttachEvidence" type="button">Attach Evidence</button>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card fill">
+            <div class="card-head"><h3>Attached Evidence Sources</h3></div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead><tr><th>ID</th><th>Name</th><th>Kind</th><th>Integrity</th><th>Actions</th></tr></thead>
+                <tbody id="tbEvidence"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card fill">
+            <div class="card-head"><h3>Discovered Volumes &amp; LVM Topology</h3><span id="volSummaryPill" class="pill">Select evidence</span></div>
+            <div id="volDisclosure" class="disclosure info tiny" hidden></div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead><tr><th>Idx</th><th>Role</th><th>Part</th><th>VG / LV / Name</th><th>Filesystem</th><th>Size</th><th>State</th></tr></thead>
+                <tbody id="tbVolumes"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. BROWSE -->
+      <section id="sec-browse" class="view-section">
+        <div class="card">
+          <div class="form-row">
+            <div class="field sm"><label for="selBrowseEvidence">Evidence</label><select id="selBrowseEvidence"></select></div>
+            <div class="field"><label for="selBrowseVolume">Volume</label><select id="selBrowseVolume"></select></div>
+            <div class="field"><label for="inpBrowsePath">Directory Path</label><input id="inpBrowsePath" value="/" spellcheck="false"></div>
+            <button id="btnBrowseUp" class="secondary" type="button">Up</button>
+            <button id="btnBrowseLoad" type="button">Load Directory</button>
+          </div>
+          <div id="browseDisclosure" class="disclosure warn tiny" hidden></div>
+        </div>
+        <div class="card fill">
+          <div class="card-head">
+            <h3 id="browseHeading">Directory Listing</h3>
+            <div class="form-row">
+              <span id="browsePageInfo" class="muted tiny"></span>
+              <button id="btnBrowsePrev" class="secondary sm" type="button" disabled>Prev</button>
+              <button id="btnBrowseNext" class="secondary sm" type="button" disabled>Next</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Name</th><th>Kind</th><th>Size</th><th>Modified (UTC)</th><th>Status</th><th>Actions</th></tr></thead>
+              <tbody id="tbBrowse"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. PROCESS -->
+      <section id="sec-process" class="view-section">
+        <div class="card">
+          <div class="card-head"><h3>Shared Engine Processing</h3><span class="pill accent">Async Background Worker</span></div>
+          <div class="form-row">
+            <div class="field"><label for="selProcEvidence">Evidence</label><select id="selProcEvidence"></select></div>
+            <div class="field">
+              <label for="selProcPreset">Processing Preset</label>
+              <select id="selProcPreset">
+                <option value="full_forensic" selected>Full Forensic Analysis</option>
+                <option value="ir_triage">Incident Response Triage</option>
+                <option value="collected_triage">Collected Triage (KAPE / Binalyze)</option>
+                <option value="filesystem_metadata_only">Filesystem Metadata Only</option>
+                <option value="custom">Custom</option>
+              </select>
+            </div>
+            <button id="btnPreviewPlan" class="secondary" type="button">Preview Plan</button>
+            <button id="btnStartProcess" type="button">Start Processing</button>
+            <button id="btnCancelProcess" class="danger" type="button" disabled>Cancel Job</button>
+          </div>
+          <div id="procPresetScope" class="muted tiny"></div>
+          <div id="procGroupGrid" class="proc-grid"></div>
+          <div id="procPlanBox" class="disclosure info tiny" hidden></div>
+        </div>
+
+        <div id="procLiveCard" class="card" hidden>
+          <div class="card-head">
+            <h3 id="procLiveTitle">Active Processing Job</h3>
+            <span id="procLiveBadge" class="pill accent">running</span>
+          </div>
+          <div class="progress-bar-track"><div id="procProgressFill" class="progress-bar-fill indeterminate"></div></div>
+          <div id="procLiveMetrics" class="kv-grid"></div>
+        </div>
+
+        <div class="card fill">
+          <div class="card-head">
+            <h3>Persisted Job &amp; Stage Telemetry</h3>
+            <button id="btnRefreshHistory" class="secondary sm" type="button">Refresh Telemetry</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Stage / Processor</th><th>Status</th><th>Elapsed</th><th>Discovered</th><th>Completed</th><th>Partial</th><th>Failed</th><th>Skipped</th><th>Rows</th><th>Stall State</th></tr></thead>
+              <tbody id="tbProcStages"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. ARTIFACTS -->
+      <section id="sec-artifacts" class="view-section">
+        <div class="card">
+          <div class="form-row">
+            <div class="field sm"><label for="selArtEvidence">Evidence Scope</label><select id="selArtEvidence"><option value="">All Evidence</option></select></div>
+            <div class="field"><label for="inpArtFilter">Filter Name / Path</label><input id="inpArtFilter" placeholder="Server-side filter..."></div>
+            <div class="field sm"><label for="inpArtFrom">From UTC</label><input id="inpArtFrom" placeholder="YYYY-MM-DD HH:MM:SS"></div>
+            <div class="field sm"><label for="inpArtTo">To UTC</label><input id="inpArtTo" placeholder="YYYY-MM-DD HH:MM:SS"></div>
+            <div class="field sm">
+              <label for="selArtLimit">Page Size</label>
+              <select id="selArtLimit">
+                <option value="100" selected>100</option>
+                <option value="250">250</option>
+                <option value="500">500</option>
+              </select>
+            </div>
+            <label class="proc-check"><input type="checkbox" id="chkArtDeleted"> Deleted only</label>
+            <button id="btnArtQuery" type="button">Apply</button>
+            <button id="btnArtExportCsv" class="secondary" type="button">Export All Matching CSV</button>
+          </div>
+          <div id="artExportBox" class="disclosure info tiny" hidden></div>
+        </div>
+        <div class="split-view">
+          <div class="tree-pane" id="artifactTreePane">
+            <div class="muted tiny">Open a processed case to view exact category counts.</div>
+          </div>
+          <div class="card fill">
+            <div class="card-head">
+              <h3 id="artTableTitle">All Artifacts</h3>
+              <div class="form-row">
+                <span id="artPageStats" class="muted tiny"></span>
+                <button id="btnArtPrev" class="secondary sm" type="button" disabled>Prev</button>
+                <button id="btnArtNext" class="secondary sm" type="button" disabled>Next</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead id="thArtifacts"><tr><th>ID</th><th>Name</th><th>Category</th><th>Path</th><th>Size</th><th>Modified</th></tr></thead>
+                <tbody id="tbArtifacts"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. SEARCH -->
+      <section id="sec-search" class="view-section">
+        <div class="card">
+          <div class="form-row">
+            <div class="field"><label for="inpSearchQuery">Deep Search Query</label><input id="inpSearchQuery" placeholder="Filename, path, text, or hex:4D5A..."></div>
+            <div class="field sm">
+              <label for="selSearchMode">Match Mode</label>
+              <select id="selSearchMode">
+                <option value="contains" selected>Contains</option>
+                <option value="whole_word">Whole Word</option>
+                <option value="exact">Exact</option>
+              </select>
+            </div>
+            <div class="field sm"><label for="selSearchEvidence">Evidence</label><select id="selSearchEvidence"><option value="">All Evidence</option></select></div>
+            <label class="proc-check"><input type="checkbox" id="chkSearchContent" checked> Include captured content &amp; parser text</label>
+            <button id="btnRunSearch" type="button">Search</button>
+            <button id="btnCancelSearch" class="secondary" type="button" disabled>Cancel Search</button>
+          </div>
+          <div id="searchCoverageNote" class="disclosure info tiny">
+            Deep Search searches indexed filenames, paths, captured content heads, and persisted parser text only. Unindexed raw disk sectors and unallocated media are NOT searched.
+          </div>
+        </div>
+        <div class="card fill">
+          <div class="card-head">
+            <h3 id="searchHeading">Search Results</h3>
+            <div class="form-row">
+              <span id="searchPageStats" class="muted tiny"></span>
+              <button id="btnSearchNext" class="secondary sm" type="button" disabled>Next Page</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Entry</th><th>Match Source</th><th>Name</th><th>Path</th><th>Offset</th><th>Snippet</th><th>Actions</th></tr></thead>
+              <tbody id="tbSearch"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 7. TIMELINE -->
+      <section id="sec-timeline" class="view-section">
+        <div class="card">
+          <div class="form-row">
+            <div class="field"><label for="inpTlText">Search Events</label><input id="inpTlText" placeholder="Filename, path, artifact kind..."></div>
+            <div class="field sm"><label for="selTlCategory">Category</label><select id="selTlCategory"><option value="">All Categories</option></select></div>
+            <div class="field sm"><label for="selTlType">Timestamp Type</label><select id="selTlType"><option value="">All Types</option></select></div>
+            <div class="field"><label for="inpTlFrom">From UTC (YYYY-MM-DD HH:MM:SS.ffffff or RFC3339)</label><input id="inpTlFrom" placeholder="2026-01-01 00:00:00.000000"></div>
+            <div class="field"><label for="inpTlTo">To UTC (inclusive)</label><input id="inpTlTo" placeholder="2026-12-31 23:59:59.999999"></div>
+            <button id="btnTlQuery" type="button">Query Timeline</button>
+            <button id="btnTlExport" class="secondary" type="button">Export All Matching CSV</button>
+          </div>
+          <div id="tlErrorBox" class="disclosure warn tiny" hidden></div>
+          <div id="tlExportBox" class="disclosure info tiny" hidden></div>
+        </div>
+        <div class="card fill">
+          <div class="card-head">
+            <h3 id="tlHeading">Unified Forensic Timeline</h3>
+            <div class="form-row">
+              <span id="tlPageStats" class="muted tiny"></span>
+              <button id="btnTlPrev" class="secondary sm" type="button" disabled>Prev</button>
+              <button id="btnTlNext" class="secondary sm" type="button" disabled>Next</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Timestamp (UTC)</th><th>Type</th><th>Origin / Provenance</th><th>Category</th><th>Name</th><th>Path</th><th>Actions</th></tr></thead>
+              <tbody id="tbTimeline"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 8. BOOKMARKS -->
+      <section id="sec-bookmarks" class="view-section">
+        <div class="card">
+          <div class="card-head"><h3>Create Bookmark</h3></div>
+          <div class="form-row">
+            <div class="field"><label for="inpBmFolder">Folder Name</label><input id="inpBmFolder" value="Key Findings"></div>
+            <div class="field"><label for="inpBmTitle">Title</label><input id="inpBmTitle" placeholder="Finding title"></div>
+            <div class="field"><label for="inpBmComment">Examiner Comment</label><input id="inpBmComment" placeholder="Why this artifact matters..."></div>
+            <div class="field sm"><label for="inpBmEntryId">Entry ID (Optional)</label><input id="inpBmEntryId" placeholder="Entry #"></div>
+            <button id="btnCreateBookmark" type="button">Save Bookmark</button>
+          </div>
+        </div>
+        <div class="card fill">
+          <div class="card-head"><h3>Case Bookmarks &amp; Report Inclusion</h3><button id="btnRefreshBookmarks" class="secondary sm" type="button">Refresh</button></div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>ID</th><th>Title</th><th>Type</th><th>In Report</th><th>Comment</th><th>Actions</th></tr></thead>
+              <tbody id="tbBookmarks"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 9. REPORTS -->
+      <section id="sec-reports" class="view-section">
+        <div class="card">
+          <div class="card-head"><h3>Forensic Report Preview &amp; Export</h3><span id="repIntegrityPill" class="pill">No preview loaded</span></div>
+          <div class="form-row">
+            <div class="field"><label for="inpReportDest">Destination Path (.html / .md / .json)</label><input id="inpReportDest" spellcheck="false" placeholder="Path for exported report"></div>
+            <div class="field sm"><label for="inpReportExaminer">Examiner</label><input id="inpReportExaminer" placeholder="Optional override"></div>
+            <button id="btnPreviewReport" class="secondary" type="button">Load Preview</button>
+            <button id="btnExportReport" type="button">Export Report</button>
+          </div>
+          <div id="repLimitationsBox" class="disclosure warn tiny" hidden></div>
+          <div id="repDownloadBox" class="disclosure info tiny" hidden></div>
+        </div>
+        <div class="card fill">
+          <div class="card-head"><h3>Report Summary</h3></div>
+          <div id="repPreviewBody" class="kv-grid"><span class="kv-k">Preview</span><span class="kv-v">Click "Load Preview" to inspect case summary and completion disclosures read-only.</span></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- SHARED RESIZABLE / COLLAPSIBLE 4-TAB FORENSIC LOWER PANE -->
+    <div id="lowerResizer" class="lower-pane-resizer" title="Drag to resize forensic inspection pane"></div>
+    <section id="lowerPane" class="lower-pane hidden-for-view" aria-label="Forensic Examination Pane">
+      <div class="lower-pane-bar">
+        <div class="lower-tabs" role="tablist">
+          <button class="lower-tab active" data-ltab="hex" role="tab">Hex / ASCII</button>
+          <button class="lower-tab" data-ltab="text" role="tab">Text Preview</button>
+          <button class="lower-tab" data-ltab="strings" role="tab">Strings</button>
+          <button class="lower-tab" data-ltab="properties" role="tab">Properties</button>
+        </div>
+        <div class="form-row">
+          <span id="lowerSelectionTitle" class="muted tiny mono">No item selected</span>
+          <button id="btnLowerToggle" class="secondary sm" type="button">Collapse</button>
+        </div>
+      </div>
+      <div id="lowerPaneBody" class="lower-pane-body">
+        <div class="muted tiny">Select a file or parsed artifact to inspect bounded Hex/ASCII, Text Preview, Strings, and Properties.</div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const BOOTSTRAP = __KDFT_BOOTSTRAP__;
+    __KDFT_JS__
+  </script>
+</body>
+</html>

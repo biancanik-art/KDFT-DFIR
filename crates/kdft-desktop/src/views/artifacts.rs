@@ -238,7 +238,12 @@ pub fn show(
         let is_browser_cache = state.selected_category.as_deref() == Some("Web Activity")
             && state.selected_sub_category.as_deref() == Some("Cache");
         let is_evtx = selected_is_evtx;
-        let is_linux = state.selected_category.as_deref() == Some("Linux Artifacts");
+        let is_linux = matches!(
+            state.selected_category.as_deref(),
+            Some("Linux Artifacts" | "AWS Cloud Artifacts")
+        );
+        let is_program_execution =
+            state.selected_category.as_deref() == Some("Program Execution");
 
         // Paginated Records Table (No permanent Action buttons on rows)
         egui::ScrollArea::both()
@@ -287,6 +292,13 @@ pub fn show(
                                 ui.strong("Artifact / Actor");
                                 ui.strong("Host / Process");
                                 ui.strong("Action / Result");
+                                ui.strong("Details / Source");
+                            } else if is_program_execution {
+                                ui.strong("ID");
+                                ui.strong("Time (UTC)");
+                                ui.strong("Executable / Target");
+                                ui.strong("Arguments / Hash");
+                                ui.strong("Run Count / Context");
                                 ui.strong("Details / Source");
                             } else {
                                 ui.strong("ID");
@@ -530,6 +542,24 @@ pub fn show(
                                         RichText::new(c_host_proc).monospace(),
                                     );
                                     let r4 = ui.selectable_label(selected, c_action);
+                                    let r5 = ui.selectable_label(
+                                        selected,
+                                        RichText::new(c_details).monospace(),
+                                    );
+                                    (r1, r2, r3, r4, r5)
+                                } else if is_program_execution {
+                                    let [c_time, c_target, c_args, c_ctx, c_details] =
+                                        execution_artifact_table_cells(row);
+                                    let r1 = ui.selectable_label(selected, c_time);
+                                    let r2 = ui.selectable_label(
+                                        selected,
+                                        RichText::new(c_target).monospace(),
+                                    );
+                                    let r3 = ui.selectable_label(
+                                        selected,
+                                        RichText::new(c_args).monospace(),
+                                    );
+                                    let r4 = ui.selectable_label(selected, c_ctx);
                                     let r5 = ui.selectable_label(
                                         selected,
                                         RichText::new(c_details).monospace(),
@@ -828,6 +858,45 @@ pub(crate) fn linux_artifact_table_cells(row: &ArtifactRow) -> [String; 5] {
     [time, actor, host_process, action_result, details_source]
 }
 
+/// Formats the five non-ID columns of the Desktop Program Execution table:
+/// `Time (UTC) | Executable / Target | Arguments / Hash | Run Count / Context | Details / Source`.
+pub(crate) fn execution_artifact_table_cells(row: &ArtifactRow) -> [String; 5] {
+    let time = row
+        .exec_time_utc
+        .as_deref()
+        .or(row.modified_at.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Not recorded")
+        .to_string();
+    let target = row
+        .exec_target
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&row.display_name)
+        .to_string();
+    let args = row
+        .exec_arguments
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("-")
+        .to_string();
+    let context = row
+        .exec_context
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or(row.artifact_kind.as_deref())
+        .unwrap_or(&row.category_sub)
+        .to_string();
+    let details = row
+        .exec_details_source
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or(row.source_logical_path.as_deref())
+        .unwrap_or(&row.logical_path)
+        .to_string();
+    [time, target, args, context, details]
+}
+
 /// Synthetic decoded records do not own evidence bytes.  They are eligible for
 /// hex viewing only when the parser persisted a source-entry relationship.
 /// This prevents `/Parsed Artifacts/.../*.record` JSON projections from being
@@ -989,6 +1058,11 @@ mod tests {
             linux_host_process: Some("suse-node / sshd[4312]".to_string()),
             linux_action_result: Some("ssh_accepted_publickey [success]".to_string()),
             linux_details_source: Some("src=10.0.0.50 (auth.log:7)".to_string()),
+            exec_time_utc: None,
+            exec_target: None,
+            exec_arguments: None,
+            exec_context: None,
+            exec_details_source: None,
             source_entry_id: Some(10),
             source_logical_path: Some("/var/log/auth.log".to_string()),
             source_volume_index: Some(0),
@@ -1010,5 +1084,22 @@ mod tests {
         let raw_cells = linux_artifact_table_cells(&unverified_synthetic);
         assert_eq!(raw_cells[0], "Oct 12 08:14:22 (raw)");
         assert!(!artifact_has_hex_target(&unverified_synthetic));
+
+        let mut pf_row = unverified_synthetic.clone();
+        pf_row.category_main = "Program Execution".to_string();
+        pf_row.category_sub = "Execution artifacts".to_string();
+        pf_row.artifact_kind = Some("windows_prefetch_record".to_string());
+        pf_row.exec_time_utc = Some("2026-04-01T12:00:00Z".to_string());
+        pf_row.exec_target = Some("CMD.EXE".to_string());
+        pf_row.exec_arguments = Some("Hash 0x1234ABCD (v30, MAM)".to_string());
+        pf_row.exec_context = Some("Run count: 5".to_string());
+        pf_row.exec_details_source =
+            Some("32 files, 1 vol (/Windows/Prefetch/CMD.EXE-1234ABCD.pf)".to_string());
+        let exec_cells = execution_artifact_table_cells(&pf_row);
+        assert_eq!(exec_cells[0], "2026-04-01T12:00:00Z");
+        assert_eq!(exec_cells[1], "CMD.EXE");
+        assert_eq!(exec_cells[2], "Hash 0x1234ABCD (v30, MAM)");
+        assert_eq!(exec_cells[3], "Run count: 5");
+        assert!(exec_cells[4].contains("CMD.EXE-1234ABCD.pf"));
     }
 }

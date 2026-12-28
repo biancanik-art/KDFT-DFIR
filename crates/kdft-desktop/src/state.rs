@@ -386,7 +386,7 @@ impl Default for ProcessingOptionsDialogState {
             // false silently overrode ProcessorGroupSelection's preset value
             // when the job was launched and left Deep Search path-only.
             content_capture_enabled: true,
-            capture_limit: "64 KiB".to_string(),
+            capture_limit: "4 KiB".to_string(),
             max_entries: "0".to_string(),
             error: None,
         }

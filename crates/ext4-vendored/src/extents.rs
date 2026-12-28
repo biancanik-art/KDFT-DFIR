@@ -244,7 +244,7 @@ where
     F: FnMut(u64) -> Result<Vec<u8>, Error>,
 {
     ensure!(
-        block_size >= 4 && block_size % 4 == 0,
+        block_size >= 4 && block_size.is_multiple_of(4),
         assumption_failed(format!(
             "legacy inode requires a block size divisible by four, got {block_size}"
         ))

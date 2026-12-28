@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::artifacts::{ArtifactExportFilters, CompiledArtifactExportFilters};
+
 const CSV_SCHEMA: &str = "kdft.evtx.normalized.v1";
 const PAYLOAD_SUMMARY_MAX_CHARS: usize = 32 * 1024;
 
@@ -57,6 +59,7 @@ struct EvtxCsvManifest {
     incomplete_rows: u64,
     parser_names: Vec<String>,
     include_raw_rendered_json: bool,
+    filters: ArtifactExportFilters,
     payload_summary_max_chars: usize,
     limitations: Vec<&'static str>,
 }
@@ -82,9 +85,23 @@ impl NativeEvtxExportService {
         destination: &Path,
         options: &EvtxCsvExportOptions,
     ) -> Result<EvtxCsvExport> {
+        Self::export_normalized_csv_filtered(
+            case_path,
+            destination,
+            options,
+            &ArtifactExportFilters::default(),
+        )
+    }
+
+    pub fn export_normalized_csv_filtered(
+        case_path: &Path,
+        destination: &Path,
+        options: &EvtxCsvExportOptions,
+        filters: &ArtifactExportFilters,
+    ) -> Result<EvtxCsvExport> {
         kdft_case::case_info(case_path)
             .with_context(|| format!("preparing case {} for EVTX export", case_path.display()))?;
-        Self::export_normalized_csv_prepared(case_path, destination, options)
+        Self::export_normalized_csv_prepared_filtered(case_path, destination, options, filters)
     }
 
     /// Exports from a case whose schema has already been prepared by the
@@ -95,11 +112,26 @@ impl NativeEvtxExportService {
         destination: &Path,
         options: &EvtxCsvExportOptions,
     ) -> Result<EvtxCsvExport> {
-        let cancel = AtomicBool::new(false);
-        Self::export_normalized_csv_prepared_with_progress(
+        Self::export_normalized_csv_prepared_filtered(
             case_path,
             destination,
             options,
+            &ArtifactExportFilters::default(),
+        )
+    }
+
+    pub fn export_normalized_csv_prepared_filtered(
+        case_path: &Path,
+        destination: &Path,
+        options: &EvtxCsvExportOptions,
+        filters: &ArtifactExportFilters,
+    ) -> Result<EvtxCsvExport> {
+        let cancel = AtomicBool::new(false);
+        Self::export_normalized_csv_prepared_with_progress_filtered(
+            case_path,
+            destination,
+            options,
+            filters,
             &cancel,
             |_| {},
         )
@@ -112,6 +144,27 @@ impl NativeEvtxExportService {
         case_path: &Path,
         destination: &Path,
         options: &EvtxCsvExportOptions,
+        cancel: &AtomicBool,
+        on_progress: F,
+    ) -> Result<EvtxCsvExport>
+    where
+        F: FnMut(EvtxCsvExportProgress),
+    {
+        Self::export_normalized_csv_prepared_with_progress_filtered(
+            case_path,
+            destination,
+            options,
+            &ArtifactExportFilters::default(),
+            cancel,
+            on_progress,
+        )
+    }
+
+    pub fn export_normalized_csv_prepared_with_progress_filtered<F>(
+        case_path: &Path,
+        destination: &Path,
+        options: &EvtxCsvExportOptions,
+        filters: &ArtifactExportFilters,
         cancel: &AtomicBool,
         mut on_progress: F,
     ) -> Result<EvtxCsvExport>
@@ -140,6 +193,7 @@ impl NativeEvtxExportService {
         conn.pragma_update(None, "mmap_size", 0_i64)?;
         let tx = conn.transaction()?;
         let case_id = active_case_id(&tx)?;
+        let compiled_filters = CompiledArtifactExportFilters::new(filters)?;
 
         let export_sql = evtx_export_sql(
             options.include_raw_rendered_json,
@@ -170,9 +224,20 @@ impl NativeEvtxExportService {
             let logical_path: String = row.get(2)?;
             let display_name: String = row.get(3)?;
             let metadata_text: String = row.get(4)?;
-            let rendered_bytes: Option<Vec<u8>> = row.get(5)?;
+            let entry_kind: String = row.get(5)?;
+            let is_deleted = row.get::<_, i64>(6)? != 0;
+            let rendered_bytes: Option<Vec<u8>> = row.get(7)?;
             let metadata: Value = serde_json::from_str(&metadata_text)
                 .with_context(|| format!("decoding EVTX metadata for entry {entry_id}"))?;
+            if !compiled_filters.matches(
+                &display_name,
+                &logical_path,
+                &entry_kind,
+                is_deleted,
+                &metadata,
+            ) {
+                continue;
+            }
             let projected = project_row(
                 entry_id,
                 evidence_id,
@@ -214,6 +279,7 @@ impl NativeEvtxExportService {
             incomplete_rows,
             parser_names: parser_names.clone(),
             include_raw_rendered_json: options.include_raw_rendered_json,
+            filters: filters.clone(),
             payload_summary_max_chars: PAYLOAD_SUMMARY_MAX_CHARS,
             limitations: vec![
                 "Provider message-template expansion is not claimed unless supplied by an explicitly configured external adapter.",
@@ -269,6 +335,7 @@ fn evtx_export_sql(include_raw_rendered_json: bool, evidence_scoped: bool) -> St
     };
     format!(
         "SELECT fe.id, fe.evidence_id, fe.logical_path, fe.name, fe.metadata_json,
+                fe.entry_kind, fe.is_deleted,
                 {rendered_json_projection}
            FROM filesystem_entries fe
           WHERE fe.case_id = ?1

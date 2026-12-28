@@ -154,6 +154,8 @@ pub(crate) fn open_sesparse<R: Read + Seek>(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     fn make_sesparse_header(capacity: u64) -> Vec<u8> {

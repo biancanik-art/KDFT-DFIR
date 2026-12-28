@@ -106,6 +106,16 @@ impl NativeSearchService {
         query: &NativeSearchQuery,
         cancel: &AtomicBool,
     ) -> Result<NativeSearchResponse> {
+        Self::search_page_with_progress(query, cancel, |_, _| {})
+    }
+
+    /// Drives bounded engine scan batches until one result page is filled or
+    /// the search completes. Progress must not retain an unbounded history.
+    pub fn search_page_with_progress(
+        query: &NativeSearchQuery,
+        cancel: &AtomicBool,
+        mut progress: impl FnMut(usize, usize),
+    ) -> Result<NativeSearchResponse> {
         let trimmed = query.query.trim();
         if trimmed.is_empty() {
             bail!("Search query cannot be empty");
@@ -124,16 +134,28 @@ impl NativeSearchService {
             match_mode: Some(query.match_mode.into()),
         };
 
-        let page: DeepSearchPage = deep_search_page_with_cancel(
-            &query.case_path,
-            options,
-            query.cursor.clone(),
-            page_size,
-            &|| cancel.load(Ordering::Relaxed),
-        )?;
-
-        let has_more = page.next_cursor.is_some();
-        let results = page.results.into_iter().map(summarize_result).collect();
+        let mut results = Vec::new();
+        let mut cursor = query.cursor.clone();
+        let mut batches = 0_usize;
+        let next_cursor = loop {
+            let page: DeepSearchPage = deep_search_page_with_cancel(
+                &query.case_path,
+                options.clone(),
+                cursor,
+                page_size.saturating_sub(results.len()),
+                &|| cancel.load(Ordering::Relaxed),
+            )?;
+            results.extend(page.results.into_iter().map(summarize_result));
+            batches += 1;
+            progress(batches, results.len());
+            if page.complete || results.len() >= page_size {
+                break page.next_cursor;
+            }
+            cursor = Some(page.next_cursor.ok_or_else(|| {
+                anyhow::anyhow!("incomplete Deep Search batch did not provide a continuation")
+            })?);
+        };
+        let has_more = next_cursor.is_some();
 
         // Coverage is a property of the configured search phases, not of this
         // result page.  Recounting every filesystem row, content BLOB, and
@@ -144,7 +166,7 @@ impl NativeSearchService {
 
         Ok(NativeSearchResponse {
             results,
-            next_cursor: page.next_cursor,
+            next_cursor,
             has_more,
             coverage_statement: coverage,
         })
@@ -174,9 +196,9 @@ fn summarize_result(r: kdft_case::DeepSearchResult) -> DeepSearchResultSummary {
 
 fn search_coverage_statement(include_content: bool) -> &'static str {
     if include_content {
-        "Indexed filenames and logical paths, captured content heads when present (up to 64 KB per file), and parser-derived text segments. Unindexed raw-byte disk sectors are not searched."
+        "Indexed filenames, logical paths and decoded metadata values, captured content heads when present (up to 64 KB per file), and parser-derived text segments. Unindexed raw-byte disk sectors are not searched."
     } else {
-        "Indexed filenames and directory paths. Content search is disabled."
+        "Indexed filenames and directory paths, and decoded metadata values. Content search is disabled."
     }
 }
 
@@ -250,5 +272,85 @@ mod tests {
         let metadata_only = search_coverage_statement(false);
         assert!(metadata_only.contains("Indexed filenames and directory paths"));
         assert!(metadata_only.contains("Content search is disabled"));
+    }
+
+    #[test]
+    fn sparse_search_drives_empty_batches_reports_progress_and_cancels() -> Result<()> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let scratch = std::env::temp_dir().join(format!(
+            "kdft-search-progress-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&scratch)?;
+        let case_path = scratch.join("scratch.sqlite");
+        let source = scratch.join("synthetic.txt");
+        std::fs::write(&source, "synthetic evidence")?;
+        kdft_case::create_case(
+            &case_path,
+            kdft_case::CreateCaseOptions {
+                name: "Search regression".to_string(),
+                examiner_name: None,
+                case_number: None,
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )?;
+        let evidence_id = kdft_case::add_evidence(
+            &case_path,
+            kdft_case::AddEvidenceOptions {
+                path: source,
+                kind: kdft_case::EvidenceKind::Auto,
+                read_file_system_requested: false,
+                notes: None,
+            },
+        )?;
+        let mut conn = kdft_case::open_existing_case(&case_path)?;
+        let tx = conn.transaction()?;
+        for ordinal in 0..2200 {
+            tx.execute("INSERT INTO filesystem_entries(case_id, evidence_id, logical_path, name, entry_kind, metadata_json)
+                        VALUES(1, ?1, ?2, ?3, 'record', ?4)", rusqlite::params![
+                evidence_id, format!("/Synthetic/{ordinal:05}.record"), format!("Record {ordinal}"),
+                if ordinal == 2199 { r#"{"registry_key_path":"late-synthetic-match"}"# } else { "{}" }
+            ])?;
+        }
+        tx.commit()?;
+        let query = NativeSearchQuery {
+            case_path: case_path.clone(),
+            query: "late-synthetic-match".to_string(),
+            match_mode: NativeMatchMode::Contains,
+            evidence_id: Some(evidence_id),
+            include_content: false,
+            category: None,
+            file_types: None,
+            cursor: None,
+            page_size: 100,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut samples = Vec::new();
+        let page =
+            NativeSearchService::search_page_with_progress(&query, &cancel, |batches, matches| {
+                samples.push((batches, matches))
+            })?;
+        assert_eq!(page.results.len(), 1);
+        assert!(!page.has_more);
+        assert!(samples.len() >= 3);
+        assert_eq!(samples[0].1, 0);
+        assert!(!NativeSearchService::search_projection_ready(&case_path));
+        let error = NativeSearchService::search_page_with_progress(&query, &cancel, |_, _| {
+            cancel.store(true, Ordering::Relaxed)
+        })
+        .expect_err("search must stop after cancellation between empty batches");
+        assert!(error
+            .to_string()
+            .contains("Deep Search cancelled by examiner"));
+        drop(conn);
+        // Generated scratch case only; no examiner evidence is used by this test.
+        std::fs::remove_dir_all(scratch)?;
+        Ok(())
     }
 }

@@ -186,6 +186,8 @@ fn extract_parent_file_name(text: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use std::io::{Read, Seek, SeekFrom};
 
     use super::*;

@@ -328,7 +328,9 @@ mod tests {
 
     #[test]
     fn test_index_find() {
-        let mut testfs1 = crate::helpers::tests::testfs1();
+        let Some(mut testfs1) = crate::helpers::tests::testfs1() else {
+            return;
+        };
         let mut ntfs = Ntfs::new(&mut testfs1).unwrap();
         ntfs.read_upcase_table(&mut testfs1).unwrap();
         let root_dir = ntfs.root_directory(&mut testfs1).unwrap();
@@ -358,7 +360,9 @@ mod tests {
 
     #[test]
     fn test_index_iter() {
-        let mut testfs1 = crate::helpers::tests::testfs1();
+        let Some(mut testfs1) = crate::helpers::tests::testfs1() else {
+            return;
+        };
         let mut ntfs = Ntfs::new(&mut testfs1).unwrap();
         ntfs.read_upcase_table(&mut testfs1).unwrap();
         let root_dir = ntfs.root_directory(&mut testfs1).unwrap();

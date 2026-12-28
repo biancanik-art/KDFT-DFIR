@@ -7,14 +7,12 @@
 //! touching any evidence source.
 
 use crate::processing::{NativeProcessingService, ProcessorExecutionRecord};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use chrono::{SecondsFormat, Utc};
-use kdft_case::AtomicOutput;
-use rusqlite::{Connection, OpenFlags};
+use kdft_case::{open_existing_case_read_only, AtomicOutput};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 pub const PERFORMANCE_SUMMARY_SCHEMA: &str = "kdft.processing.performance-summary.v1";
 
@@ -111,15 +109,7 @@ impl NativePerformanceExportService {
         case_path: &Path,
         job_id: Option<i64>,
     ) -> Result<JobPerformanceSummary> {
-        if !case_path.exists() {
-            bail!("case does not exist: {}", case_path.display());
-        }
-        let conn = Connection::open_with_flags(
-            case_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .with_context(|| format!("opening case {} read-only", case_path.display()))?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        let conn = open_existing_case_read_only(case_path, 2_000)?;
 
         let (
             resolved_job_id,

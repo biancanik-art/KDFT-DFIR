@@ -5,15 +5,227 @@
 //! Provides SQL-backed, bounded pagination across categorized forensic entries
 //! without full-table vectors or silent truncation.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use kdft_case::{
-    active_case_id, list_entries_by_category_filtered, open_existing_case, read_case_generation,
-    CategoryCount, CategoryEntryCursor, CategoryEntryFilters,
+    active_case_id, list_entries_by_category_filtered, open_existing_case,
+    open_existing_case_read_only, read_case_generation, CategoryCount, CategoryEntryCursor,
+    CategoryEntryFilters,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+const ARTIFACT_TIME_FIELD_KEYS: &[&str] = &[
+    "artifact_time_utc",
+    "email_date",
+    "visit_time_utc",
+    "last_visit_time_utc",
+    "last_access_time_utc",
+    "first_used_utc",
+    "last_used_utc",
+    "date_added_utc",
+    "date_last_used_utc",
+    "start_time_utc",
+    "end_time_utc",
+    "date_created_utc",
+    "time_created_utc",
+    "time_last_used_utc",
+    "creation_utc",
+    "last_access_utc",
+    "last_accessed_utc",
+    "expires_utc",
+    "expiry_utc",
+    "last_modified_utc",
+    "created_utc",
+    "accessed_utc",
+    "modified_utc",
+    "mft_modified_utc",
+    "registry_key_last_write_utc",
+    "evtx_logged_utc",
+    "userassist_last_execution_utc",
+    "shimcache_file_last_modified_utc",
+];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactExportFilters {
+    pub category_main: String,
+    pub category_sub: Option<String>,
+    pub name_filter: Option<String>,
+    pub extension_filter: Option<String>,
+    pub entry_type_filter: Option<String>,
+    pub deleted_only: bool,
+    pub date_from_utc: Option<String>,
+    pub date_to_utc: Option<String>,
+}
+
+pub(crate) struct CompiledArtifactExportFilters<'a> {
+    filters: &'a ArtifactExportFilters,
+    name: String,
+    name_normalized: String,
+    extension: String,
+    entry_type: String,
+    from_micros: Option<i64>,
+    to_micros: Option<i64>,
+}
+
+impl<'a> CompiledArtifactExportFilters<'a> {
+    pub(crate) fn new(filters: &'a ArtifactExportFilters) -> Result<Self> {
+        let name = filters
+            .name_filter
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_lowercase();
+        let extension = filters
+            .extension_filter
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .trim_start_matches('.')
+            .to_lowercase();
+        let entry_type = filters
+            .entry_type_filter
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_lowercase();
+        let parse_bound = |label: &str, value: Option<&str>| -> Result<Option<i64>> {
+            let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+                return Ok(None);
+            };
+            forensic_timestamp_micros(value).map(Some).ok_or_else(|| {
+                anyhow::anyhow!("invalid {label} timestamp; use RFC3339/UTC date-time")
+            })
+        };
+        let from_micros = parse_bound("from", filters.date_from_utc.as_deref())?;
+        let to_micros = parse_bound("to", filters.date_to_utc.as_deref())?;
+        if from_micros
+            .zip(to_micros)
+            .is_some_and(|(from, to)| from > to)
+        {
+            bail!("artifact export from timestamp is later than to timestamp");
+        }
+        Ok(Self {
+            filters,
+            name_normalized: name.replace('\\', "/"),
+            name,
+            extension,
+            entry_type,
+            from_micros,
+            to_micros,
+        })
+    }
+
+    pub(crate) fn matches(
+        &self,
+        name: &str,
+        logical_path: &str,
+        entry_kind: &str,
+        is_deleted: bool,
+        metadata: &serde_json::Value,
+    ) -> bool {
+        let category_main = metadata
+            .get("category_main")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Uncategorized");
+        if !self.filters.category_main.trim().is_empty()
+            && category_main != self.filters.category_main.trim()
+        {
+            return false;
+        }
+        if let Some(expected) = self.filters.category_sub.as_deref().map(str::trim) {
+            let actual = metadata
+                .get("category_sub")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if actual != expected {
+                return false;
+            }
+        }
+        if self.filters.deleted_only && !is_deleted {
+            return false;
+        }
+        let lower_name = name.to_lowercase();
+        let lower_path = logical_path.to_lowercase();
+        if !self.name.is_empty()
+            && !lower_name.contains(&self.name)
+            && !lower_name.contains(&self.name_normalized)
+            && !lower_path.contains(&self.name)
+            && !lower_path
+                .replace('\\', "/")
+                .contains(&self.name_normalized)
+        {
+            return false;
+        }
+        if !self.extension.is_empty() {
+            let metadata_extension = metadata
+                .get("file_extension")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_lowercase();
+            if !metadata_extension.contains(&self.extension)
+                && !lower_name.contains(&format!(".{}", self.extension))
+            {
+                return false;
+            }
+        }
+        if !self.entry_type.is_empty() {
+            let artifact_kind = metadata
+                .get("artifact_kind")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_lowercase();
+            let category_detail = metadata
+                .get("category_detail")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_lowercase();
+            if !entry_kind.to_lowercase().contains(&self.entry_type)
+                && !artifact_kind.contains(&self.entry_type)
+                && !category_detail.contains(&self.entry_type)
+            {
+                return false;
+            }
+        }
+        if self.from_micros.is_some() || self.to_micros.is_some() {
+            let matches_time = ARTIFACT_TIME_FIELD_KEYS.iter().any(|key| {
+                let Some(raw) = metadata.get(*key).and_then(serde_json::Value::as_str) else {
+                    return false;
+                };
+                let Some(value) = forensic_timestamp_micros(raw) else {
+                    return false;
+                };
+                self.from_micros.is_none_or(|from| value >= from)
+                    && self.to_micros.is_none_or(|to| value <= to)
+            });
+            if !matches_time {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn forensic_timestamp_micros(raw: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|value| value.timestamp_micros())
+        .or_else(|| {
+            NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.f")
+                .ok()
+                .map(|value| value.and_utc().timestamp_micros())
+        })
+        .or_else(|| {
+            NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+                .ok()
+                .and_then(|value| value.and_hms_micro_opt(0, 0, 0, 0))
+                .map(|value| {
+                    DateTime::<Utc>::from_naive_utc_and_offset(value, Utc).timestamp_micros()
+                })
+        })
+}
 
 pub const DEFAULT_ARTIFACTS_PAGE_SIZE: usize = 100;
 pub const MAX_ARTIFACTS_PAGE_SIZE: usize = 1_000;
@@ -150,6 +362,16 @@ pub struct ArtifactRow {
     pub linux_action_result: Option<String>,
     #[serde(default)]
     pub linux_details_source: Option<String>,
+    #[serde(default)]
+    pub exec_time_utc: Option<String>,
+    #[serde(default)]
+    pub exec_target: Option<String>,
+    #[serde(default)]
+    pub exec_arguments: Option<String>,
+    #[serde(default)]
+    pub exec_context: Option<String>,
+    #[serde(default)]
+    pub exec_details_source: Option<String>,
     /// Indexed filesystem entry that owns the original evidence bytes for a
     /// parser-derived row.  This is intentionally separate from `id`: `id`
     /// identifies the decoded finding, while `source_entry_id` identifies the
@@ -206,7 +428,7 @@ fn verified_source_entries(
         return Ok(HashMap::new());
     }
 
-    let conn = open_existing_case(case_path)?;
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
     let case_id = active_case_id(&conn)?;
     let mut statement = conn.prepare(
         "SELECT evidence_id, logical_path, entry_kind, metadata_json
@@ -352,7 +574,7 @@ impl NativeArtifactService {
         evidence_id: Option<i64>,
         request_id: u64,
     ) -> Result<ArtifactCategoryTreeSnapshot> {
-        let mut conn = open_existing_case(case_path)?;
+        let mut conn = open_existing_case_read_only(case_path, 2_000)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let case_id = active_case_id(&tx)?;
         let case_generation = read_case_generation(&tx, Some(case_id))?;
@@ -497,309 +719,332 @@ impl NativeArtifactService {
         let verified_sources = verified_source_entries(&query.case_path, &source_candidate_ids)?;
 
         let has_more = page.entries.len() > limit || page.next_cursor.is_some();
-        let rows = page
-            .entries
-            .into_iter()
-            .take(limit)
-            .map(|e| {
-                let cat_main = e
-                    .metadata_json
-                    .get("category_main")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Uncategorized")
-                    .to_string();
-                let cat_sub = e
-                    .metadata_json
-                    .get("category_sub")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let artifact_kind = e
-                    .metadata_json
-                    .get("artifact_kind")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let processor = e
-                    .metadata_json
-                    .get("parser")
-                    .or_else(|| e.metadata_json.get("filesystem_parser"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let has_warnings = e
-                    .metadata_json
-                    .get("warnings")
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|a| !a.is_empty());
+        let rows =
+            page.entries
+                .into_iter()
+                .take(limit)
+                .map(|e| {
+                    let cat_main = e
+                        .metadata_json
+                        .get("category_main")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Uncategorized")
+                        .to_string();
+                    let cat_sub = e
+                        .metadata_json
+                        .get("category_sub")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let artifact_kind = e
+                        .metadata_json
+                        .get("artifact_kind")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let processor = e
+                        .metadata_json
+                        .get("parser")
+                        .or_else(|| e.metadata_json.get("filesystem_parser"))
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let has_warnings = e
+                        .metadata_json
+                        .get("warnings")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty());
 
-                let created_at = e
-                    .metadata_json
-                    .get("created_at")
-                    .or_else(|| e.metadata_json.get("ntfs_creation_time_utc"))
-                    .or_else(|| e.metadata_json.get("fat_created"))
-                    .or_else(|| e.metadata_json.get("file_created"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let modified_at = e
-                    .metadata_json
-                    .get("modified_at")
-                    .or_else(|| e.metadata_json.get("ntfs_modification_time_utc"))
-                    .or_else(|| e.metadata_json.get("fat_modified"))
-                    .or_else(|| e.metadata_json.get("file_modified"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
+                    let created_at = e
+                        .metadata_json
+                        .get("created_at")
+                        .or_else(|| e.metadata_json.get("ntfs_creation_time_utc"))
+                        .or_else(|| e.metadata_json.get("fat_created"))
+                        .or_else(|| e.metadata_json.get("file_created"))
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let modified_at = e
+                        .metadata_json
+                        .get("modified_at")
+                        .or_else(|| e.metadata_json.get("ntfs_modification_time_utc"))
+                        .or_else(|| e.metadata_json.get("fat_modified"))
+                        .or_else(|| e.metadata_json.get("file_modified"))
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
 
-                let key_path = e
-                    .metadata_json
-                    .get("registry_key_path")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let value_name = e
-                    .metadata_json
-                    .get("registry_value_name")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let value_type = e
-                    .metadata_json
-                    .get("registry_value_type")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let value_preview = e
-                    .metadata_json
-                    .get("registry_value_data")
-                    .or_else(|| e.metadata_json.get("registry_value_data_preview"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let key_last_written = e
-                    .metadata_json
-                    .get("registry_key_last_write_utc")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let registry_timestamp_utc = [
-                    "artifact_time_utc",
-                    "userassist_last_execution_utc",
-                    "shimcache_file_last_modified_utc",
-                    "registry_key_last_write_utc",
-                ]
-                .iter()
-                .find_map(|key| {
-                    e.metadata_json
-                        .get(*key)
+                    let key_path = e
+                        .metadata_json
+                        .get("registry_key_path")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let value_name = e
+                        .metadata_json
+                        .get("registry_value_name")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let value_type = e
+                        .metadata_json
+                        .get("registry_value_type")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let value_preview = e
+                        .metadata_json
+                        .get("registry_value_data")
+                        .or_else(|| e.metadata_json.get("registry_value_data_preview"))
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let key_last_written = e
+                        .metadata_json
+                        .get("registry_key_last_write_utc")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let registry_timestamp_utc = [
+                        "artifact_time_utc",
+                        "userassist_last_execution_utc",
+                        "shimcache_file_last_modified_utc",
+                        "registry_key_last_write_utc",
+                    ]
+                    .iter()
+                    .find_map(|key| {
+                        e.metadata_json
+                            .get(*key)
+                            .and_then(|value| value.as_str())
+                            .filter(|value| !value.trim().is_empty())
+                            .map(String::from)
+                    });
+                    let registry_source_hive = e
+                        .metadata_json
+                        .get("source_hive_name")
                         .and_then(|value| value.as_str())
                         .filter(|value| !value.trim().is_empty())
-                        .map(String::from)
-                });
-                let registry_source_hive = e
-                    .metadata_json
-                    .get("source_hive_name")
-                    .and_then(|value| value.as_str())
-                    .filter(|value| !value.trim().is_empty())
-                    .map(String::from);
-                let registry_decoded_summary =
-                    registry_decoded_summary(&e.metadata_json, value_preview.as_deref());
+                        .map(String::from);
+                    let registry_decoded_summary =
+                        registry_decoded_summary(&e.metadata_json, value_preview.as_deref());
 
-                let browser_url = e
-                    .metadata_json
-                    .get("url")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let visit_time_utc = e
-                    .metadata_json
-                    .get("visit_time_utc")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let visit_origin = e
-                    .metadata_json
-                    .get("visit_origin")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let visit_source_label = e
-                    .metadata_json
-                    .get("visit_source_label")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let browser_family = e
-                    .metadata_json
-                    .get("browser_family")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let browser_profile = e
-                    .metadata_json
-                    .get("browser_profile")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let originator_sync_guid_short = e
-                    .metadata_json
-                    .get("originator_sync_guid_short")
-                    .and_then(|v| v.as_str())
-                    .filter(|v| !v.trim().is_empty())
-                    .map(String::from);
-                let originator_sync_guid_full = e
-                    .metadata_json
-                    .get("originator_sync_guid_full")
-                    .and_then(|v| v.as_str())
-                    .filter(|v| !v.trim().is_empty())
-                    .map(String::from);
-                let originator_sync_guid_note = e
-                    .metadata_json
-                    .get("originator_sync_guid_note")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let cache_presence = e
-                    .metadata_json
-                    .get("cache_presence")
-                    .and_then(|value| value.as_str())
-                    .map(String::from);
-                let cache_device_origin = e
-                    .metadata_json
-                    .get("cache_device_origin")
-                    .and_then(|value| value.as_str())
-                    .map(String::from);
-                let cache_provenance_note = e
-                    .metadata_json
-                    .get("cache_provenance_note")
-                    .and_then(|value| value.as_str())
-                    .map(String::from);
-                let cache_created_utc = e
-                    .metadata_json
-                    .get("created_utc")
-                    .or_else(|| e.metadata_json.get("creation_utc"))
-                    .and_then(|value| value.as_str())
-                    .map(String::from);
-                let cache_http_status_code = e
-                    .metadata_json
-                    .get("http_status_code")
-                    .and_then(json_scalar_text);
-                let cache_entry_state = e
-                    .metadata_json
-                    .get("cache_entry_state")
-                    .and_then(|value| value.as_str())
-                    .map(String::from);
-                let cache_content_type = e
-                    .metadata_json
-                    .get("content_type")
-                    .and_then(|value| value.as_str())
-                    .map(String::from);
-                let cache_body_size_bytes = e
-                    .metadata_json
-                    .get("cache_body_size_bytes")
-                    .and_then(|value| value.as_u64());
-                let evtx_timestamp_utc = e
-                    .metadata_json
-                    .get("evtx_logged_utc")
-                    .and_then(|value| value.as_str())
-                    .map(String::from);
-                let evtx_event_id = e
-                    .metadata_json
-                    .get("evtx_event_id")
-                    .and_then(json_scalar_text);
-                let evtx_event_title = e
-                    .metadata_json
-                    .get("evtx_event_title")
-                    .and_then(|value| value.as_str())
-                    .map(String::from);
-                let evtx_level = e.metadata_json.get("evtx_level").and_then(json_scalar_text);
-                let evtx_provider = e
-                    .metadata_json
-                    .get("evtx_provider")
-                    .and_then(|value| value.as_str())
-                    .map(String::from);
-                let evtx_channel = e
-                    .metadata_json
-                    .get("evtx_channel")
-                    .and_then(|value| value.as_str())
-                    .map(String::from);
-                let evtx_computer = e
-                    .metadata_json
-                    .get("evtx_computer")
-                    .and_then(|value| value.as_str())
-                    .map(String::from);
-                let evtx_user = e
-                    .metadata_json
-                    .get("evtx_user")
-                    .or_else(|| e.metadata_json.get("evtx_user_sid"))
-                    .and_then(json_scalar_text);
-                let evtx_payload_preview = evtx_payload_preview(&e.metadata_json);
-                let (
-                    linux_time_display,
-                    linux_actor,
-                    linux_host_process,
-                    linux_action_result,
-                    linux_details_source,
-                ) = linux_artifact_row_projection(&e.metadata_json, &cat_main);
-                // A parser-emitted numeric reference is not byte provenance by
-                // itself.  Publish source actions only after the referenced
-                // entry is verified in this case and evidence source, then use
-                // the referenced row's path/volume instead of trusting copied
-                // metadata on the synthetic finding.
-                let source = candidate_source_entry_id(&e.metadata_json)
-                    .and_then(|source_id| {
-                        verified_sources.get(&source_id).map(|row| (source_id, row))
-                    })
-                    .filter(|(_, row)| row.evidence_id == e.evidence_id);
-                let source_entry_id = source.map(|(source_id, _)| source_id);
-                let source_logical_path = source.map(|(_, row)| row.logical_path.clone());
-                let source_volume_index = source.and_then(|(_, row)| row.volume_index);
+                    let browser_url = e
+                        .metadata_json
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let visit_time_utc = e
+                        .metadata_json
+                        .get("visit_time_utc")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let visit_origin = e
+                        .metadata_json
+                        .get("visit_origin")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let visit_source_label = e
+                        .metadata_json
+                        .get("visit_source_label")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let browser_family = e
+                        .metadata_json
+                        .get("browser_family")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let browser_profile = e
+                        .metadata_json
+                        .get("browser_profile")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let originator_sync_guid_short = e
+                        .metadata_json
+                        .get("originator_sync_guid_short")
+                        .and_then(|v| v.as_str())
+                        .filter(|v| !v.trim().is_empty())
+                        .map(String::from);
+                    let originator_sync_guid_full = e
+                        .metadata_json
+                        .get("originator_sync_guid_full")
+                        .and_then(|v| v.as_str())
+                        .filter(|v| !v.trim().is_empty())
+                        .map(String::from);
+                    let originator_sync_guid_note = e
+                        .metadata_json
+                        .get("originator_sync_guid_note")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let cache_presence = e
+                        .metadata_json
+                        .get("cache_presence")
+                        .and_then(|value| value.as_str())
+                        .map(String::from);
+                    let cache_device_origin = e
+                        .metadata_json
+                        .get("cache_device_origin")
+                        .and_then(|value| value.as_str())
+                        .map(String::from);
+                    let cache_provenance_note = e
+                        .metadata_json
+                        .get("cache_provenance_note")
+                        .and_then(|value| value.as_str())
+                        .map(String::from);
+                    let cache_created_utc = e
+                        .metadata_json
+                        .get("created_utc")
+                        .or_else(|| e.metadata_json.get("creation_utc"))
+                        .and_then(|value| value.as_str())
+                        .map(String::from);
+                    let cache_http_status_code = e
+                        .metadata_json
+                        .get("http_status_code")
+                        .and_then(json_scalar_text);
+                    let cache_entry_state = e
+                        .metadata_json
+                        .get("cache_entry_state")
+                        .and_then(|value| value.as_str())
+                        .map(String::from);
+                    let cache_content_type = e
+                        .metadata_json
+                        .get("content_type")
+                        .and_then(|value| value.as_str())
+                        .map(String::from);
+                    let cache_body_size_bytes = e
+                        .metadata_json
+                        .get("cache_body_size_bytes")
+                        .and_then(|value| value.as_u64());
+                    let evtx_timestamp_utc = e
+                        .metadata_json
+                        .get("evtx_logged_utc")
+                        .and_then(|value| value.as_str())
+                        .map(String::from);
+                    let evtx_event_id = e
+                        .metadata_json
+                        .get("evtx_event_id")
+                        .and_then(json_scalar_text);
+                    let evtx_event_title = e
+                        .metadata_json
+                        .get("evtx_event_title")
+                        .and_then(|value| value.as_str())
+                        .map(String::from);
+                    let evtx_level = e.metadata_json.get("evtx_level").and_then(json_scalar_text);
+                    let evtx_provider = e
+                        .metadata_json
+                        .get("evtx_provider")
+                        .and_then(|value| value.as_str())
+                        .map(String::from);
+                    let evtx_channel = e
+                        .metadata_json
+                        .get("evtx_channel")
+                        .and_then(|value| value.as_str())
+                        .map(String::from);
+                    let evtx_computer = e
+                        .metadata_json
+                        .get("evtx_computer")
+                        .and_then(|value| value.as_str())
+                        .map(String::from);
+                    let evtx_user = e
+                        .metadata_json
+                        .get("evtx_user")
+                        .or_else(|| e.metadata_json.get("evtx_user_sid"))
+                        .and_then(json_scalar_text);
+                    let evtx_payload_preview = evtx_payload_preview(&e.metadata_json);
+                    let (
+                        linux_time_display,
+                        linux_actor,
+                        linux_host_process,
+                        linux_action_result,
+                        linux_details_source,
+                    ) = linux_artifact_row_projection(&e.metadata_json, &cat_main);
+                    let (
+                        exec_time_utc,
+                        exec_target,
+                        exec_arguments,
+                        exec_context,
+                        exec_details_source,
+                    ) = execution_artifact_row_projection(
+                        &e.metadata_json,
+                        &cat_main,
+                        artifact_kind.as_deref(),
+                        registry_timestamp_utc.as_deref(),
+                        value_name.as_deref(),
+                        registry_decoded_summary
+                            .as_deref()
+                            .or(value_preview.as_deref()),
+                        key_path.as_deref(),
+                        registry_source_hive.as_deref(),
+                    );
+                    // A parser-emitted numeric reference is not byte provenance by
+                    // itself.  Publish source actions only after the referenced
+                    // entry is verified in this case and evidence source, then use
+                    // the referenced row's path/volume instead of trusting copied
+                    // metadata on the synthetic finding.
+                    let source = candidate_source_entry_id(&e.metadata_json)
+                        .and_then(|source_id| {
+                            verified_sources.get(&source_id).map(|row| (source_id, row))
+                        })
+                        .filter(|(_, row)| row.evidence_id == e.evidence_id);
+                    let source_entry_id = source.map(|(source_id, _)| source_id);
+                    let source_logical_path = source.map(|(_, row)| row.logical_path.clone());
+                    let source_volume_index = source.and_then(|(_, row)| row.volume_index);
 
-                ArtifactRow {
-                    id: e.id,
-                    evidence_id: e.evidence_id,
-                    display_name: e.name,
-                    logical_path: e.logical_path,
-                    entry_kind: e.entry_kind,
-                    size_bytes: e.size_bytes.map(|s| s.max(0) as u64),
-                    created_at,
-                    modified_at,
-                    category_main: cat_main,
-                    category_sub: cat_sub,
-                    is_deleted: e.is_deleted,
-                    artifact_kind,
-                    processor,
-                    has_warnings,
-                    key_path,
-                    value_name,
-                    value_type,
-                    value_preview,
-                    key_last_written,
-                    registry_timestamp_utc,
-                    registry_source_hive,
-                    registry_decoded_summary,
-                    browser_url,
-                    visit_time_utc,
-                    visit_origin,
-                    visit_source_label,
-                    browser_family,
-                    browser_profile,
-                    originator_sync_guid_short,
-                    originator_sync_guid_full,
-                    originator_sync_guid_note,
-                    cache_presence,
-                    cache_device_origin,
-                    cache_provenance_note,
-                    cache_created_utc,
-                    cache_http_status_code,
-                    cache_entry_state,
-                    cache_content_type,
-                    cache_body_size_bytes,
-                    evtx_timestamp_utc,
-                    evtx_event_id,
-                    evtx_event_title,
-                    evtx_level,
-                    evtx_provider,
-                    evtx_channel,
-                    evtx_computer,
-                    evtx_user,
-                    evtx_payload_preview,
-                    linux_time_display,
-                    linux_actor,
-                    linux_host_process,
-                    linux_action_result,
-                    linux_details_source,
-                    source_entry_id,
-                    source_logical_path,
-                    source_volume_index,
-                }
-            })
-            .collect();
+                    ArtifactRow {
+                        id: e.id,
+                        evidence_id: e.evidence_id,
+                        display_name: e.name,
+                        logical_path: e.logical_path,
+                        entry_kind: e.entry_kind,
+                        size_bytes: e.size_bytes.map(|s| s.max(0) as u64),
+                        created_at,
+                        modified_at,
+                        category_main: cat_main,
+                        category_sub: cat_sub,
+                        is_deleted: e.is_deleted,
+                        artifact_kind,
+                        processor,
+                        has_warnings,
+                        key_path,
+                        value_name,
+                        value_type,
+                        value_preview,
+                        key_last_written,
+                        registry_timestamp_utc,
+                        registry_source_hive,
+                        registry_decoded_summary,
+                        browser_url,
+                        visit_time_utc,
+                        visit_origin,
+                        visit_source_label,
+                        browser_family,
+                        browser_profile,
+                        originator_sync_guid_short,
+                        originator_sync_guid_full,
+                        originator_sync_guid_note,
+                        cache_presence,
+                        cache_device_origin,
+                        cache_provenance_note,
+                        cache_created_utc,
+                        cache_http_status_code,
+                        cache_entry_state,
+                        cache_content_type,
+                        cache_body_size_bytes,
+                        evtx_timestamp_utc,
+                        evtx_event_id,
+                        evtx_event_title,
+                        evtx_level,
+                        evtx_provider,
+                        evtx_channel,
+                        evtx_computer,
+                        evtx_user,
+                        evtx_payload_preview,
+                        linux_time_display,
+                        linux_actor,
+                        linux_host_process,
+                        linux_action_result,
+                        linux_details_source,
+                        exec_time_utc,
+                        exec_target,
+                        exec_arguments,
+                        exec_context,
+                        exec_details_source,
+                        source_entry_id,
+                        source_logical_path,
+                        source_volume_index,
+                    }
+                })
+                .collect();
 
         Ok(ArtifactPageSnapshot {
             request_id: query.request_id,
@@ -865,19 +1110,23 @@ fn linux_scalar(fields: &serde_json::Value, key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+type ArtifactRowProjection = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 fn linux_artifact_row_projection(
     metadata: &serde_json::Value,
     category_main: &str,
-) -> (
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-) {
+) -> ArtifactRowProjection {
     let is_linux = category_main == "Linux Artifacts"
         || metadata.get("linux_cloud_family").and_then(|v| v.as_str()) == Some("linux");
-    if !is_linux {
+    let is_aws = category_main == "AWS Cloud Artifacts"
+        || metadata.get("linux_cloud_family").and_then(|v| v.as_str()) == Some("aws");
+    if !is_linux && !is_aws {
         return (None, None, None, None, None);
     }
 
@@ -901,6 +1150,83 @@ fn linux_artifact_row_projection(
                 .map(|raw| bounded_display(&format!("{raw} (raw)"), 64))
         });
 
+    if is_aws {
+        let kind_label = match kind {
+            "aws_profile" => "AWS Profile",
+            "aws_cloudtrail_event" => "CloudTrail",
+            "aws_guardduty_finding" => "GuardDuty",
+            "aws_vpc_flow" => "VPC Flow",
+            other if !other.is_empty() => other,
+            _ => "AWS",
+        };
+        let identity = linux_field(fields, "profile")
+            .or_else(|| linux_field(fields, "identity_arn"))
+            .or_else(|| linux_field(fields, "identity_user_name"))
+            .or_else(|| linux_field(fields, "account_id"));
+        let actor = Some(match identity {
+            Some(id) => bounded_display(&format!("{kind_label} · {id}"), 120),
+            None => bounded_display(kind_label, 120),
+        });
+        let region = linux_field(fields, "aws_region").or_else(|| linux_field(fields, "region"));
+        let svc =
+            linux_field(fields, "event_source").or_else(|| linux_field(fields, "interface_id"));
+        let host_process = match (svc, region) {
+            (Some(s), Some(r)) => Some(bounded_display(&format!("{s} ({r})"), 120)),
+            (Some(s), None) => Some(bounded_display(s, 120)),
+            (None, Some(r)) => Some(bounded_display(r, 120)),
+            (None, None) => None,
+        };
+        let secrets_withheld = metadata
+            .get("sensitive_value_disclosure")
+            .and_then(|v| v.as_str())
+            == Some("withheld")
+            || metadata.get("secrets_withheld").and_then(|v| v.as_bool()) == Some(true);
+        let mut act = linux_field(fields, "event_name")
+            .or_else(|| linux_field(fields, "finding_type"))
+            .or_else(|| linux_field(fields, "action"))
+            .unwrap_or(kind_label)
+            .to_string();
+        if let Some(err) = linux_field(fields, "error_code") {
+            act.push_str(&format!(" [{err}]"));
+        } else if let Some(sev) = linux_scalar(fields, "severity") {
+            act.push_str(&format!(" [sev={sev}]"));
+        } else if secrets_withheld {
+            act.push_str(" [secrets withheld]");
+        }
+        let action_result = Some(bounded_display(&act, 120));
+
+        let mut det = Vec::new();
+        if let Some(ip) = linux_field(fields, "source_ip_address") {
+            det.push(format!("src={ip}"));
+        }
+        if let Some(title) = linux_field(fields, "title") {
+            det.push(bounded_display(title, 110));
+        }
+        if let (Some(sa), Some(da)) = (
+            linux_field(fields, "srcaddr"),
+            linux_field(fields, "dstaddr"),
+        ) {
+            let sp = linux_field(fields, "srcport").unwrap_or("?");
+            let dp = linux_field(fields, "dstport").unwrap_or("?");
+            det.push(format!("{sa}:{sp} -> {da}:{dp}"));
+        }
+        if let Some(src) = metadata
+            .get("source_path_exact")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            det.push(format!("({src})"));
+        }
+        let details_source = (!det.is_empty()).then(|| bounded_display(&det.join(" "), 200));
+        return (
+            time_display,
+            actor,
+            host_process,
+            action_result,
+            details_source,
+        );
+    }
+
     // Artifact / Actor: human-readable artifact label + username/uid/group/package.
     let kind_label = match kind {
         "linux_auth_event" => "Auth",
@@ -908,6 +1234,10 @@ fn linux_artifact_row_projection(
         "linux_syslog_event" => "Syslog",
         "linux_package_event" => "Package",
         "linux_shell_history" => "Shell",
+        "linux_service_unit" => "Service",
+        "linux_scheduled_task" => "Cron/Timer",
+        "linux_persistence_entry" => "Persistence",
+        "linux_container_record" => "Container",
         "linux_account" => "Account",
         "linux_group" => "Group",
         "linux_host" => "Host",
@@ -940,19 +1270,30 @@ fn linux_artifact_row_projection(
         ))
     };
 
-    // Host / Process: hostname + program[pid] or executable.
-    let process_part = match (
-        linux_field(fields, "program"),
-        linux_scalar(fields, "pid"),
-        linux_field(fields, "executable"),
+    // Host / Process: hostname + program[pid] / container(image) / executable.
+    let container_part = match (
+        linux_field(fields, "container_name"),
+        linux_field(fields, "image"),
     ) {
-        (Some(prog), Some(pid), _) => Some(format!("{prog}[{pid}]")),
-        (Some(prog), None, _) => Some(prog.to_string()),
-        (None, Some(pid), Some(exe)) => Some(format!("{exe}[{pid}]")),
-        (None, None, Some(exe)) => Some(exe.to_string()),
-        (None, Some(pid), None) => Some(format!("pid={pid}")),
-        _ => None,
+        (Some(cn), Some(img)) => Some(format!("{cn} ({img})")),
+        (Some(cn), None) => Some(cn.to_string()),
+        (None, Some(img)) => Some(img.to_string()),
+        (None, None) => None,
     };
+    let process_part = container_part.or_else(|| {
+        match (
+            linux_field(fields, "program"),
+            linux_scalar(fields, "pid"),
+            linux_field(fields, "executable"),
+        ) {
+            (Some(prog), Some(pid), _) => Some(format!("{prog}[{pid}]")),
+            (Some(prog), None, _) => Some(prog.to_string()),
+            (None, Some(pid), Some(exe)) => Some(format!("{exe}[{pid}]")),
+            (None, None, Some(exe)) => Some(exe.to_string()),
+            (None, Some(pid), None) => Some(format!("pid={pid}")),
+            _ => None,
+        }
+    });
     let host_process = match (linux_field(fields, "hostname"), process_part) {
         (Some(host), Some(proc_)) => Some(bounded_display(&format!("{host} / {proc_}"), 120)),
         (Some(host), None) => Some(bounded_display(host, 120)),
@@ -960,17 +1301,22 @@ fn linux_artifact_row_projection(
         (None, None) => None,
     };
 
-    // Action / Result: action + result/severity/package.
+    // Action / Result: action + schedule/result/severity/package.
     let mut action_parts = Vec::new();
     if let Some(action) = linux_field(fields, "action") {
         action_parts.push(action.to_string());
     } else if let Some(pkg) = linux_field(fields, "package") {
         action_parts.push(pkg.to_string());
     }
-    if let Some(result) = linux_field(fields, "result") {
+    if let Some(sched) = linux_field(fields, "schedule") {
+        action_parts.push(format!("[{sched}]"));
+    } else if let Some(result) = linux_field(fields, "result") {
         action_parts.push(format!("[{result}]"));
     } else if let Some(sev) = linux_field(fields, "severity") {
         action_parts.push(format!("[{sev}]"));
+    }
+    if metadata.get("secrets_withheld").and_then(|v| v.as_bool()) == Some(true) {
+        action_parts.push("[secrets withheld]".to_string());
     }
     let action_result =
         (!action_parts.is_empty()).then(|| bounded_display(&action_parts.join(" "), 120));
@@ -998,6 +1344,16 @@ fn linux_artifact_row_projection(
         if let Some(msg) = linux_field(fields, "message") {
             detail_parts.push(bounded_display(msg, 90));
         }
+    } else if let Some(locations) = linux_field(fields, "registry_locations") {
+        let insecure_suffix = if fields.get("insecure").and_then(|v| v.as_bool()) == Some(true) {
+            " [insecure]"
+        } else {
+            ""
+        };
+        detail_parts.push(bounded_display(
+            &format!("registries={locations}{insecure_suffix}"),
+            120,
+        ));
     } else if let Some(msg) = linux_field(fields, "message") {
         detail_parts.push(bounded_display(msg, 120));
     } else if let Some(home) = linux_field(fields, "home") {
@@ -1029,6 +1385,207 @@ fn linux_artifact_row_projection(
         action_result,
         details_source,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execution_artifact_row_projection(
+    metadata: &serde_json::Value,
+    category_main: &str,
+    artifact_kind: Option<&str>,
+    registry_time: Option<&str>,
+    registry_val_name: Option<&str>,
+    registry_summary: Option<&str>,
+    registry_key_path: Option<&str>,
+    registry_hive: Option<&str>,
+) -> ArtifactRowProjection {
+    let kind = artifact_kind.unwrap_or("");
+    let is_exec = category_main == "Program Execution"
+        || matches!(
+            kind,
+            "windows_prefetch_record"
+                | "windows_shell_link_record"
+                | "windows_jumplist_lnk_record"
+                | "windows_scheduled_task"
+        );
+    if !is_exec {
+        return (None, None, None, None, None);
+    }
+
+    let source_path = metadata
+        .get("source_logical_path_exact")
+        .or_else(|| metadata.get("source_path_exact"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match kind {
+        "windows_prefetch_record" => {
+            let pf = metadata.get("prefetch").unwrap_or(&serde_json::Value::Null);
+            let hdr = pf.get("header").unwrap_or(&serde_json::Value::Null);
+            let time = metadata
+                .get("artifact_time_utc")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    hdr.get("last_run_timestamps")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_str())
+                })
+                .map(|s| bounded_display(s, 64));
+            let exe = linux_field(hdr, "executable_name").map(|s| bounded_display(s, 120));
+            let hash_hex = linux_field(hdr, "hash_hex").unwrap_or("-");
+            let version = linux_scalar(hdr, "version").unwrap_or_else(|| "?".to_string());
+            let mam = if pf.get("is_mam_compressed").and_then(|v| v.as_bool()) == Some(true) {
+                ", MAM"
+            } else {
+                ""
+            };
+            let args = Some(format!("Hash {hash_hex} (v{version}{mam})"));
+            let run_count = linux_scalar(hdr, "run_count")
+                .map(|rc| format!("Run count: {rc}"))
+                .or_else(|| Some("Prefetch".to_string()));
+            let ref_files =
+                linux_scalar(pf, "total_referenced_files").unwrap_or_else(|| "0".to_string());
+            let vols = linux_scalar(pf, "total_volumes").unwrap_or_else(|| "0".to_string());
+            let details = match source_path {
+                Some(sp) => Some(bounded_display(
+                    &format!("{ref_files} files, {vols} vol ({sp})"),
+                    200,
+                )),
+                None => Some(format!("{ref_files} files, {vols} vol")),
+            };
+            (time, exe, args, run_count, details)
+        }
+        "windows_shell_link_record" => {
+            let lnk = metadata.get("lnk").unwrap_or(&serde_json::Value::Null);
+            project_lnk_fields(lnk, None, None, source_path)
+        }
+        "windows_jumplist_lnk_record" => {
+            let jl = metadata.get("jumplist").unwrap_or(&serde_json::Value::Null);
+            let emb = jl.get("embedded_lnk");
+            let lnk = jl.get("lnk").unwrap_or(&serde_json::Value::Null);
+            let source_name = metadata
+                .get("source_name_exact")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            project_lnk_fields(lnk, emb, Some(source_name), source_path)
+        }
+        "windows_scheduled_task" => {
+            let time = metadata
+                .get("artifact_time_utc")
+                .or_else(|| metadata.get("task_registration_date"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| bounded_display(s, 64));
+            let target = linux_field(metadata, "task_action_command")
+                .or_else(|| linux_field(metadata, "task_uri"))
+                .map(|s| bounded_display(s, 140));
+            let args =
+                linux_field(metadata, "task_action_arguments").map(|s| bounded_display(s, 140));
+            let mut ctx_parts = Vec::new();
+            if let Some(p) = linux_field(metadata, "task_principal") {
+                ctx_parts.push(p.to_string());
+            } else {
+                ctx_parts.push("Scheduled Task".to_string());
+            }
+            if linux_field(metadata, "task_hidden") == Some("true") {
+                ctx_parts.push("[hidden]".to_string());
+            }
+            if linux_field(metadata, "task_enabled") == Some("false") {
+                ctx_parts.push("[disabled]".to_string());
+            }
+            let context = Some(bounded_display(&ctx_parts.join(" "), 120));
+            let mut det_parts = Vec::new();
+            if let Some(uri) = linux_field(metadata, "task_uri") {
+                det_parts.push(format!("uri={}", bounded_display(uri, 100)));
+            }
+            if let Some(author) = linux_field(metadata, "task_author") {
+                det_parts.push(format!("author={}", bounded_display(author, 60)));
+            }
+            if let Some(sp) = source_path {
+                det_parts.push(format!("({sp})"));
+            }
+            let details =
+                (!det_parts.is_empty()).then(|| bounded_display(&det_parts.join(" "), 200));
+            (time, target, args, context, details)
+        }
+        _ => {
+            let time = registry_time.map(|s| bounded_display(s, 64));
+            let target = registry_val_name.map(|s| bounded_display(s, 140));
+            let args = registry_summary.map(|s| bounded_display(s, 140));
+            let context = (!kind.is_empty()).then(|| bounded_display(kind, 80));
+            let details = match (registry_key_path, registry_hive) {
+                (Some(k), Some(h)) => Some(bounded_display(&format!("{k} [{h}]"), 200)),
+                (Some(k), None) => Some(bounded_display(k, 200)),
+                _ => source_path.map(|sp| bounded_display(sp, 200)),
+            };
+            (time, target, args, context, details)
+        }
+    }
+}
+
+fn project_lnk_fields(
+    lnk: &serde_json::Value,
+    embedded_lnk: Option<&serde_json::Value>,
+    jumplist_source_name: Option<&str>,
+    source_path: Option<&str>,
+) -> ArtifactRowProjection {
+    let hdr = lnk.get("header").unwrap_or(&serde_json::Value::Null);
+    let link_info = lnk.get("link_info").unwrap_or(&serde_json::Value::Null);
+    let str_data = lnk.get("string_data").unwrap_or(&serde_json::Value::Null);
+    let tracker = lnk.get("tracker_data").unwrap_or(&serde_json::Value::Null);
+
+    let time = embedded_lnk
+        .and_then(|e| linux_field(e, "modified_utc").or_else(|| linux_field(e, "created_utc")))
+        .or_else(|| linux_field(hdr, "write_time"))
+        .or_else(|| linux_field(hdr, "access_time"))
+        .or_else(|| linux_field(hdr, "creation_time"))
+        .map(|s| bounded_display(s, 64));
+
+    let target = linux_field(lnk, "canonical_target_path")
+        .or_else(|| linux_field(link_info, "local_base_path"))
+        .or_else(|| linux_field(lnk, "environment_path"))
+        .or_else(|| linux_field(str_data, "relative_path"))
+        .map(|s| bounded_display(s, 140));
+
+    let args = linux_field(str_data, "command_line_arguments").map(|s| bounded_display(s, 140));
+
+    let context = if let Some(emb) = embedded_lnk {
+        let app_id = jumplist_source_name
+            .and_then(|n| n.split('.').next())
+            .filter(|s| !s.is_empty());
+        let label = linux_field(emb, "label").unwrap_or("stream");
+        match app_id {
+            Some(aid) => Some(bounded_display(&format!("AppID {aid} · {label}"), 120)),
+            None => Some(bounded_display(&format!("Jump List · {label}"), 120)),
+        }
+    } else if let Some(machine) = linux_field(tracker, "machine_id") {
+        Some(bounded_display(&format!("Machine: {machine}"), 120))
+    } else if let Some(serial) = link_info
+        .get("volume_info")
+        .and_then(|v| linux_field(v, "drive_serial_hex"))
+    {
+        Some(format!("Vol: {serial}"))
+    } else {
+        Some("Shell Link".to_string())
+    };
+
+    let mut det = Vec::new();
+    if let Some(wd) = linux_field(str_data, "working_dir") {
+        det.push(format!("cwd={}", bounded_display(wd, 80)));
+    }
+    if embedded_lnk.is_some() {
+        if let Some(machine) = linux_field(tracker, "machine_id") {
+            det.push(format!("host={}", bounded_display(machine, 48)));
+        }
+    }
+    if let Some(sp) = source_path {
+        det.push(format!("({sp})"));
+    }
+    let details = (!det.is_empty()).then(|| bounded_display(&det.join(" "), 200));
+
+    (time, target, args, context, details)
 }
 
 fn evtx_payload_preview(metadata: &serde_json::Value) -> Option<String> {
@@ -2055,6 +2612,213 @@ mod tests {
             Some("Oct 12 08:14:22 (raw)")
         );
         assert_eq!(syslog.source_entry_id, None);
+
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn linux_registries_row_projects_locations_into_details() {
+        let (path, conn) = fixture_case("linux-registries-projection");
+        let registries_meta = serde_json::json!({
+            "artifact_kind": "linux_container_record",
+            "linux_cloud_derived": true,
+            "linux_cloud_family": "linux",
+            "category_main": "Linux Artifacts",
+            "category_sub": "Containers",
+            "source_entry_id": 999_999,
+            "source_path_exact": "/etc/containers/registries.conf",
+            "artifact_time_utc": null,
+            "normalized_fields": {
+                "program": "containers",
+                "action": "container_registries_config",
+                "registry_locations": "mirror.example.invalid",
+                "insecure": true,
+                "source_log": "registries.conf",
+                "message": "Container artifact registries.conf (container_registries_config)"
+            }
+        });
+        conn.execute(
+            "INSERT INTO filesystem_entries(
+                 case_id, evidence_id, parent_id, logical_path, name, entry_kind, metadata_json
+             ) VALUES (
+                 1, 1, NULL, '/Parsed Artifacts/Linux/registries.record',
+                 'containers: registries.conf', 'record', ?1
+             )",
+            [registries_meta.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO audit_events(case_id, event_type, actor, object_type, object_id, details_json)
+             VALUES (1, 'populate', 'test', 'case', 1, '{}')",
+            [],
+        )
+        .unwrap();
+
+        let page = NativeArtifactService::query_artifacts_page_snapshot(&ArtifactPageQuery {
+            case_path: path.clone(),
+            evidence_id: Some(1),
+            request_id: 11,
+            category_main: "Linux Artifacts".to_string(),
+            category_sub: None,
+            name_filter: None,
+            extension_filter: None,
+            entry_type_filter: None,
+            deleted_only: false,
+            date_from_utc: None,
+            date_to_utc: None,
+            cursor: None,
+            limit: 100,
+        })
+        .unwrap();
+
+        assert_eq!(page.rows.len(), 1);
+        let row = &page.rows[0];
+        assert_eq!(row.linux_actor.as_deref(), Some("Container"));
+        assert!(row
+            .linux_details_source
+            .as_deref()
+            .is_some_and(|d| d.contains("mirror.example.invalid") && d.contains("[insecure]")));
+        // The unverified source_entry_id must stay withheld from row actions.
+        assert_eq!(row.source_entry_id, None);
+
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn windows_execution_and_aws_rows_project_readable_examiner_fields() {
+        let (path, conn) = fixture_case("exec-and-aws-projection");
+        let pf_meta = serde_json::json!({
+            "artifact_kind": "windows_prefetch_record",
+            "category_main": "Program Execution",
+            "category_sub": "Execution artifacts",
+            "artifact_time_utc": "2026-04-01T12:00:00Z",
+            "source_logical_path_exact": "/Windows/Prefetch/POWERSHELL.EXE-0123ABCD.pf",
+            "prefetch": {
+                "is_mam_compressed": true,
+                "total_referenced_files": 48,
+                "total_volumes": 1,
+                "header": {
+                    "version": 30,
+                    "executable_name": "POWERSHELL.EXE",
+                    "hash_hex": "0x0123ABCD",
+                    "run_count": 9
+                }
+            }
+        });
+        let lnk_meta = serde_json::json!({
+            "artifact_kind": "windows_shell_link_record",
+            "category_main": "Program Execution",
+            "category_sub": "Shortcuts and jump lists",
+            "source_logical_path_exact": "/Users/alice/AppData/Roaming/Microsoft/Windows/Recent/report.lnk",
+            "lnk": {
+                "canonical_target_path": "C:\\Users\\alice\\Documents\\report.docx",
+                "header": { "write_time": "2026-04-01T11:30:00Z" },
+                "string_data": {
+                    "command_line_arguments": "--readonly",
+                    "working_dir": "C:\\Users\\alice\\Documents"
+                },
+                "tracker_data": { "machine_id": "WIN-ALICE01" }
+            }
+        });
+        let aws_meta = serde_json::json!({
+            "artifact_kind": "aws_profile",
+            "linux_cloud_derived": true,
+            "linux_cloud_family": "aws",
+            "category_main": "AWS Cloud Artifacts",
+            "category_sub": "AWS Profiles",
+            "sensitive_value_disclosure": "withheld",
+            "source_path_exact": "/home/alice/.aws/credentials",
+            "normalized_fields": {
+                "profile": "prod-ir",
+                "region": "eu-west-1"
+            }
+        });
+        for (lp, nm, meta) in [
+            (
+                "/Windows Artifacts/1/prefetch/1.record",
+                "POWERSHELL.EXE",
+                pf_meta,
+            ),
+            ("/Windows Artifacts/2/lnk/1.record", "report.lnk", lnk_meta),
+            ("/Parsed Artifacts/AWS/3/1.record", "prod-ir", aws_meta),
+        ] {
+            conn.execute(
+                "INSERT INTO filesystem_entries(
+                     case_id, evidence_id, parent_id, logical_path, name, entry_kind, metadata_json
+                 ) VALUES (1, 1, NULL, ?1, ?2, 'record', ?3)",
+                rusqlite::params![lp, nm, meta.to_string()],
+            )
+            .unwrap();
+        }
+
+        let exec_page = NativeArtifactService::query_artifacts_page_snapshot(&ArtifactPageQuery {
+            case_path: path.clone(),
+            evidence_id: Some(1),
+            request_id: 10,
+            category_main: "Program Execution".to_string(),
+            category_sub: None,
+            name_filter: None,
+            extension_filter: None,
+            entry_type_filter: None,
+            deleted_only: false,
+            date_from_utc: None,
+            date_to_utc: None,
+            cursor: None,
+            limit: 100,
+        })
+        .unwrap();
+        assert_eq!(exec_page.rows.len(), 2);
+        let pf = exec_page
+            .rows
+            .iter()
+            .find(|r| r.artifact_kind.as_deref() == Some("windows_prefetch_record"))
+            .unwrap();
+        assert_eq!(pf.exec_target.as_deref(), Some("POWERSHELL.EXE"));
+        assert_eq!(pf.exec_context.as_deref(), Some("Run count: 9"));
+        assert!(pf
+            .exec_arguments
+            .as_deref()
+            .is_some_and(|a| a.contains("0x0123ABCD") && a.contains("MAM")));
+
+        let lnk = exec_page
+            .rows
+            .iter()
+            .find(|r| r.artifact_kind.as_deref() == Some("windows_shell_link_record"))
+            .unwrap();
+        assert_eq!(
+            lnk.exec_target.as_deref(),
+            Some("C:\\Users\\alice\\Documents\\report.docx")
+        );
+        assert_eq!(lnk.exec_arguments.as_deref(), Some("--readonly"));
+        assert_eq!(lnk.exec_context.as_deref(), Some("Machine: WIN-ALICE01"));
+
+        let aws_page = NativeArtifactService::query_artifacts_page_snapshot(&ArtifactPageQuery {
+            case_path: path.clone(),
+            evidence_id: Some(1),
+            request_id: 11,
+            category_main: "AWS Cloud Artifacts".to_string(),
+            category_sub: None,
+            name_filter: None,
+            extension_filter: None,
+            entry_type_filter: None,
+            deleted_only: false,
+            date_from_utc: None,
+            date_to_utc: None,
+            cursor: None,
+            limit: 100,
+        })
+        .unwrap();
+        assert_eq!(aws_page.rows.len(), 1);
+        assert_eq!(
+            aws_page.rows[0].linux_actor.as_deref(),
+            Some("AWS Profile · prod-ir")
+        );
+        assert!(aws_page.rows[0]
+            .linux_action_result
+            .as_deref()
+            .is_some_and(|a| a.contains("secrets withheld")));
 
         drop(conn);
         let _ = std::fs::remove_file(path);

@@ -1,5 +1,5 @@
 //! Fast, strictly read-only discovery and bounded candidate-manifest staging
-//! for collected Windows triage bundles produced by KAPE or Binalyze AIR.
+//! for collected Windows (KAPE/Binalyze AIR) and Linux/AWS triage bundles.
 //!
 //! Design invariants:
 //! - Strictly read-only: never modifies source files, never follows symlinks,
@@ -20,7 +20,7 @@ use super::{
     upsert_filesystem_entry, EvidenceForProcessing,
 };
 use anyhow::{bail, Context, Result};
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{named_params, params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -39,6 +39,7 @@ pub enum TriageBundleLayout {
     KapeTargetTree,
     KapeHostTargetTree,
     BinalyzeAirCase,
+    LinuxCollectedRoot,
     Unrecognized,
 }
 
@@ -48,6 +49,7 @@ impl TriageBundleLayout {
             Self::KapeTargetTree => "kape_target_tree",
             Self::KapeHostTargetTree => "kape_host_target_tree",
             Self::BinalyzeAirCase => "binalyze_air_case",
+            Self::LinuxCollectedRoot => "linux_collected_root",
             Self::Unrecognized => "unrecognized",
         }
     }
@@ -57,6 +59,7 @@ impl TriageBundleLayout {
             Self::KapeTargetTree => "KAPE target tree",
             Self::KapeHostTargetTree => "KAPE host-scoped target tree",
             Self::BinalyzeAirCase => "Binalyze AIR triage bundle",
+            Self::LinuxCollectedRoot => "Linux collected triage root",
             Self::Unrecognized => "Unrecognized folder (not a confirmed triage bundle)",
         }
     }
@@ -95,6 +98,8 @@ pub enum TriageParserFamily {
     JumpList,
     ScheduledTask,
     Srum,
+    LinuxSystem,
+    AwsCloud,
     Unsupported,
 }
 
@@ -111,6 +116,8 @@ impl TriageParserFamily {
             Self::JumpList => "jump_list",
             Self::ScheduledTask => "scheduled_task",
             Self::Srum => "srum",
+            Self::LinuxSystem => "linux_system",
+            Self::AwsCloud => "aws_cloud",
             Self::Unsupported => "unsupported",
         }
     }
@@ -214,6 +221,8 @@ struct StructuralSignals {
     binalyze_category_dirs: HashSet<String>,
     drive_windows_roots: HashSet<String>,
     host_prefix_before_drive: Option<String>,
+    linux_rootfs_roots: HashSet<String>,
+    host_prefix_before_linux_root: Option<String>,
     binalyze_host_from_json: Option<String>,
     kape_host_from_log: Option<String>,
 }
@@ -605,6 +614,44 @@ fn observe_directory_signals(rel_posix: &str, signals: &mut StructuralSignals) {
         }
     }
 
+    // Detect a Linux root filesystem layout: an `etc` segment whose child is
+    // a characteristic Linux configuration directory, optionally scoped under
+    // a host prefix (`<host>/etc/systemd/...`). Generic OS layout only — no
+    // collector-specific names.
+    for i in 0..lower_segments.len() {
+        if lower_segments[i] == "etc"
+            && i + 1 < lower_segments.len()
+            && matches!(
+                lower_segments[i + 1],
+                "systemd"
+                    | "cron.d"
+                    | "cron.hourly"
+                    | "cron.daily"
+                    | "cron.weekly"
+                    | "cron.monthly"
+                    | "ssh"
+                    | "docker"
+                    | "kubernetes"
+                    | "containers"
+                    | "profile.d"
+                    | "sudoers.d"
+                    | "rc.d"
+            )
+        {
+            let prefix = segments[..i].join("/");
+            signals.linux_rootfs_roots.insert(prefix);
+            if i == 1 && signals.host_prefix_before_linux_root.is_none() {
+                let candidate_host = segments[0];
+                if !matches!(
+                    lower_segments[0],
+                    "tout" | "targets" | "triage" | "evidence" | "artifacts" | "files" | "export"
+                ) {
+                    signals.host_prefix_before_linux_root = Some(candidate_host.to_string());
+                }
+            }
+        }
+    }
+
     // Detect Binalyze AIR category directory structures.
     if let Some(last) = lower_segments.last().copied() {
         if matches!(
@@ -895,6 +942,26 @@ fn classify_triage_path(rel_posix: &str, file_name: &str) -> Option<PathClassifi
         });
     }
 
+    // 9b. Linux / AWS collected artifacts, classified by the exact shared
+    // Linux/AWS source classifier so collected folders and full folder
+    // indexing can never disagree about what is a Linux/AWS source.
+    if let Some(is_aws) =
+        crate::linux_cloud_artifacts::classify_collected_source(&format!("/{rel_posix}"), file_name)
+    {
+        return Some(PathClassification::Candidate {
+            family: if is_aws {
+                TriageParserFamily::AwsCloud
+            } else {
+                TriageParserFamily::LinuxSystem
+            },
+            path_reason: if is_aws {
+                "path matches AWS cloud artifact source"
+            } else {
+                "path matches Linux system artifact source"
+            },
+        });
+    }
+
     // 10. Known collected triage artifacts that KDFT does not natively parse yet
     //     (recorded truthfully as unsupported rather than silently dropped).
     if matches!(
@@ -1007,9 +1074,9 @@ fn check_magic(family: TriageParserFamily, file_name: &str, header: &[u8]) -> Ma
         }
         TriageParserFamily::Lnk => {
             let valid = header.len() >= 20
-                && &header[..4] == &[0x4C, 0x00, 0x00, 0x00]
-                && &header[4..20]
-                    == &[
+                && header[..4] == [0x4C, 0x00, 0x00, 0x00]
+                && header[4..20]
+                    == [
                         0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00,
                         0x00, 0x00, 0x00, 0x46,
                     ];
@@ -1027,7 +1094,7 @@ fn check_magic(family: TriageParserFamily, file_name: &str, header: &[u8]) -> Ma
         }
         TriageParserFamily::JumpList => {
             let ole = header.len() >= 8
-                && &header[..8] == &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+                && header[..8] == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
             let custom = file_name
                 .to_ascii_lowercase()
                 .ends_with(".customdestinations-ms")
@@ -1049,7 +1116,7 @@ fn check_magic(family: TriageParserFamily, file_name: &str, header: &[u8]) -> Ma
             }
         }
         TriageParserFamily::Srum => {
-            if header.len() >= 8 && &header[4..8] == &[0xEF, 0xCD, 0xAB, 0x89] {
+            if header.len() >= 8 && header[4..8] == [0xEF, 0xCD, 0xAB, 0x89] {
                 MagicCheck {
                     verified: true,
                     note: "ESE database magic",
@@ -1064,8 +1131,8 @@ fn check_magic(family: TriageParserFamily, file_name: &str, header: &[u8]) -> Ma
         TriageParserFamily::BrowserDatabase => {
             let sqlite = header.len() >= 16 && &header[..16] == b"SQLite format 3\0";
             let wal = header.len() >= 4
-                && (&header[..4] == &[0x37, 0x7F, 0x06, 0x82]
-                    || &header[..4] == &[0x37, 0x7F, 0x06, 0x83]);
+                && (header[..4] == [0x37, 0x7F, 0x06, 0x82]
+                    || header[..4] == [0x37, 0x7F, 0x06, 0x83]);
             let json_like = matches!(file_name, "Bookmarks" | "Preferences" | "logins.json")
                 && header
                     .iter()
@@ -1091,8 +1158,8 @@ fn check_magic(family: TriageParserFamily, file_name: &str, header: &[u8]) -> Ma
         }
         TriageParserFamily::BrowserCache => {
             let index_magic = header.len() >= 4
-                && (&header[..4] == &[0xC3, 0xCA, 0x03, 0xC1]
-                    || &header[..4] == &[0xC3, 0xCA, 0x04, 0xC1]);
+                && (header[..4] == [0xC3, 0xCA, 0x03, 0xC1]
+                    || header[..4] == [0xC3, 0xCA, 0x04, 0xC1]);
             MagicCheck {
                 verified: index_magic,
                 note: if index_magic {
@@ -1119,6 +1186,33 @@ fn check_magic(family: TriageParserFamily, file_name: &str, header: &[u8]) -> Ma
                 MagicCheck {
                     verified: false,
                     note: "missing Scheduled Task XML header",
+                }
+            }
+        }
+        TriageParserFamily::LinuxSystem | TriageParserFamily::AwsCloud => {
+            // Text/JSON sources (plus gzip rotations and systemd journals)
+            // carry no single magic: verified when the bounded header has no
+            // NUL bytes or matches a known container magic. Binary login
+            // logs stay unverified candidates; the Linux parser records them
+            // as explicit unsupported diagnostics.
+            let gzip = header.len() >= 2 && header[0] == 0x1F && header[1] == 0x8B;
+            let journal = header.len() >= 8 && &header[..8] == b"LPKSHHRH";
+            let text_like = !header.contains(&0);
+            if gzip || journal || text_like {
+                MagicCheck {
+                    verified: true,
+                    note: if gzip {
+                        "gzip-compressed text artifact"
+                    } else if journal {
+                        "systemd journal header"
+                    } else {
+                        "text artifact header"
+                    },
+                }
+            } else {
+                MagicCheck {
+                    verified: false,
+                    note: "binary Linux artifact header (parser records unsupported diagnostic)",
                 }
             }
         }
@@ -1228,6 +1322,22 @@ fn finalize_detection(
         dirs.sort();
         positive_signals.push(format!("Triage category folders: {}", dirs.join(", ")));
     }
+    if !signals.linux_rootfs_roots.is_empty() {
+        let mut roots: Vec<_> = signals.linux_rootfs_roots.iter().cloned().collect();
+        roots.sort();
+        positive_signals.push(format!(
+            "Linux root filesystem layout(s): {}",
+            roots
+                .iter()
+                .map(|r| if r.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("{r}/")
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     if !verified_families.is_empty() {
         let mut fams: Vec<_> = verified_families.iter().map(|f| f.as_str()).collect();
         fams.sort_unstable();
@@ -1241,6 +1351,7 @@ fn finalize_detection(
     let has_kape_meta = !signals.kape_metadata_files.is_empty();
     let has_binalyze_meta = !signals.binalyze_metadata_files.is_empty();
     let has_drive_tree = !signals.drive_windows_roots.is_empty();
+    let has_linux_rootfs = !signals.linux_rootfs_roots.is_empty();
     let has_binalyze_dirs = signals.binalyze_category_dirs.len() >= 2;
     let verified_count = verified_families.len();
     let total_candidates = candidates
@@ -1249,7 +1360,7 @@ fn finalize_detection(
         .count();
 
     let (layout, confidence, rejection_reason) = if has_binalyze_meta
-        && (verified_count >= 1 || has_binalyze_dirs || has_drive_tree)
+        && (verified_count >= 1 || has_binalyze_dirs || has_drive_tree || has_linux_rootfs)
     {
         (
             TriageBundleLayout::BinalyzeAirCase,
@@ -1300,6 +1411,19 @@ fn finalize_detection(
             },
             None,
         )
+    } else if has_linux_rootfs && verified_count >= 1 && total_candidates >= 2 {
+        // A Linux rootfs layout with verified Linux/AWS artifacts is itself
+        // positive collected-triage structure, even without collector
+        // metadata files. A lone stray Linux file cannot confirm a bundle.
+        (
+            TriageBundleLayout::LinuxCollectedRoot,
+            if verified_count >= 2 || total_candidates >= 4 {
+                TriageDetectionConfidence::High
+            } else {
+                TriageDetectionConfidence::Medium
+            },
+            None,
+        )
     } else if has_kape_meta || has_binalyze_meta || has_drive_tree || has_binalyze_dirs {
         // Structural-only empty bundle: recognized structure, zero verified artifacts.
         let layout = if has_binalyze_meta || has_binalyze_dirs {
@@ -1324,7 +1448,7 @@ fn finalize_detection(
             TriageBundleLayout::Unrecognized,
             TriageDetectionConfidence::None,
             Some(
-                "folder has no positive KAPE or Binalyze triage bundle structure or verified Windows triage artifacts"
+                "folder has no positive KAPE or Binalyze triage bundle structure or verified triage artifacts"
                     .to_string(),
             ),
         )
@@ -1336,6 +1460,8 @@ fn finalize_detection(
         } else if let Some(host) = &signals.kape_host_from_log {
             (host.clone(), "kape_log_metadata".to_string())
         } else if let Some(host) = &signals.host_prefix_before_drive {
+            (host.clone(), "path_segment".to_string())
+        } else if let Some(host) = &signals.host_prefix_before_linux_root {
             (host.clone(), "path_segment".to_string())
         } else {
             let fallback = root
@@ -1417,6 +1543,7 @@ pub(crate) fn process_collected_triage_in_tx(
         "family_counts": manifest.family_counts,
         "truncated": manifest.truncated,
         "truncation_reason": manifest.truncation_reason,
+        "collected_triage_generation_job_id": job_id,
         "read_only": true,
     });
     insert_image_record(
@@ -1473,6 +1600,7 @@ pub(crate) fn process_collected_triage_in_tx(
                     "triage_provenance": candidate.provenance,
                     "triage_companion_transaction_logs": candidate.companion_logs,
                     "triage_duplicate_of": candidate.duplicate_of,
+                    "collected_triage_generation_job_id": job_id,
                     "read_only": true,
                 });
                 add_entry_category(&mut metadata, &logical_path, &name, "file");
@@ -1517,6 +1645,7 @@ pub(crate) fn process_collected_triage_in_tx(
                     "unsupported_or_skipped_reason": reason,
                     "triage_provenance": candidate.provenance,
                     "size_bytes": candidate.size_bytes,
+                    "collected_triage_generation_job_id": job_id,
                     "read_only": true,
                 });
                 insert_image_record(
@@ -1539,13 +1668,125 @@ pub(crate) fn process_collected_triage_in_tx(
         }
     }
 
+    retire_stale_collected_triage_rows(tx, case_id, evidence.id, job_id)?;
+
     Ok((indexed, partial, manifest))
 }
 
-/// Stamps collected-host and triage-bundle provenance onto every derived
-/// parser output row for `evidence_id` so EVTX, Registry, Prefetch, LNK/Jump
-/// List, Scheduled Task, SRUM, Browser, and Identity rows all preserve the
-/// collected host and bundle layout alongside original relative source paths.
+fn retire_stale_collected_triage_rows(
+    tx: &Connection,
+    case_id: i64,
+    evidence_id: i64,
+    job_id: i64,
+) -> Result<()> {
+    const SOURCE_ENTRY_EXPR: &str = "COALESCE(
+        json_extract(derived.metadata_json, '$.collected_triage_source_entry_id'),
+        json_extract(derived.metadata_json, '$.source_entry_id'),
+        json_extract(derived.metadata_json, '$.derived_from_entry_id'),
+        json_extract(derived.metadata_json, '$.windows_artifact_source_entry_id'),
+        json_extract(derived.metadata_json, '$.windows_registry_source_entry_id'),
+        json_extract(derived.metadata_json, '$.linux_cloud_source_entry_id'),
+        json_extract(derived.metadata_json, '$.evtx_source_entry_id'),
+        json_extract(derived.metadata_json, '$.registry_source_entry_id'),
+        json_extract(derived.metadata_json, '$.browser_source_entry_id')
+    )";
+    const REFERENCED_BY_BOOKMARKED_DERIVED: &str = "EXISTS (
+        SELECT 1
+          FROM filesystem_entries derived
+          JOIN bookmark_items ON bookmark_items.entry_id = derived.id
+         WHERE derived.case_id = filesystem_entries.case_id
+           AND derived.evidence_id = filesystem_entries.evidence_id
+           AND json_valid(derived.metadata_json) = 1
+           AND filesystem_entries.id = COALESCE(
+                json_extract(derived.metadata_json, '$.collected_triage_source_entry_id'),
+                json_extract(derived.metadata_json, '$.source_entry_id'),
+                json_extract(derived.metadata_json, '$.derived_from_entry_id'),
+                json_extract(derived.metadata_json, '$.windows_artifact_source_entry_id'),
+                json_extract(derived.metadata_json, '$.windows_registry_source_entry_id'),
+                json_extract(derived.metadata_json, '$.linux_cloud_source_entry_id'),
+                json_extract(derived.metadata_json, '$.evtx_source_entry_id'),
+                json_extract(derived.metadata_json, '$.registry_source_entry_id'),
+                json_extract(derived.metadata_json, '$.browser_source_entry_id')
+           )
+    )";
+    let stale_source = format!(
+        "EXISTS (
+            SELECT 1 FROM filesystem_entries source
+             WHERE source.case_id = derived.case_id
+               AND source.evidence_id = derived.evidence_id
+               AND source.id = {SOURCE_ENTRY_EXPR}
+               AND json_valid(source.metadata_json) = 1
+               AND json_extract(source.metadata_json, '$.artifact_kind') = 'collected_triage_candidate'
+               AND COALESCE(json_extract(source.metadata_json, '$.collected_triage_generation_job_id'), source.discovered_by_job_id, -1) <> :job_id
+        )"
+    );
+
+    tx.execute(
+        &format!(
+            "UPDATE filesystem_entries AS derived
+                SET metadata_json = json_set(
+                    metadata_json,
+                    '$.collected_triage_generation_stale', 1,
+                    '$.collected_triage_generation_stale_reason',
+                    'source candidate no longer belongs to the current collected-triage generation; retained because an examiner bookmark references this row')
+              WHERE derived.case_id = :case_id AND derived.evidence_id = :evidence_id
+                AND json_valid(derived.metadata_json) = 1
+                AND {stale_source}
+                AND EXISTS (SELECT 1 FROM bookmark_items WHERE bookmark_items.entry_id = derived.id)"
+        ),
+        named_params! {":case_id": case_id, ":evidence_id": evidence_id, ":job_id": job_id},
+    )?;
+    tx.execute(
+        &format!(
+            "DELETE FROM filesystem_entries AS derived
+              WHERE derived.case_id = :case_id AND derived.evidence_id = :evidence_id
+                AND json_valid(derived.metadata_json) = 1
+                AND {stale_source}
+                AND NOT EXISTS (SELECT 1 FROM bookmark_items WHERE bookmark_items.entry_id = derived.id)"
+        ),
+        named_params! {":case_id": case_id, ":evidence_id": evidence_id, ":job_id": job_id},
+    )?;
+
+    tx.execute(
+        &format!(
+            "UPDATE filesystem_entries
+            SET metadata_json = json_set(
+                metadata_json,
+                '$.collected_triage_generation_stale', 1,
+                '$.collected_triage_generation_stale_reason',
+                'row no longer belongs to the current collected-triage generation; retained because an examiner bookmark references this row')
+          WHERE case_id = ?1 AND evidence_id = ?2
+            AND json_valid(metadata_json) = 1
+            AND json_extract(metadata_json, '$.artifact_kind') IN (
+                'collected_triage_manifest', 'collected_triage_candidate', 'triage_unsupported_candidate')
+            AND COALESCE(json_extract(metadata_json, '$.collected_triage_generation_job_id'), discovered_by_job_id, -1) <> ?3
+            AND (
+                EXISTS (SELECT 1 FROM bookmark_items WHERE bookmark_items.entry_id = filesystem_entries.id)
+                OR {REFERENCED_BY_BOOKMARKED_DERIVED}
+            )"
+        ),
+        params![case_id, evidence_id, job_id],
+    )?;
+    tx.execute(
+        &format!(
+            "DELETE FROM filesystem_entries
+          WHERE case_id = ?1 AND evidence_id = ?2
+            AND json_valid(metadata_json) = 1
+            AND json_extract(metadata_json, '$.artifact_kind') IN (
+                'collected_triage_manifest', 'collected_triage_candidate', 'triage_unsupported_candidate')
+            AND COALESCE(json_extract(metadata_json, '$.collected_triage_generation_job_id'), discovered_by_job_id, -1) <> ?3
+            AND NOT EXISTS (SELECT 1 FROM bookmark_items WHERE bookmark_items.entry_id = filesystem_entries.id)
+            AND NOT {REFERENCED_BY_BOOKMARKED_DERIVED}"
+        ),
+        params![case_id, evidence_id, job_id],
+    )?;
+    Ok(())
+}
+
+/// Stamps collected-host and triage-bundle provenance only onto parser output
+/// rows whose persisted source-entry id resolves to a collected-triage
+/// candidate. A folder may previously have been processed in full-analysis
+/// mode, so evidence-id alone is not sufficient proof of triage provenance.
 pub fn stamp_collected_triage_provenance(
     case_path: &Path,
     evidence_id: i64,
@@ -1556,15 +1797,31 @@ pub fn stamp_collected_triage_provenance(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     let mut select = tx.prepare(
-        "SELECT id, metadata_json
-         FROM filesystem_entries
-         WHERE case_id = ?1 AND evidence_id = ?2
-           AND json_valid(metadata_json) = 1
-           AND json_extract(metadata_json, '$.collected_host') IS NULL",
+        "SELECT derived.id, derived.metadata_json, source.id
+           FROM filesystem_entries derived
+           JOIN filesystem_entries source
+             ON source.case_id = derived.case_id
+            AND source.evidence_id = derived.evidence_id
+            AND source.id = COALESCE(
+                json_extract(derived.metadata_json, '$.collected_triage_source_entry_id'),
+                json_extract(derived.metadata_json, '$.source_entry_id'),
+                json_extract(derived.metadata_json, '$.derived_from_entry_id'),
+                json_extract(derived.metadata_json, '$.windows_artifact_source_entry_id'),
+                json_extract(derived.metadata_json, '$.windows_registry_source_entry_id'),
+                json_extract(derived.metadata_json, '$.linux_cloud_source_entry_id'),
+                json_extract(derived.metadata_json, '$.evtx_source_entry_id'),
+                json_extract(derived.metadata_json, '$.registry_source_entry_id'),
+                json_extract(derived.metadata_json, '$.browser_source_entry_id')
+            )
+          WHERE derived.case_id = ?1 AND derived.evidence_id = ?2
+            AND json_valid(derived.metadata_json) = 1
+            AND json_valid(source.metadata_json) = 1
+            AND json_extract(source.metadata_json, '$.artifact_kind') = 'collected_triage_candidate'
+            AND json_extract(derived.metadata_json, '$.collected_host') IS NULL",
     )?;
-    let rows: Vec<(i64, String)> = select
+    let rows: Vec<(i64, String, i64)> = select
         .query_map(params![case_id, evidence_id], |row| {
-            Ok((row.get(0)?, row.get(1)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(select);
@@ -1572,7 +1829,7 @@ pub fn stamp_collected_triage_provenance(
     let mut update =
         tx.prepare("UPDATE filesystem_entries SET metadata_json = ?1 WHERE id = ?2")?;
     let mut stamped = 0_usize;
-    for (id, raw_json) in rows {
+    for (id, raw_json, source_entry_id) in rows {
         let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&raw_json) else {
             continue;
         };
@@ -1594,6 +1851,14 @@ pub fn stamp_collected_triage_provenance(
         obj.insert(
             "triage_bundle_confidence".to_string(),
             serde_json::Value::String(manifest.detection.confidence.as_str().to_string()),
+        );
+        obj.insert(
+            "collected_triage_derived".to_string(),
+            serde_json::Value::Bool(true),
+        );
+        obj.insert(
+            "collected_triage_source_entry_id".to_string(),
+            serde_json::Value::Number(source_entry_id.into()),
         );
         // Ensure a normalized local_relative_path is preserved from source_path_exact / source_artifact_path when absent.
         if !obj.contains_key("local_relative_path") {
@@ -2143,6 +2408,228 @@ mod tests {
         assert!(capped.entries_visited <= 51);
         assert!(capped.truncation_reason.is_some());
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn detects_generic_linux_collected_layouts_without_client_names() -> Result<()> {
+        // Layout 1: collector-metadata style root with a Linux rootfs tree.
+        let dir = temp_dir("linux-collected-meta");
+        write_rel(
+            &dir,
+            "acquisition.json",
+            br#"{"hostname":"synthetic-linux-01","acquisition":"synthetic"}"#,
+        );
+        write_rel(
+            &dir,
+            "etc/systemd/system/agent.service",
+            b"[Unit]\nDescription=Synthetic Agent\n[Service]\nExecStart=/usr/bin/agent\n",
+        );
+        write_rel(&dir, "etc/crontab", b"0 2 * * * root /usr/bin/backup\n");
+        write_rel(
+            &dir,
+            "etc/passwd",
+            b"alice:x:1000:1000:Alice:/home/alice:/bin/bash\n",
+        );
+        write_rel(
+            &dir,
+            "var/log/auth.log",
+            b"2026-04-01T12:00:00Z synth sshd[100]: Accepted publickey for alice from 203.0.113.9 port 22 ssh2\n",
+        );
+        write_rel(
+            &dir,
+            "home/alice/.bash_history",
+            b"#1785240000\nsystemctl status agent\n",
+        );
+        write_rel(
+            &dir,
+            "home/alice/.ssh/authorized_keys",
+            b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISynthetic alice@synthetic\n",
+        );
+        write_rel(
+            &dir,
+            "home/alice/.aws/credentials",
+            b"[default]\nregion=eu-west-1\n",
+        );
+        write_rel(
+            &dir,
+            "var/lib/docker/containers/0123456789abcdef/config.v2.json",
+            br#"{"ID":"0123456789abcdef","Name":"/agent","Config":{"Image":"agent:1"}}"#,
+        );
+        write_rel(
+            &dir,
+            "var/log/notes.txt",
+            b"unrelated noise must not be selected",
+        );
+
+        let manifest = inspect_collected_triage_bundle(&dir, TriageDiscoveryBounds::default())?;
+        assert!(manifest.detection.is_confirmed(), "{manifest:?}");
+        assert_eq!(manifest.detection.collected_host, "synthetic-linux-01");
+        let families: Vec<&str> = manifest
+            .candidates
+            .iter()
+            .filter(|c| c.status == TriageCandidateStatus::Selected)
+            .map(|c| c.parser_family.as_str())
+            .collect();
+        assert!(families.contains(&"linux_system"), "{families:?}");
+        assert!(families.contains(&"aws_cloud"), "{families:?}");
+        assert!(
+            manifest.selected_count >= 7,
+            "linux candidates must be selected: {}",
+            manifest.selected_count
+        );
+        assert!(
+            !manifest
+                .candidates
+                .iter()
+                .any(|c| c.relative_source_path.contains("notes.txt")),
+            "noise files must not become candidates"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // Layout 2: host-prefixed Linux rootfs with no collector metadata.
+        let dir = temp_dir("linux-collected-host");
+        write_rel(&dir, "synthetic-host/etc/hostname", b"synthetic-host\n");
+        write_rel(
+            &dir,
+            "synthetic-host/etc/systemd/system/agent.timer",
+            b"[Timer]\nOnCalendar=daily\n",
+        );
+        write_rel(
+            &dir,
+            "synthetic-host/etc/ld.so.preload",
+            b"/tmp/synthetic.so\n",
+        );
+        write_rel(
+            &dir,
+            "synthetic-host/var/log/syslog",
+            b"2026-04-01T12:00:00Z synthetic-host kernel: synthetic boot\n",
+        );
+        let manifest = inspect_collected_triage_bundle(&dir, TriageDiscoveryBounds::default())?;
+        assert!(manifest.detection.is_confirmed(), "{manifest:?}");
+        assert_eq!(
+            manifest.detection.layout,
+            TriageBundleLayout::LinuxCollectedRoot
+        );
+        assert_eq!(manifest.detection.collected_host, "synthetic-host");
+        assert!(manifest.selected_count >= 3);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn provenance_stamping_never_relabels_unrelated_folder_analysis_rows() -> Result<()> {
+        let dir = temp_dir("scoped-provenance");
+        write_rel(&dir, "etc/hostname", b"synthetic-host\n");
+        let case_path = dir.join("scoped-provenance.kdft");
+        create_case(
+            &case_path,
+            CreateCaseOptions {
+                name: "Scoped Provenance".to_string(),
+                examiner_name: None,
+                case_number: None,
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )?;
+        let evidence_id = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: dir.clone(),
+                kind: EvidenceKind::Folder,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )?;
+        let conn = crate::open_existing_case(&case_path)?;
+        let case_id = crate::active_case_id(&conn)?;
+        let insert = |path: &str, name: &str, metadata: serde_json::Value| -> Result<i64> {
+            conn.execute(
+                "INSERT INTO filesystem_entries(
+                     case_id, evidence_id, logical_path, name, entry_kind, metadata_json
+                 ) VALUES (?1, ?2, ?3, ?4, 'record', ?5)",
+                params![case_id, evidence_id, path, name, metadata.to_string()],
+            )?;
+            Ok(conn.last_insert_rowid())
+        };
+        let candidate_id = insert(
+            "/etc/hostname",
+            "hostname",
+            serde_json::json!({"artifact_kind":"collected_triage_candidate"}),
+        )?;
+        let ordinary_source_id = insert(
+            "/var/log/ordinary.log",
+            "ordinary.log",
+            serde_json::json!({"artifact_kind":"filesystem_entry"}),
+        )?;
+        let triage_derived_id = insert(
+            "/Parsed Artifacts/Linux/triage.record",
+            "triage.record",
+            serde_json::json!({
+                "artifact_kind":"linux_auth_event",
+                "source_entry_id": candidate_id
+            }),
+        )?;
+        let ordinary_derived_id = insert(
+            "/Parsed Artifacts/Linux/ordinary.record",
+            "ordinary.record",
+            serde_json::json!({
+                "artifact_kind":"linux_auth_event",
+                "source_entry_id": ordinary_source_id
+            }),
+        )?;
+        drop(conn);
+
+        let manifest = TriageCandidateManifest {
+            root_path: dir.to_string_lossy().into_owned(),
+            detection: TriageBundleDetection {
+                layout: TriageBundleLayout::LinuxCollectedRoot,
+                confidence: TriageDetectionConfidence::High,
+                collected_host: "synthetic-host".to_string(),
+                collected_host_source: "hostname_file".to_string(),
+                positive_signals: vec!["synthetic".to_string()],
+                rejection_reason: None,
+            },
+            bounds: TriageDiscoveryBounds::default(),
+            entries_visited: 1,
+            directories_visited: 1,
+            magic_probes_performed: 0,
+            magic_bytes_read_total: 0,
+            truncated: false,
+            truncation_reason: None,
+            duplicate_candidate_count: 0,
+            selected_count: 1,
+            unsupported_count: 0,
+            skipped_count: 0,
+            family_counts: BTreeMap::new(),
+            candidates: Vec::new(),
+        };
+        assert_eq!(
+            stamp_collected_triage_provenance(&case_path, evidence_id, &manifest)?,
+            1
+        );
+
+        let conn = crate::open_existing_case(&case_path)?;
+        let metadata = |entry_id: i64| -> Result<serde_json::Value> {
+            let raw: String = conn.query_row(
+                "SELECT metadata_json FROM filesystem_entries WHERE id = ?1",
+                [entry_id],
+                |row| row.get(0),
+            )?;
+            Ok(serde_json::from_str(&raw)?)
+        };
+        let triage = metadata(triage_derived_id)?;
+        assert_eq!(triage["collected_host"], "synthetic-host");
+        assert_eq!(triage["collected_triage_derived"], true);
+        assert_eq!(triage["collected_triage_source_entry_id"], candidate_id);
+        let unrelated = metadata(ordinary_derived_id)?;
+        assert!(unrelated.get("collected_host").is_none());
+        assert!(unrelated.get("collected_triage_derived").is_none());
+        drop(conn);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

@@ -1,1702 +1,67 @@
 #![forbid(unsafe_code)]
 
-use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand};
-use kdft_case::corpus::validate_corpus_manifest;
-use kdft_case::progress::{
-    with_job_progress, EtaStatus, JobProgressSnapshot, JobProgressState, JobProgressTracker,
-    ProgressObserver, RateStatus,
-};
-use kdft_case::{
-    add_bookmark_item, add_evidence, analyze_signatures, case_info, create_bookmark,
-    create_bookmark_folder, create_case, deep_search_page, filesystem_entry_count, global_options,
-    import_browser_history, import_browser_history_for_family, list_bookmark_folders,
-    list_bookmark_items, list_bookmarks, list_evidence, list_installed_resources, remove_bookmark,
-    remove_bookmark_item, report_data, update_global_options, AddEvidenceOptions,
-    AnalyzeSignaturesOptions, BookmarkType, BrowserDatabaseDetected, CreateBookmarkItemOptions,
-    CreateBookmarkOptions, CreateCaseOptions, DeepSearchCursor, DeepSearchOptions,
-    DeepSearchResult, EvidenceKind, GlobalOptionPathUpdate, ImportBrowserHistoryOptions,
-    UpdateGlobalOptions,
-};
-use kdft_desktop_core::processing::{VolumeInclusion, VolumeRole};
-use kdft_desktop_core::{
-    NativeCollectedTriageExportService, NativePerformanceExportService, NativeProcessingService,
-    ProcessingPreset, ProcessorGroupSelection,
-};
-use serde::Serialize;
-use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+//! Thin entry point for `kdft`: parses arguments, dispatches to modular
+//! commands, and maps terminal outcomes to documented exit codes.
 
-#[derive(Debug, Parser)]
-#[command(name = "kdft", version)]
-#[command(about = "KDFT-DFIR command-line interface")]
-struct Cli {
-    #[command(subcommand)]
-    command: Command,
-}
+mod cli;
+mod commands;
+mod output;
+mod performance;
 
-#[derive(Debug, Subcommand)]
-enum Command {
-    Case {
-        #[command(subcommand)]
-        command: CaseCommand,
-    },
-    Evidence {
-        #[command(subcommand)]
-        command: EvidenceCommand,
-    },
-    Bookmark {
-        #[command(subcommand)]
-        command: BookmarkCommand,
-    },
-    Options {
-        #[command(subcommand)]
-        command: OptionsCommand,
-    },
-    Resources {
-        #[command(subcommand)]
-        command: ResourcesCommand,
-    },
-    Report {
-        #[command(subcommand)]
-        command: ReportCommand,
-    },
-    Search {
-        #[command(subcommand)]
-        command: SearchCommand,
-    },
-    History {
-        #[command(subcommand)]
-        command: HistoryCommand,
-    },
-    Corpus {
-        #[command(subcommand)]
-        command: CorpusCommand,
-    },
-}
+use crate::cli::Cli;
+use crate::output::exit_codes::classify_error;
+use crate::output::format::{bound_diagnostic_text, MAX_ERROR_CHARS};
+use clap::Parser;
+use std::process::ExitCode;
 
-#[derive(Debug, Subcommand)]
-enum CorpusCommand {
-    Validate(ValidateCorpusArgs),
-}
-
-#[derive(Debug, Args)]
-struct ValidateCorpusArgs {
-    #[arg(long)]
-    manifest: PathBuf,
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, Subcommand)]
-enum CaseCommand {
-    Create(Box<CreateCaseArgs>),
-    Info(CasePathArgs),
-}
-
-#[derive(Debug, Args)]
-struct CreateCaseArgs {
-    #[arg(long)]
-    case: PathBuf,
-    #[arg(long)]
-    name: String,
-    #[arg(long)]
-    examiner: Option<String>,
-    #[arg(long)]
-    case_number: Option<String>,
-    #[arg(long)]
-    case_type: Option<String>,
-    #[arg(long)]
-    description: Option<String>,
-    #[arg(long)]
-    default_export_folder: Option<PathBuf>,
-    #[arg(long)]
-    temporary_folder: Option<PathBuf>,
-    #[arg(long)]
-    index_folder: Option<PathBuf>,
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, Args)]
-struct CasePathArgs {
-    #[arg(long)]
-    case: PathBuf,
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, Subcommand)]
-enum EvidenceCommand {
-    Add(AddEvidenceArgs),
-    Process(ProcessEvidenceArgs),
-    SignatureAnalysis(SignatureAnalysisArgs),
-    List(CasePathArgs),
-    /// List discovered physical partitions, LVM2 PV containers, and LVM logical
-    /// volumes for attached evidence (strictly read-only).
-    Volumes(EvidenceVolumesArgs),
-    /// Inspect or export persisted per-stage processing performance metrics in JSON/CSV (strictly read-only).
-    PerfSummary(EvidencePerfSummaryArgs),
-}
-
-#[derive(Debug, Args)]
-struct EvidencePerfSummaryArgs {
-    #[arg(long)]
-    case: PathBuf,
-    /// Optional job ID; defaults to the most recent job in the case.
-    #[arg(long)]
-    job_id: Option<i64>,
-    #[arg(long)]
-    export_json: Option<PathBuf>,
-    #[arg(long)]
-    export_csv: Option<PathBuf>,
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, Args)]
-struct EvidenceVolumesArgs {
-    #[arg(long)]
-    case: PathBuf,
-    #[arg(long)]
-    evidence_id: i64,
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, Args)]
-struct AddEvidenceArgs {
-    #[arg(long)]
-    case: PathBuf,
-    #[arg(long)]
-    path: PathBuf,
-    #[arg(long, default_value = "auto")]
-    kind: String,
-    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-    read_file_system: Option<bool>,
-    #[arg(long = "no-read-file-system", conflicts_with = "read_file_system")]
-    no_read_file_system: bool,
-    #[arg(long)]
-    notes: Option<String>,
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, Args)]
-struct ProcessEvidenceArgs {
-    #[arg(long)]
-    case: PathBuf,
-    #[arg(long)]
-    evidence_id: i64,
-    /// Maximum entries to index; 0 (the default) means unlimited - the whole
-    /// selected evidence is processed.
-    #[arg(long, default_value_t = 0)]
-    max_entries: usize,
-    /// Shared processing preset. IR triage skips high-cost mail, document,
-    /// archive, and content-head passes while keeping the high-value Windows
-    /// and browser processors.
-    #[arg(long, value_enum, default_value_t = CliProcessingPreset::FullForensic)]
-    preset: CliProcessingPreset,
-    /// Explicit processor groups for a custom run. Repeat the option or use a
-    /// comma-separated list. Filesystem and deleted-record metadata remain on.
-    #[arg(
-        long,
-        value_enum,
-        value_delimiter = ',',
-        conflicts_with = "metadata_only"
-    )]
-    processors: Vec<CliProcessorGroup>,
-    /// Skip every per-file content read (fast metadata-only index). Content
-    /// search stays unavailable for this evidence until re-processed.
-    #[arg(long)]
-    metadata_only: bool,
-    /// Skip parsing .eml / RFC-822 messages into email metadata.
-    #[arg(long)]
-    skip_emails: bool,
-    /// Materialize every allocated Registry key/value in addition to targeted
-    /// decoded artifacts. This can be substantially slower and larger.
-    #[arg(long, conflicts_with = "metadata_only")]
-    registry_full_tree: bool,
-    /// Optional output directory for parser-specific Collected Triage CSV exports.
-    /// Files are written read-only from persisted case rows without altering evidence.
-    #[arg(long)]
-    export_csv_dir: Option<PathBuf>,
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, Clone, Copy, Default, clap::ValueEnum)]
-enum CliProcessingPreset {
-    #[default]
-    FullForensic,
-    IrTriage,
-    CollectedTriage,
-    FilesystemMetadataOnly,
-}
-
-impl From<CliProcessingPreset> for ProcessingPreset {
-    fn from(value: CliProcessingPreset) -> Self {
-        match value {
-            CliProcessingPreset::FullForensic => ProcessingPreset::FullForensicAnalysis,
-            CliProcessingPreset::IrTriage => ProcessingPreset::IncidentResponseTriage,
-            CliProcessingPreset::CollectedTriage => ProcessingPreset::CollectedTriage,
-            CliProcessingPreset::FilesystemMetadataOnly => ProcessingPreset::FilesystemMetadataOnly,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
-enum CliProcessorGroup {
-    Registry,
-    RegistryFullTree,
-    EventLogs,
-    Browsers,
-    Email,
-    LnkJumpLists,
-    Prefetch,
-    ScheduledTasks,
-    Srum,
-    Identities,
-    Linux,
-    AwsCloud,
-    Archives,
-    Documents,
-    ContentCapture,
-}
-
-#[derive(Debug, Args)]
-struct SignatureAnalysisArgs {
-    #[arg(long)]
-    case: PathBuf,
-    #[arg(long)]
-    evidence_id: Option<i64>,
-    /// Maximum entries to analyze; 0 (the default) means unlimited.
-    #[arg(long, default_value_t = 0)]
-    max_entries: usize,
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, Subcommand)]
-enum BookmarkCommand {
-    FolderCreate(CreateBookmarkFolderArgs),
-    FolderList(CasePathArgs),
-    Create(CreateBookmarkArgs),
-    List(CasePathArgs),
-    ItemAdd(AddBookmarkItemArgs),
-    ItemList(ListBookmarkItemsArgs),
-    Remove(RemoveBookmarkArgs),
-    ItemRemove(RemoveBookmarkItemArgs),
-}
-
-#[derive(Debug, Subcommand)]
-enum OptionsCommand {
-    Get(CasePathArgs),
-    Set(SetGlobalOptionsArgs),
-}
-
-#[derive(Debug, Args)]
-struct SetGlobalOptionsArgs {
-    #[arg(long)]
-    case: PathBuf,
-    #[arg(long)]
-    config_root: Option<PathBuf>,
-    #[arg(long)]
-    clear_config_root: bool,
-    #[arg(long)]
-    evidence_library_root: Option<PathBuf>,
-    #[arg(long)]
-    clear_evidence_library_root: bool,
-    #[arg(long)]
-    default_storage_root: Option<PathBuf>,
-    #[arg(long)]
-    clear_default_storage_root: bool,
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, Subcommand)]
-enum ResourcesCommand {
-    List(CasePathArgs),
-}
-
-#[derive(Debug, Subcommand)]
-enum ReportCommand {
-    /// Fast report summary. Directory trees are only built on export, so
-    /// `directory_trees` is always empty here.
-    Preview(CasePathArgs),
-    Export(ExportReportArgs),
-}
-
-#[derive(Debug, Subcommand)]
-enum SearchCommand {
-    Deep(DeepSearchArgs),
-}
-
-#[derive(Debug, Subcommand)]
-enum HistoryCommand {
-    Import(ImportHistoryArgs),
-}
-
-#[derive(Debug, Args)]
-struct DeepSearchArgs {
-    #[arg(long)]
-    case: PathBuf,
-    #[arg(long)]
-    query: String,
-    #[arg(long)]
-    evidence_id: Option<i64>,
-    #[arg(long, default_value_t = true)]
-    include_content: bool,
-    /// Maximum results to emit; 0 follows cursor pages through the complete
-    /// indexed search (default). A positive value is an explicit examiner
-    /// result limit and is reported as truncated if more matches exist.
-    #[arg(long, default_value_t = 0)]
-    max_results: usize,
-    /// Generic indexed-content bytes to consider per file (1..=4096). This
-    /// cannot widen the 4,096-byte capture made during processing; complete
-    /// persisted DOCX/ZIP parser text segments are searched separately.
-    #[arg(long, default_value_t = 4096)]
-    max_file_bytes: u64,
-    /// Restrict hits to entries whose stored category contains this text.
-    #[arg(long)]
-    category: Option<String>,
-    /// Restrict hits to these file extensions, comma separated (jpg,png,zip).
-    #[arg(long, value_delimiter = ',')]
-    file_types: Option<Vec<String>>,
-    /// Match mode: contains, exact, or whole-word. Surrounding quotes or
-    /// syntax prefixes in query (exact:, word:) also select match mode.
-    #[arg(long, value_enum)]
-    match_mode: Option<CliSearchMatchMode>,
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
-#[value(rename_all = "kebab-case")]
-enum CliSearchMatchMode {
-    Contains,
-    Exact,
-    WholeWord,
-}
-
-impl From<CliSearchMatchMode> for kdft_case::SearchMatchMode {
-    fn from(mode: CliSearchMatchMode) -> Self {
-        match mode {
-            CliSearchMatchMode::Contains => kdft_case::SearchMatchMode::Contains,
-            CliSearchMatchMode::Exact => kdft_case::SearchMatchMode::Exact,
-            CliSearchMatchMode::WholeWord => kdft_case::SearchMatchMode::WholeWord,
-        }
-    }
-}
-
-const CLI_DEEP_SEARCH_PAGE_SIZE: usize = 500;
-
-#[derive(Debug, Serialize)]
-struct DeepSearchRunSummary {
-    results_returned: usize,
-    complete: bool,
-    truncated: bool,
-    stop_reason: Option<&'static str>,
-    examiner_result_limit: Option<usize>,
-    continuation: Option<DeepSearchCursor>,
-    coverage: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Args)]
-struct ImportHistoryArgs {
-    #[arg(long)]
-    case: PathBuf,
-    #[arg(long)]
-    path: PathBuf,
-    /// Maximum visit rows to import; 0 imports all available rows.
-    #[arg(long, default_value_t = 0)]
-    max_visits: usize,
-    #[arg(long)]
-    name: Option<String>,
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, Args)]
-struct ExportReportArgs {
-    #[arg(long)]
-    case: PathBuf,
-    #[arg(long)]
-    output: PathBuf,
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, Args)]
-struct CreateBookmarkFolderArgs {
-    #[arg(long)]
-    case: PathBuf,
-    #[arg(long)]
-    name: String,
-    #[arg(long)]
-    parent_id: Option<i64>,
-    #[arg(long)]
-    comment: Option<String>,
-    #[arg(long, default_value_t = true)]
-    show_in_report: bool,
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, Args)]
-struct CreateBookmarkArgs {
-    #[arg(long)]
-    case: PathBuf,
-    #[arg(long)]
-    folder_id: i64,
-    #[arg(long = "type", default_value = "notable_file")]
-    bookmark_type: String,
-    #[arg(long)]
-    data_type: Option<String>,
-    #[arg(long)]
-    title: Option<String>,
-    #[arg(long)]
-    comment: Option<String>,
-    #[arg(long, default_value_t = true)]
-    in_report: bool,
-    #[arg(long)]
-    source_ref_json: Option<String>,
-    #[arg(long)]
-    content_ref_json: Option<String>,
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, Args)]
-struct AddBookmarkItemArgs {
-    #[arg(long)]
-    case: PathBuf,
-    #[arg(long)]
-    bookmark_id: i64,
-    #[arg(long)]
-    evidence_id: Option<i64>,
-    #[arg(long)]
-    entry_id: Option<i64>,
-    #[arg(long)]
-    item_order: Option<i64>,
-    #[arg(long)]
-    display_name: Option<String>,
-    #[arg(long)]
-    logical_path: Option<String>,
-    #[arg(long)]
-    selection_offset: Option<i64>,
-    #[arg(long)]
-    selection_length: Option<i64>,
-    #[arg(long)]
-    data_preview: Option<String>,
-    #[arg(long)]
-    item_ref_json: Option<String>,
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, Args)]
-struct ListBookmarkItemsArgs {
-    #[arg(long)]
-    case: PathBuf,
-    #[arg(long)]
-    bookmark_id: Option<i64>,
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, Args)]
-struct RemoveBookmarkArgs {
-    #[arg(long)]
-    case: PathBuf,
-    #[arg(long)]
-    bookmark_id: i64,
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, Args)]
-struct RemoveBookmarkItemArgs {
-    #[arg(long)]
-    case: PathBuf,
-    #[arg(long)]
-    item_id: i64,
-    #[arg(long)]
-    json: bool,
-}
-
-fn run_deep_search_pages(
-    args: &DeepSearchArgs,
-    mut emit: impl FnMut(&DeepSearchResult) -> Result<()>,
-) -> Result<DeepSearchRunSummary> {
-    let examiner_limit = (args.max_results > 0).then_some(args.max_results);
-    let mut cursor = None;
-    let mut results_returned = 0_usize;
-
-    loop {
-        let page_size = examiner_limit
-            .map(|limit| {
-                limit
-                    .saturating_sub(results_returned)
-                    .min(CLI_DEEP_SEARCH_PAGE_SIZE)
-            })
-            .unwrap_or(CLI_DEEP_SEARCH_PAGE_SIZE);
-        if page_size == 0 {
-            anyhow::bail!("internal Deep Search paging reached a zero-sized page");
-        }
-        let page = deep_search_page(
-            &args.case,
-            DeepSearchOptions {
-                query: args.query.clone(),
-                evidence_id: args.evidence_id,
-                include_content: args.include_content,
-                // The paged API treats this as a response bound only.
-                max_results: page_size,
-                max_file_bytes: args.max_file_bytes,
-                category: args.category.clone(),
-                file_types: args.file_types.clone(),
-                match_mode: args.match_mode.map(Into::into),
-            },
-            cursor,
-            page_size,
-        )?;
-        let coverage = serde_json::to_value(&page.coverage)?;
-        for result in &page.results {
-            emit(result)?;
-        }
-        results_returned = results_returned.saturating_add(page.results.len());
-
-        if page.complete {
-            return Ok(DeepSearchRunSummary {
-                results_returned,
-                complete: true,
-                truncated: false,
-                stop_reason: None,
-                examiner_result_limit: examiner_limit,
-                continuation: None,
-                coverage: Some(coverage),
-            });
-        }
-        let next_cursor = page
-            .next_cursor
-            .context("incomplete Deep Search page did not provide a continuation")?;
-        if examiner_limit.is_some_and(|limit| results_returned >= limit) {
-            // A page can end exactly at a search-phase boundary (for example,
-            // after the last path hit but before parsed-content inspection).
-            // Probe one bounded result so an exact-size complete result set is
-            // never mislabeled truncated. Keep the original cursor: the probe
-            // is not emitted and a future unlimited run must resume before it.
-            let probe = deep_search_page(
-                &args.case,
-                DeepSearchOptions {
-                    query: args.query.clone(),
-                    evidence_id: args.evidence_id,
-                    include_content: args.include_content,
-                    max_results: 1,
-                    max_file_bytes: args.max_file_bytes,
-                    category: args.category.clone(),
-                    file_types: args.file_types.clone(),
-                    match_mode: args.match_mode.map(Into::into),
-                },
-                Some(next_cursor.clone()),
-                1,
-            )?;
-            if probe.complete && probe.results.is_empty() {
-                return Ok(DeepSearchRunSummary {
-                    results_returned,
-                    complete: true,
-                    truncated: false,
-                    stop_reason: None,
-                    examiner_result_limit: examiner_limit,
-                    continuation: None,
-                    coverage: Some(coverage),
-                });
-            }
-            return Ok(DeepSearchRunSummary {
-                results_returned,
-                complete: false,
-                truncated: true,
-                stop_reason: Some("examiner_result_limit"),
-                examiner_result_limit: examiner_limit,
-                continuation: Some(next_cursor),
-                coverage: Some(coverage),
-            });
-        }
-        cursor = Some(next_cursor);
-    }
-}
-
-fn execute_deep_search(args: &DeepSearchArgs) -> Result<()> {
-    if args.json {
-        // Stream the result array page-by-page so `--max-results 0` does not
-        // require retaining an unbounded case-wide Vec merely to produce JSON.
-        let stdout = io::stdout();
-        let mut output = io::BufWriter::new(stdout.lock());
-        output.write_all(b"{\"results\":[")?;
-        let mut first = true;
-        let summary = run_deep_search_pages(args, |result| {
-            if !first {
-                output.write_all(b",")?;
-            }
-            first = false;
-            serde_json::to_writer(&mut output, result)?;
-            Ok(())
-        })?;
-        output.write_all(b"],\"summary\":")?;
-        serde_json::to_writer(&mut output, &summary)?;
-        output.write_all(b"}\n")?;
-        output.flush()?;
-        return Ok(());
-    }
-
-    let summary = run_deep_search_pages(args, |result| {
-        println!("{result:#?}");
-        Ok(())
-    })?;
-    println!(
-        "Deep Search: {} result(s); state={}; generic indexed content={} bytes/file; parser text=all persisted supported-parser segments.",
-        summary.results_returned,
-        if summary.complete { "complete" } else { "truncated" },
-        summary
-            .coverage
-            .as_ref()
-            .and_then(|value| value["generic_file_content_bytes_per_file"].as_u64())
-            .unwrap_or(4096)
-    );
-    if summary.truncated {
-        println!(
-            "TRUNCATED by explicit --max-results {}. More indexed matches exist; rerun with --max-results 0 for all cursor pages.",
-            summary.examiner_result_limit.unwrap_or(0)
-        );
-    }
-    Ok(())
-}
-
-#[derive(Debug)]
-enum AddEvidenceOutcome {
-    Standard {
-        evidence_id: i64,
-        filesystem_entries: usize,
-    },
-    BrowserDatabase {
-        detected_label: String,
-        result: Box<kdft_case::BrowserHistoryImportResult>,
-        value: serde_json::Value,
-    },
-}
-
-fn execute_add_evidence(args: &AddEvidenceArgs) -> Result<AddEvidenceOutcome> {
-    let evidence_path = args.path.clone();
-    let add_result = add_evidence(
-        &args.case,
-        AddEvidenceOptions {
-            path: args.path.clone(),
-            kind: EvidenceKind::parse(&args.kind)?,
-            read_file_system_requested: args.read_file_system.unwrap_or(!args.no_read_file_system),
-            notes: args.notes.clone(),
-        },
-    );
-    match add_result {
-        Ok(id) => {
-            let filesystem_entries =
-                usize::try_from(filesystem_entry_count(&args.case)?.max(0)).unwrap_or_default();
-            Ok(AddEvidenceOutcome::Standard {
-                evidence_id: id,
-                filesystem_entries,
-            })
-        }
-        Err(error) => {
-            let Some(detected) = error.downcast_ref::<BrowserDatabaseDetected>() else {
-                return Err(error);
-            };
-            let family = detected.family;
-            let result = import_browser_history_for_family(
-                &args.case,
-                family,
-                ImportBrowserHistoryOptions {
-                    // Preserve the examiner's exact selected file. Passing only its
-                    // parent could silently import a different conventional History
-                    // database or become ambiguous when a collection folder contains
-                    // several browser databases.
-                    history_path: evidence_path,
-                    max_visits: 0,
-                    evidence_name: None,
-                },
-            )?;
-            let mut value = serde_json::to_value(&result)?;
-            let object = value
-                .as_object_mut()
-                .with_context(|| "browser history import result was not a JSON object")?;
-            object.insert(
-                "detected".to_string(),
-                serde_json::Value::String(format!("{}_history_database", family.as_str())),
-            );
-            Ok(AddEvidenceOutcome::BrowserDatabase {
-                detected_label: family.label().to_string(),
-                result: Box::new(result),
-                value,
-            })
-        }
-    }
-}
-
-fn cli_processor_selection(
-    args: &ProcessEvidenceArgs,
-) -> (ProcessingPreset, ProcessorGroupSelection) {
-    let preset = if args.metadata_only {
-        ProcessingPreset::FilesystemMetadataOnly
-    } else if args.processors.is_empty() {
-        args.preset.into()
-    } else {
-        ProcessingPreset::Custom
-    };
-
-    let mut groups = ProcessorGroupSelection::default();
-    preset.apply(&mut groups);
-    if !args.processors.is_empty() {
-        ProcessingPreset::FilesystemMetadataOnly.apply(&mut groups);
-        for processor in &args.processors {
-            match processor {
-                CliProcessorGroup::Registry => groups.windows_registry = true,
-                CliProcessorGroup::RegistryFullTree => {
-                    groups.windows_registry = true;
-                    groups.registry_full_tree = true;
-                }
-                CliProcessorGroup::EventLogs => groups.windows_event_logs = true,
-                CliProcessorGroup::Browsers => groups.browser_activity = true,
-                CliProcessorGroup::Email => groups.email = true,
-                CliProcessorGroup::LnkJumpLists => groups.lnk_jump_lists = true,
-                CliProcessorGroup::Prefetch => groups.prefetch = true,
-                CliProcessorGroup::ScheduledTasks => groups.scheduled_tasks = true,
-                CliProcessorGroup::Srum => groups.srum_network = true,
-                CliProcessorGroup::Identities => groups.accounts_identity = true,
-                CliProcessorGroup::Linux => groups.linux_system_artifacts = true,
-                CliProcessorGroup::AwsCloud => groups.aws_cloud_artifacts = true,
-                CliProcessorGroup::Archives => groups.archives_containers = true,
-                CliProcessorGroup::Documents => groups.office_documents = true,
-                CliProcessorGroup::ContentCapture => groups.hashing_content_capture = true,
-            }
-        }
-    }
-    if args.skip_emails {
-        groups.email = false;
-    }
-    if args.registry_full_tree {
-        groups.windows_registry = true;
-        groups.registry_full_tree = true;
-    }
-    (preset, groups)
-}
-
-const MAX_VOLUME_DIAGNOSTIC_CHARS: usize = 512;
-
-#[derive(Debug, Clone, Serialize)]
-struct EvidenceVolumesReport {
-    evidence_id: i64,
-    source_kind: String,
-    volume_count: usize,
-    volumes: Vec<VolumeInclusion>,
-}
-
-fn bound_diagnostic_text(text: &str, max_chars: usize) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = collapsed.chars();
-    let bounded: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{bounded}... [truncated]")
-    } else {
-        bounded
-    }
-}
-
-fn volume_role_human_label(role: VolumeRole) -> &'static str {
-    match role {
-        VolumeRole::PhysicalPartition => "physical partition",
-        VolumeRole::LvmPhysicalVolume => "LVM2 physical-volume container",
-        VolumeRole::LvmLogicalVolume => "LVM logical volume",
-    }
-}
-
-fn execute_evidence_volumes(args: &EvidenceVolumesArgs) -> Result<EvidenceVolumesReport> {
-    let mut config = NativeProcessingService::inspect_evidence(&args.case, args.evidence_id, None)
-        .map_err(|error| {
-            anyhow::anyhow!(bound_diagnostic_text(
-                &format!(
-                    "Volume inspection unavailable for evidence {}: {error:#}",
-                    args.evidence_id
-                ),
-                MAX_VOLUME_DIAGNOSTIC_CHARS,
-            ))
-        })?;
-    for volume in &mut config.volumes {
-        if let Some(lvm) = &mut volume.lvm {
-            if let Some(warning) = &lvm.warning {
-                lvm.warning = Some(bound_diagnostic_text(warning, MAX_VOLUME_DIAGNOSTIC_CHARS));
-            }
-        }
-    }
-    let volume_count = config.volumes.len();
-    Ok(EvidenceVolumesReport {
-        evidence_id: config.evidence_id,
-        source_kind: config.source_kind,
-        volume_count,
-        volumes: config.volumes,
-    })
-}
-
-fn format_evidence_volumes_human(report: &EvidenceVolumesReport) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "Evidence #{} ({}): {} discovered volume(s)",
-        report.evidence_id, report.source_kind, report.volume_count
-    );
-    if report.volumes.is_empty() {
-        if report.source_kind == "image" {
-            let _ = writeln!(out, "No partitions or LVM volumes were discovered.");
-        } else {
-            let _ = writeln!(
-                out,
-                "No disk partitions or LVM volumes (source kind '{}' is non-image evidence).",
-                report.source_kind
-            );
-        }
-        return out;
-    }
-
-    for volume in &report.volumes {
-        let role = volume_role_human_label(volume.role);
-        let partition_text = volume
-            .partition_number_one_based
-            .map(|n| format!("#{n}"))
-            .unwrap_or_else(|| "none (whole image)".to_string());
-
-        match volume.role {
-            VolumeRole::LvmLogicalVolume => {
-                let parent_part = volume
-                    .partition_number_one_based
-                    .map(|n| format!("#{n}"))
-                    .unwrap_or_else(|| "unknown".to_string());
-                let _ = writeln!(
-                    out,
-                    "Volume #{} | role: {} | parent partition: {} | name: {}",
-                    volume.volume_index, role, parent_part, volume.name
-                );
-                let _ = writeln!(
-                    out,
-                    "  Filesystem: {} | Logical size: {} bytes",
-                    volume.filesystem, volume.size_bytes
-                );
-                if let Some(lvm) = &volume.lvm {
-                    if lvm.physical_volume_name.is_empty() {
-                        let _ = writeln!(
-                            out,
-                            "  LVM: VG {} / LV {}",
-                            lvm.volume_group_name, lvm.logical_volume_name
-                        );
-                    } else {
-                        let _ = writeln!(
-                            out,
-                            "  LVM: VG {} / LV {} (PV {})",
-                            lvm.volume_group_name,
-                            lvm.logical_volume_name,
-                            lvm.physical_volume_name
-                        );
-                    }
-                    let _ = writeln!(
-                        out,
-                        "  Parent partition: {} | start 0x{:X} ({} bytes), size {} bytes",
-                        parent_part,
-                        lvm.parent_partition_start_offset,
-                        lvm.parent_partition_start_offset,
-                        lvm.parent_partition_size_bytes
-                    );
-                    let _ = writeln!(
-                        out,
-                        "  Browsable: {} | LVM reader supported: {}",
-                        if volume.browsable { "yes" } else { "no" },
-                        if lvm.reader_supported { "yes" } else { "no" }
-                    );
-                    if let Some(warning) = &lvm.warning {
-                        let _ = writeln!(
-                            out,
-                            "  Warning: {}",
-                            bound_diagnostic_text(warning, MAX_VOLUME_DIAGNOSTIC_CHARS)
-                        );
-                    }
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "  Browsable: {}",
-                        if volume.browsable { "yes" } else { "no" }
-                    );
-                }
-                let _ = writeln!(
-                    out,
-                    "  Coordinates: Physical, filesystem-volume, and decoded-media offsets are unavailable for LVM logical bytes because exact LVM extent mapping is not proven."
-                );
-            }
-            VolumeRole::LvmPhysicalVolume => {
-                let _ = writeln!(
-                    out,
-                    "Volume #{} | role: {} | partition: {} | name: {}",
-                    volume.volume_index, role, partition_text, volume.name
-                );
-                let _ = writeln!(
-                    out,
-                    "  Filesystem: {} | Logical size: {} bytes | Physical partition: start 0x{:X} ({} bytes), size {} bytes",
-                    volume.filesystem,
-                    volume.size_bytes,
-                    volume.start_offset,
-                    volume.start_offset,
-                    volume.size_bytes
-                );
-                let _ = writeln!(
-                    out,
-                    "  Browsable: no (LVM2 physical-volume container; inspect its listed logical volumes)"
-                );
-            }
-            VolumeRole::PhysicalPartition => {
-                let _ = writeln!(
-                    out,
-                    "Volume #{} | role: {} | partition: {} | name: {}",
-                    volume.volume_index, role, partition_text, volume.name
-                );
-                let range_label = if volume.partition_number_one_based.is_some() {
-                    "Physical partition"
-                } else {
-                    "Whole-image range"
-                };
-                let _ = writeln!(
-                    out,
-                    "  Filesystem: {} | Logical size: {} bytes | {}: start 0x{:X} ({} bytes), size {} bytes",
-                    volume.filesystem,
-                    volume.size_bytes,
-                    range_label,
-                    volume.start_offset,
-                    volume.start_offset,
-                    volume.size_bytes
-                );
-                if volume.is_locked_bitlocker() {
-                    let _ = writeln!(
-                        out,
-                        "  Access: locked (BitLocker volume is locked and unavailable)"
-                    );
-                } else if volume.is_bitlocker {
-                    let _ = writeln!(
-                        out,
-                        "  Access: BitLocker (unlocked for session) | Browsable: {}",
-                        if volume.browsable { "yes" } else { "no" }
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "  Browsable: {}",
-                        if volume.browsable { "yes" } else { "no" }
-                    );
-                }
-                if volume.filesystem == "BTRFS" {
-                    let _ = writeln!(
-                        out,
-                        "  Coordinates: Logical file offsets only; physical offsets are unavailable for Btrfs CoW, compressed, sparse, or fragmented extents."
-                    );
-                }
-            }
-        }
-    }
-
-    out
-}
-
-fn execute_process_evidence(args: &ProcessEvidenceArgs) -> Result<serde_json::Value> {
-    let (preset, processors) = cli_processor_selection(args);
-    let mut config = NativeProcessingService::inspect_evidence(&args.case, args.evidence_id, None)?;
-    config.preset = preset;
-    config.processors = processors.clone();
-    config.max_entries = args.max_entries;
-
-    let tracker = cli_progress_tracker(args.evidence_id, "process");
-    let analyzed = with_job_progress(&tracker, || {
-        NativeProcessingService::execute_analysis(&config, &tracker, None)
-    });
-    let result = match analyzed {
-        Ok(result) => result,
-        Err(error) => {
-            tracker.record_error(None);
-            tracker.finish(JobProgressState::Failed);
-            persist_failed_progress(&args.case, &tracker);
-            return Err(error);
-        }
-    };
-
-    let csv_export = if let Some(export_dir) = args.export_csv_dir.as_ref() {
-        if !result.cancelled {
-            Some(NativeCollectedTriageExportService::export_bundle_csvs(
-                &args.case,
-                args.evidence_id,
-                export_dir,
-            )?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let stopped_at_examiner_limit = result.truncated;
-    let completed_with_diagnostics =
-        !stopped_at_examiner_limit && (result.completed_with_diagnostics || result.partial);
-    let final_progress = tracker.snapshot();
-    let mut output = serde_json::json!({
-        "job_id": result.job_id,
-        "evidence_id": result.evidence_id,
-        "entries_indexed": result.entries_indexed,
-        "attempt_entries_indexed": result.attempt_entries_indexed,
-        "replacement_committed": result.replacement_committed,
-        "canonical_generation_preserved": result.canonical_generation_preserved,
-        "retained_entry_count": result.retained_entry_count,
-        "cancelled": result.cancelled,
-        "terminal_state": format!("{:?}", result.terminal_state).to_ascii_lowercase(),
-        "processing_preset": preset.as_str(),
-        "processor_selection": processors,
-        "stage_summaries": result.stage_summaries,
-        "csv_export": csv_export,
-    });
-    apply_cli_pipeline_status(
-        &mut output,
-        stopped_at_examiner_limit,
-        completed_with_diagnostics,
-        &final_progress,
-    )?;
-    if result.cancelled {
-        let object = output
-            .as_object_mut()
-            .context("process result serialized to a non-object")?;
-        object.insert(
-            "status".to_string(),
-            serde_json::Value::String("cancelled".to_string()),
-        );
-    }
-    Ok(output)
-}
-
-fn main() -> Result<()> {
+fn main() -> ExitCode {
     let cli = Cli::parse();
-    match cli.command {
-        Command::Corpus { command } => match command {
-            CorpusCommand::Validate(args) => {
-                let report = validate_corpus_manifest(&args.manifest);
-                if args.json {
-                    println!("{}", serde_json::to_string_pretty(&report)?);
-                } else {
-                    println!("{}", report.to_human_string());
-                    if !report.structural_errors.is_empty() {
-                        println!("Structural errors:");
-                        for error in &report.structural_errors {
-                            println!("- {error}");
-                        }
-                    }
-                }
-                if !report.passed {
-                    anyhow::bail!(
-                        "golden corpus validation did not pass ({})",
-                        report.status.as_str()
-                    );
-                }
-            }
-        },
-        Command::Case { command } => match command {
-            CaseCommand::Create(args) => {
-                let args = *args;
-                let id = create_case(
-                    &args.case,
-                    CreateCaseOptions {
-                        name: args.name,
-                        examiner_name: args.examiner,
-                        case_number: args.case_number,
-                        case_type: args.case_type,
-                        description: args.description,
-                        default_export_folder: args.default_export_folder,
-                        temporary_folder: args.temporary_folder,
-                        index_folder: args.index_folder,
-                    },
-                )?;
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({ "case_id": id, "case": args.case })
-                    );
-                } else {
-                    println!("Created case {} at {}", id, args.case.display());
-                }
-            }
-            CaseCommand::Info(args) => {
-                let info = case_info(&args.case)?;
-                print_json_or_debug(args.json, &info)?;
-            }
-        },
-        Command::Evidence { command } => match command {
-            EvidenceCommand::Add(args) => match execute_add_evidence(&args)? {
-                AddEvidenceOutcome::Standard {
-                    evidence_id,
-                    filesystem_entries,
-                } => {
-                    if args.json {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "evidence_id": evidence_id,
-                                "filesystem_entries": filesystem_entries,
-                                "indexed": false
-                            })
-                        );
-                    } else {
-                        println!("Attached evidence source {evidence_id}; no indexing was run.");
-                    }
-                }
-                AddEvidenceOutcome::BrowserDatabase {
-                    detected_label,
-                    result,
-                    value,
-                } => {
-                    if args.json {
-                        println!("{}", serde_json::to_string_pretty(&value)?);
-                    } else {
-                        println!(
-                            "Detected {detected_label} history database at {} - parsed {} records ({} visits).",
-                            args.path.display(),
-                            result.entries_indexed,
-                            result.visits_indexed,
-                        );
-                        print_json_or_debug(false, &result)?;
-                    }
-                }
-            },
-            EvidenceCommand::Process(args) => {
-                let output = execute_process_evidence(&args)?;
-                print_json_or_debug(args.json, &output)?;
-            }
-            EvidenceCommand::SignatureAnalysis(args) => {
-                let tracker = cli_progress_tracker(args.evidence_id.unwrap_or(0), "analyze");
-                tracker.start_stage("File signature analysis", 1, Some(2), "files", None);
-                if let Some(evidence_id) = args.evidence_id {
-                    tracker.set_evidence_id(evidence_id);
-                }
-                let analyzed = with_job_progress(&tracker, || {
-                    analyze_signatures(
-                        &args.case,
-                        AnalyzeSignaturesOptions {
-                            evidence_id: args.evidence_id,
-                            max_entries: args.max_entries,
-                        },
-                    )
-                });
-                let result = match analyzed {
-                    Ok(result) => result,
-                    Err(error) => {
-                        tracker.record_error(None);
-                        tracker.finish(JobProgressState::Failed);
-                        persist_failed_progress(&args.case, &tracker);
-                        return Err(error);
-                    }
-                };
-                tracker.start_stage("Finalization", 2, Some(2), "steps", Some(1));
-                tracker.advance(1, Some("Analysis results committed".to_string()));
-                tracker.finish(if args.max_entries > 0 && result.truncated {
-                    JobProgressState::Truncated
-                } else if result.truncated {
-                    JobProgressState::CompleteWithDiagnostics
-                } else {
-                    JobProgressState::Complete
-                });
-                kdft_case::record_job_progress_summary(
-                    &args.case,
-                    result.job_id,
-                    &tracker.snapshot(),
-                )?;
-                print_json_or_debug(args.json, &result)?;
-            }
-            EvidenceCommand::List(args) => {
-                let evidence = list_evidence(&args.case)?;
-                print_json_or_debug(args.json, &evidence)?;
-            }
-            EvidenceCommand::Volumes(args) => {
-                let report = execute_evidence_volumes(&args)?;
-                if args.json {
-                    println!("{}", serde_json::to_string_pretty(&report)?);
-                } else {
-                    print!("{}", format_evidence_volumes_human(&report));
-                }
-            }
-            EvidenceCommand::PerfSummary(args) => {
-                let summary = NativePerformanceExportService::summarize_job_performance(
-                    &args.case,
-                    args.job_id,
-                )?;
-                if let Some(json_dest) = args.export_json.as_ref() {
-                    NativePerformanceExportService::export_job_performance_json(
-                        &args.case,
-                        Some(summary.job_id),
-                        json_dest,
-                    )?;
-                }
-                if let Some(csv_dest) = args.export_csv.as_ref() {
-                    NativePerformanceExportService::export_job_performance_csv(
-                        &args.case,
-                        Some(summary.job_id),
-                        csv_dest,
-                    )?;
-                }
-                if args.json {
-                    println!("{}", serde_json::to_string_pretty(&summary)?);
-                } else {
-                    println!(
-                        "Job #{} ({}, preset={}, status={}): {} stages, elapsed={}ms, discovered={}, completed={}, partial={}, failed={}, skipped={}, rows={}, bytes_read={}",
-                        summary.job_id,
-                        summary.evidence_name,
-                        summary.preset_name.as_deref().unwrap_or("-"),
-                        summary.status,
-                        summary.stages.len(),
-                        summary.total_elapsed_ms,
-                        summary.total_candidates_discovered,
-                        summary.total_candidates_completed,
-                        summary.total_candidates_partial,
-                        summary.total_candidates_failed,
-                        summary.total_candidates_skipped,
-                        summary.total_rows_produced,
-                        summary.total_bytes_read,
-                    );
-                    for stage in &summary.stages {
-                        println!(
-                            "  Stage #{} {}: status={}, elapsed={}ms, disc={}, comp={}, part={}, fail={}, skip={}, rows={}, bytes={}, class={}, stall={}",
-                            stage.stage_index,
-                            stage.processor_name,
-                            stage.status,
-                            stage.elapsed_ms,
-                            stage.candidates_discovered,
-                            stage.candidates_completed,
-                            stage.candidates_partial,
-                            stage.candidates_failed,
-                            stage.candidates_skipped,
-                            stage.rows_produced,
-                            stage.bytes_read,
-                            stage.blocking_candidate_class.as_deref().unwrap_or("-"),
-                            stage.stall_status,
-                        );
-                    }
-                }
-            }
-        },
-        Command::Bookmark { command } => match command {
-            BookmarkCommand::FolderCreate(args) => {
-                let id = create_bookmark_folder(
-                    &args.case,
-                    args.parent_id,
-                    &args.name,
-                    args.comment.as_deref(),
-                    args.show_in_report,
-                )?;
-                if args.json {
-                    println!("{}", serde_json::json!({ "folder_id": id }));
-                } else {
-                    println!("Created bookmark folder {id}");
-                }
-            }
-            BookmarkCommand::FolderList(args) => {
-                let folders = list_bookmark_folders(&args.case)?;
-                print_json_or_debug(args.json, &folders)?;
-            }
-            BookmarkCommand::Create(args) => {
-                let source_ref_json =
-                    parse_optional_json_object(args.source_ref_json, "source-ref-json")?;
-                let content_ref_json =
-                    parse_optional_json_object(args.content_ref_json, "content-ref-json")?;
-                let id = create_bookmark(
-                    &args.case,
-                    CreateBookmarkOptions {
-                        folder_id: args.folder_id,
-                        bookmark_type: BookmarkType::parse(&args.bookmark_type)?,
-                        data_type: args.data_type,
-                        title: args.title,
-                        examiner_comment: args.comment,
-                        in_report: args.in_report,
-                        source_ref_json,
-                        content_ref_json,
-                    },
-                )?;
-                if args.json {
-                    println!("{}", serde_json::json!({ "bookmark_id": id }));
-                } else {
-                    println!("Created bookmark {id}");
-                }
-            }
-            BookmarkCommand::List(args) => {
-                let bookmarks = list_bookmarks(&args.case)?;
-                print_json_or_debug(args.json, &bookmarks)?;
-            }
-            BookmarkCommand::ItemAdd(args) => {
-                let item_ref_json =
-                    parse_optional_json_object(args.item_ref_json, "item-ref-json")?;
-                let created_item = add_bookmark_item(
-                    &args.case,
-                    CreateBookmarkItemOptions {
-                        bookmark_id: args.bookmark_id,
-                        evidence_id: args.evidence_id,
-                        entry_id: args.entry_id,
-                        item_order: args.item_order,
-                        display_name: args.display_name,
-                        logical_path: args.logical_path,
-                        selection_offset: args.selection_offset,
-                        selection_length: args.selection_length,
-                        data_preview: args.data_preview,
-                        item_ref_json,
-                    },
-                )?;
-                if args.json {
-                    print_json_or_debug(true, &created_item)?;
-                } else {
-                    println!("Added bookmark item {}", created_item.id);
-                }
-            }
-            BookmarkCommand::ItemList(args) => {
-                let items = list_bookmark_items(&args.case, args.bookmark_id)?;
-                print_json_or_debug(args.json, &items)?;
-            }
-            BookmarkCommand::Remove(args) => {
-                let result = remove_bookmark(&args.case, args.bookmark_id)?;
-                print_json_or_debug(args.json, &result)?;
-            }
-            BookmarkCommand::ItemRemove(args) => {
-                let result = remove_bookmark_item(&args.case, args.item_id)?;
-                print_json_or_debug(args.json, &result)?;
-            }
-        },
-        Command::Options { command } => match command {
-            OptionsCommand::Get(args) => {
-                let options = global_options(&args.case)?;
-                print_json_or_debug(args.json, &options)?;
-            }
-            OptionsCommand::Set(args) => {
-                let options = update_global_options(
-                    &args.case,
-                    UpdateGlobalOptions {
-                        config_root: path_update(
-                            args.config_root,
-                            args.clear_config_root,
-                            "config-root",
-                        )?,
-                        evidence_library_root: path_update(
-                            args.evidence_library_root,
-                            args.clear_evidence_library_root,
-                            "evidence-library-root",
-                        )?,
-                        default_storage_root: path_update(
-                            args.default_storage_root,
-                            args.clear_default_storage_root,
-                            "default-storage-root",
-                        )?,
-                    },
-                )?;
-                print_json_or_debug(args.json, &options)?;
-            }
-        },
-        Command::Resources { command } => match command {
-            ResourcesCommand::List(args) => {
-                let resources = list_installed_resources(&args.case)?;
-                print_json_or_debug(args.json, &resources)?;
-            }
-        },
-        Command::Report { command } => match command {
-            ReportCommand::Preview(args) => {
-                let report = report_data(&args.case)?;
-                print_json_or_debug(args.json, &report)?;
-            }
-            ReportCommand::Export(args) => {
-                let report = report_data(&args.case)?;
-                let rendered = kdft_case::render_report(&report);
-                if let Some(parent) = args
-                    .output
-                    .parent()
-                    .filter(|path| !path.as_os_str().is_empty())
-                {
-                    fs::create_dir_all(parent).with_context(|| {
-                        format!("creating report directory {}", parent.display())
-                    })?;
-                }
-                kdft_case::write_new_file_atomically(&args.output, rendered.html.as_bytes())
-                    .with_context(|| format!("writing report {}", args.output.display()))?;
-                // Report the standard whole-file digest alongside the embedded
-                // footer prefix digest, using the bytes written to disk.
-                let report_file_sha256 = kdft_case::sha256_hex(&fs::read(&args.output)?);
-                // CLI and workbench exports record the same report.export audit
-                // event in the case.
-                kdft_case::record_report_export(
-                    &args.case,
-                    &args.output.to_string_lossy(),
-                    &rendered.content_prefix_sha256,
-                    &report_file_sha256,
-                )?;
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "report": args.output,
-                            "folders": report.folders.len(),
-                            "content_prefix_sha256": rendered.content_prefix_sha256,
-                            "report_file_sha256": report_file_sha256
-                        })
-                    );
-                } else {
-                    println!(
-                        "Wrote report {} (file SHA-256 {report_file_sha256})",
-                        args.output.display()
-                    );
-                }
-            }
-        },
-        Command::Search { command } => match command {
-            SearchCommand::Deep(args) => {
-                execute_deep_search(&args)?;
-            }
-        },
-        Command::History { command } => match command {
-            HistoryCommand::Import(args) => {
-                let result = import_browser_history(
-                    &args.case,
-                    ImportBrowserHistoryOptions {
-                        history_path: args.path,
-                        max_visits: args.max_visits,
-                        evidence_name: args.name,
-                    },
-                )?;
-                print_json_or_debug(args.json, &result)?;
-            }
-        },
-    }
-    Ok(())
-}
-
-/// Keep the CLI's top-level process contract aligned with the UI: a partial
-/// optional parser pass makes the *pipeline* partial even when the filesystem
-/// inventory itself completed successfully.
-fn apply_cli_pipeline_status(
-    output: &mut serde_json::Value,
-    stopped_at_examiner_limit: bool,
-    completed_with_diagnostics: bool,
-    progress: &JobProgressSnapshot,
-) -> Result<()> {
-    let object = output
-        .as_object_mut()
-        .context("process result serialized to a non-object")?;
-    object.insert(
-        "status".to_string(),
-        serde_json::Value::String(
-            if stopped_at_examiner_limit {
-                "truncated"
-            } else if completed_with_diagnostics {
-                "completed_with_diagnostics"
-            } else {
-                "completed"
-            }
-            .to_string(),
-        ),
-    );
-    object.insert(
-        "truncated".to_string(),
-        serde_json::Value::Bool(stopped_at_examiner_limit),
-    );
-    object.insert(
-        "completed_with_diagnostics".to_string(),
-        serde_json::Value::Bool(completed_with_diagnostics),
-    );
-    object.insert(
-        "partial_artifact_coverage".to_string(),
-        serde_json::Value::Bool(stopped_at_examiner_limit || completed_with_diagnostics),
-    );
-    object.insert(
-        "progress".to_string(),
-        serde_json::to_value(progress).context("serializing final process progress")?,
-    );
-    Ok(())
-}
-
-fn parse_optional_json_object(value: Option<String>, field: &str) -> Result<serde_json::Value> {
-    let value = match value {
-        Some(value) => {
-            serde_json::from_str(&value).with_context(|| format!("parsing --{field} as JSON"))?
-        }
-        None => serde_json::json!({}),
-    };
-    if value.is_object() {
-        Ok(value)
-    } else {
-        anyhow::bail!("--{field} must be a JSON object");
-    }
-}
-
-fn path_update(
-    value: Option<PathBuf>,
-    clear: bool,
-    field: &str,
-) -> Result<Option<GlobalOptionPathUpdate>> {
-    match (value, clear) {
-        (Some(_), true) => anyhow::bail!("--{field} conflicts with --clear-{field}"),
-        (Some(value), false) => Ok(Some(GlobalOptionPathUpdate::Set(value))),
-        (None, true) => Ok(Some(GlobalOptionPathUpdate::Clear)),
-        (None, false) => Ok(None),
-    }
-}
-
-fn cli_progress_tracker(evidence_id: i64, job_type: &str) -> JobProgressTracker {
-    let observer: ProgressObserver = Arc::new(|snapshot| {
-        eprintln!("{}", format_cli_progress(&snapshot));
-    });
-    JobProgressTracker::new(
-        format!("cli-{job_type}-{}-{evidence_id}", std::process::id()),
-        job_type,
-        Some(observer),
-    )
-}
-
-fn persist_failed_progress(case_path: &Path, tracker: &JobProgressTracker) {
-    let snapshot = tracker.snapshot();
-    let Some(job_id) = snapshot.job_id else {
-        return;
-    };
-    if let Err(error) = kdft_case::record_job_progress_summary(case_path, job_id, &snapshot) {
-        eprintln!("recording failed job telemetry for job {job_id} failed: {error:#}");
-    }
-}
-
-fn format_cli_progress(progress: &JobProgressSnapshot) -> String {
-    let state = match progress.state {
-        JobProgressState::Active => "active",
-        JobProgressState::Complete => "complete",
-        JobProgressState::CompleteWithDiagnostics => "complete-with-diagnostics",
-        JobProgressState::Truncated => "truncated",
-        JobProgressState::Cancelled => "cancelled",
-        JobProgressState::Failed => "failed",
-    };
-    let mut fields = vec![format!("state={state}")];
-    if let Some(stage) = progress.stage_name.as_deref() {
-        let position = match (progress.stage_index, progress.stage_count) {
-            (Some(index), Some(count)) => format!(" ({index}/{count})"),
-            (Some(index), None) => format!(" ({index})"),
-            _ => String::new(),
-        };
-        fields.push(format!("stage={stage}{position}"));
-    }
-    fields.push(format!(
-        "elapsed={}",
-        format_cli_duration(progress.elapsed_ms)
-    ));
-    let processed = match progress.total_items {
-        Some(total) => format!(
-            "processed={}/{} {}",
-            progress.processed_items, total, progress.item_unit
-        ),
-        None => format!(
-            "processed={} {}",
-            progress.processed_items, progress.item_unit
-        ),
-    };
-    fields.push(processed);
-    if let Some(percentage) = progress.percentage {
-        fields.push(format!("percent={percentage:.1}%"));
-    }
-    if let Some(rate) = progress.rate_per_second {
-        fields.push(format!("rate={rate:.1} {}/s", progress.item_unit));
-    } else if progress.state == JobProgressState::Active {
-        fields.push(match progress.rate_status {
-            RateStatus::Calculating => "rate=calculating".to_string(),
-            RateStatus::Unknown => "rate=unknown".to_string(),
-            RateStatus::Available => "rate=unknown".to_string(),
-        });
-    }
-    let eta = match progress.eta_status {
-        EtaStatus::Unavailable => None,
-        EtaStatus::Calculating => Some("estimated_remaining=calculating".to_string()),
-        EtaStatus::Unknown => Some("estimated_remaining=unknown".to_string()),
-        EtaStatus::Estimated => Some(format!(
-            "estimated_remaining={}",
-            format_cli_duration(progress.eta_seconds.unwrap_or(0).saturating_mul(1_000))
-        )),
-    };
-    if let Some(eta) = eta {
-        fields.push(eta);
-    }
-    if let Some(volume) = progress.current_volume.as_deref() {
-        fields.push(format!("volume={volume}"));
-    }
-    if let Some(current) = progress.current_object.as_deref() {
-        fields.push(format!("current={current}"));
-    }
-    fields.push(format!(
-        "skipped={} errors={}",
-        progress.skipped_count, progress.error_count
-    ));
-    if progress.truncation_reason_count > 0 {
-        fields.push(format!(
-            "truncation_reason_reports={} retained={} omitted={}",
-            progress.truncation_reason_count,
-            progress.truncation_reasons.len(),
-            progress.truncation_reasons_omitted
-        ));
-        if !progress.truncation_reasons.is_empty() {
-            fields.push(format!(
-                "truncation_reasons={}",
-                progress.truncation_reasons.join("; ")
-            ));
+    match commands::dispatch(cli) {
+        Ok(code) => code.into_exit_code(),
+        Err(error) => {
+            let exit_code = classify_error(&error);
+            let bounded = bound_diagnostic_text(&format!("{error:#}"), MAX_ERROR_CHARS);
+            eprintln!("error: {bounded}");
+            exit_code.into_exit_code()
         }
     }
-    if progress.state.is_terminal() && !progress.completed_stages.is_empty() {
-        fields.push(format!(
-            "stage_times={}",
-            progress
-                .completed_stages
-                .iter()
-                .map(|stage| format!("{}:{}", stage.name, format_cli_duration(stage.elapsed_ms)))
-                .collect::<Vec<_>>()
-                .join(",")
-        ));
-    }
-    fields.join(" | ")
-}
-
-fn format_cli_duration(milliseconds: u64) -> String {
-    let seconds = milliseconds / 1_000;
-    let hours = seconds / 3_600;
-    let minutes = (seconds % 3_600) / 60;
-    let seconds = seconds % 60;
-    if hours > 0 {
-        format!("{hours}h {minutes}m {seconds}s")
-    } else if minutes > 0 {
-        format!("{minutes}m {seconds}s")
-    } else {
-        format!("{seconds}s")
-    }
-}
-
-fn print_json_or_debug<T>(json: bool, value: &T) -> Result<()>
-where
-    T: serde::Serialize + std::fmt::Debug,
-{
-    if json {
-        println!("{}", serde_json::to_string_pretty(value)?);
-    } else {
-        println!("{value:#?}");
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::cli::{
+        AddEvidenceArgs, Cli, Command, CorpusCommand, DeepSearchArgs, EvidenceCommand,
+        EvidenceVolumesArgs, GlobalOptionsArgs, OutputFormatArg, ProcessEvidenceArgs,
+        ProgressModeArg, SearchCommand,
+    };
+    use crate::commands::evidence::{
+        apply_cli_pipeline_status, cli_processor_selection, execute_add_evidence,
+        execute_evidence_volumes, execute_process_evidence, format_evidence_volumes_human,
+        AddEvidenceOutcome, EvidenceVolumesReport, MAX_VOLUME_DIAGNOSTIC_CHARS,
+    };
+    use crate::commands::search::run_deep_search_pages;
+    use crate::output::exit_codes::{classify_error, CliCommandError, CliExitCode};
+    use crate::output::format::{
+        bound_diagnostic_text, escape_terminal_text, EffectiveProgressMode, OutputContext,
+        OutputFormat,
+    };
+    use crate::output::progress::{cli_progress_tracker, format_cli_progress_jsonl};
+    use crate::performance::plan::{
+        apply_volume_selection, build_evidence_plan, deduplicate_physical_targets,
+        format_evidence_plan_human,
+    };
+    use anyhow::{Context, Result};
+    use clap::Parser;
+    use kdft_case::case_lock::{CaseBusyError, CaseJobLock};
+    use kdft_case::progress::JobProgressState;
+    use kdft_case::{
+        add_evidence, case_info, create_case, filesystem_entry_count, list_evidence,
+        AddEvidenceOptions, CreateCaseOptions, EvidenceKind,
+    };
+    use kdft_desktop_core::processing::{VolumeInclusion, VolumeLvmDetails, VolumeRole};
+    use kdft_desktop_core::{NativePerformanceExportService, ProcessingPreset};
+    use std::fs;
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn parsed_deep_args(extra: &[&str]) -> DeepSearchArgs {
@@ -1791,6 +156,84 @@ mod tests {
     }
 
     #[test]
+    fn cli_processor_groups_cover_every_implemented_catalog_entry() {
+        use crate::cli::{resolve_processor_selection, CliProcessingPreset, CliProcessorGroup};
+        use clap::ValueEnum;
+        use kdft_desktop_core::PROCESSOR_CATALOG;
+
+        // Every implemented shared-catalog group must be CLI-selectable, and
+        // every CLI variant must map to exactly one implemented catalog key.
+        // Adding/removing a processor on either side fails this contract.
+        let implemented: Vec<&str> = PROCESSOR_CATALOG
+            .iter()
+            .filter(|entry| entry.implemented)
+            .map(|entry| entry.key)
+            .collect();
+        let variants = CliProcessorGroup::value_variants();
+        assert_eq!(
+            variants.len(),
+            implemented.len(),
+            "CLI processor variants and implemented catalog entries diverged"
+        );
+        let mut mapped: Vec<&str> = Vec::new();
+        for variant in variants {
+            let key = match variant {
+                CliProcessorGroup::FilesystemMetadata => "filesystem_metadata",
+                CliProcessorGroup::DeletedRecovery => "deleted_recovery_metadata",
+                CliProcessorGroup::Registry => "windows_registry",
+                CliProcessorGroup::RegistryFullTree => "registry_full_tree",
+                CliProcessorGroup::EventLogs => "windows_event_logs",
+                CliProcessorGroup::Browsers => "browser_activity",
+                CliProcessorGroup::Email => "email",
+                CliProcessorGroup::LnkJumpLists => "lnk_jump_lists",
+                CliProcessorGroup::Prefetch => "prefetch",
+                CliProcessorGroup::ScheduledTasks => "scheduled_tasks",
+                CliProcessorGroup::Srum => "srum_network",
+                CliProcessorGroup::Identities => "accounts_identity",
+                CliProcessorGroup::Linux => "linux_system_artifacts",
+                CliProcessorGroup::AwsCloud => "aws_cloud_artifacts",
+                CliProcessorGroup::Archives => "archives_containers",
+                CliProcessorGroup::Documents => "office_documents",
+                CliProcessorGroup::ContentCapture => "hashing_content_capture",
+            };
+            assert!(
+                implemented.contains(&key),
+                "{key} is not an implemented catalog key"
+            );
+            assert!(!mapped.contains(&key), "{key} mapped twice");
+            mapped.push(key);
+            let (_, groups) = resolve_processor_selection(
+                CliProcessingPreset::FullForensic,
+                &[*variant],
+                false,
+                false,
+                false,
+            );
+            assert_eq!(
+                groups.get_by_key(key),
+                Some(true),
+                "variant {variant:?} must enable {key}"
+            );
+        }
+        assert_eq!(mapped.len(), implemented.len());
+
+        // CLI preset names resolve to the canonical presets (no CLI-only
+        // preset semantics for named presets).
+        for (cli_preset, canonical) in [
+            (CliProcessingPreset::FullForensic, "full_forensic"),
+            (CliProcessingPreset::IrTriage, "ir_triage"),
+            (CliProcessingPreset::CollectedTriage, "collected_triage"),
+            (
+                CliProcessingPreset::FilesystemMetadataOnly,
+                "filesystem_metadata_only",
+            ),
+        ] {
+            let resolved: ProcessingPreset = cli_preset.into();
+            assert_eq!(resolved.as_str(), canonical);
+        }
+    }
+
+    #[test]
     fn deep_search_cli_defaults_to_all_and_preserves_explicit_limit() {
         let defaults = parsed_deep_args(&[]);
         assert_eq!(defaults.max_results, 0);
@@ -1822,7 +265,14 @@ mod tests {
 
     #[test]
     fn cli_process_status_marks_optional_parser_partial_at_top_level() -> Result<()> {
-        let tracker = cli_progress_tracker(1, "process-test");
+        let ctx = OutputContext::test_context(
+            OutputFormat::Json,
+            ProgressModeArg::None,
+            false,
+            true,
+            false,
+        );
+        let tracker = cli_progress_tracker(1, "process-test", &ctx);
         tracker.finish(JobProgressState::CompleteWithDiagnostics);
         let mut output = serde_json::json!({
             "entries_indexed": 42,
@@ -1940,7 +390,6 @@ mod tests {
             },
         )?;
 
-        // Renamed history database that the examiner specifically selects
         let renamed_history = profile_dir.join("examiner-renamed.db");
         let conn = rusqlite::Connection::open(&renamed_history)?;
         conn.execute_batch(
@@ -1953,7 +402,6 @@ mod tests {
         )?;
         drop(conn);
 
-        // Sibling conventional History database
         let sibling_history = profile_dir.join("History");
         let conn = rusqlite::Connection::open(&sibling_history)?;
         conn.execute_batch(
@@ -1966,13 +414,11 @@ mod tests {
         )?;
         drop(conn);
 
-        // Sibling Bookmarks
         fs::write(
             profile_dir.join("Bookmarks"),
             r#"{"roots":{"bookmark_bar":{"children":[{"type":"url","name":"Sibling Bookmark","url":"https://sibling.example/bm"}]}}}"#,
         )?;
 
-        // Execute CLI add evidence with exact renamed file
         let outcome = execute_add_evidence(&AddEvidenceArgs {
             case: case_path.clone(),
             path: renamed_history.clone(),
@@ -1998,7 +444,6 @@ mod tests {
             }
         }
 
-        // Verify that evidence source in case is the exact file, not its parent directory
         let evidence = list_evidence(&case_path)?;
         assert_eq!(evidence.len(), 1);
         assert_eq!(evidence[0].source_kind, "browser_history");
@@ -2007,7 +452,6 @@ mod tests {
             renamed_history.canonicalize()?
         );
 
-        // Verify entries in case: only the visit from renamed_history is present
         let entries = kdft_case::list_filesystem_entries(&case_path, Some(evidence[0].id))?;
         assert!(entries.iter().any(|entry| {
             entry.metadata_json["artifact_kind"].as_str() == Some("browser_history_visit")
@@ -2085,8 +529,6 @@ mod tests {
     }
 
     fn sample_volumes_report() -> EvidenceVolumesReport {
-        use kdft_desktop_core::processing::VolumeLvmDetails;
-
         EvidenceVolumesReport {
             evidence_id: 2,
             source_kind: "image".to_string(),
@@ -2094,7 +536,6 @@ mod tests {
             volumes: vec![
                 VolumeInclusion {
                     volume_index: 0,
-                    // Misleading display name must never imply an LVM role.
                     name: "001-lvm-vg0-not-really-lvm".to_string(),
                     filesystem: "EXT".to_string(),
                     start_offset: 1_048_576,
@@ -2173,7 +614,6 @@ mod tests {
         let volumes = json["volumes"].as_array().context("volumes array")?;
         assert_eq!(volumes.len(), 4);
 
-        // Misleading name on physical partition keeps physical_partition role and null lvm.
         assert_eq!(volumes[0]["volume_index"], 0);
         assert_eq!(volumes[0]["role"], "physical_partition");
         assert_eq!(volumes[0]["partition_number_one_based"], 1);
@@ -2187,11 +627,9 @@ mod tests {
         assert_eq!(volumes[0]["browsable"], true);
         assert!(volumes[0]["lvm"].is_null());
 
-        // LVM2 PV container.
         assert_eq!(volumes[1]["role"], "lvm_physical_volume");
         assert!(volumes[1]["lvm"].is_null());
 
-        // LVM logical volume with structured LVM metadata.
         assert_eq!(volumes[2]["volume_index"], 2);
         assert_eq!(volumes[2]["role"], "lvm_logical_volume");
         assert_eq!(volumes[2]["partition_number_one_based"], 2);
@@ -2208,7 +646,6 @@ mod tests {
         assert_eq!(volumes[2]["lvm"]["reader_supported"], true);
         assert_eq!(volumes[2]["lvm"]["warning"], "sparse extent note");
 
-        // Locked BitLocker volume exposes only lock booleans, never key/credential fields.
         let bitlocker_obj = volumes[3].as_object().context("bitlocker object")?;
         assert_eq!(bitlocker_obj["is_bitlocker"], true);
         assert_eq!(bitlocker_obj["unlocked_for_session"], false);
@@ -2223,9 +660,10 @@ mod tests {
         let report = sample_volumes_report();
         let text = format_evidence_volumes_human(&report);
 
-        // Distinct explicit roles; misleading volume #0 name remains a physical partition.
         assert!(
-            text.contains("Volume #0 | role: physical partition | partition: #1 | name: 001-lvm-vg0-not-really-lvm"),
+            text.contains(
+                "Volume #0 | role: physical partition | partition: #1 | name: 001-lvm-vg0-not-really-lvm"
+            ),
             "{text}"
         );
         assert!(
@@ -2235,11 +673,11 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("Volume #2 | role: LVM logical volume | parent partition: #2 | name: 002-lvm-vg0-lv_root"),
+            text.contains(
+                "Volume #2 | role: LVM logical volume | parent partition: #2 | name: 002-lvm-vg0-lv_root"
+            ),
             "{text}"
         );
-
-        // LV reports VG, LV, parent geometry, browsable/supported state, warning, and unavailable coordinates.
         assert!(text.contains("LVM: VG vg0 / LV lv_root (PV pv0)"), "{text}");
         assert!(
             text.contains(
@@ -2253,11 +691,11 @@ mod tests {
         );
         assert!(text.contains("Warning: sparse extent note"), "{text}");
         assert!(
-            text.contains("Physical, filesystem-volume, and decoded-media offsets are unavailable for LVM logical bytes"),
+            text.contains(
+                "Physical, filesystem-volume, and decoded-media offsets are unavailable for LVM logical bytes"
+            ),
             "{text}"
         );
-
-        // Locked BitLocker reports only locked/unavailable state and no credential material.
         assert!(
             text.contains("Access: locked (BitLocker volume is locked and unavailable)"),
             "{text}"
@@ -2278,7 +716,6 @@ mod tests {
             std::env::temp_dir().join(format!("kdft-cli-vol-fail-{}-{unique}", std::process::id()));
         fs::create_dir_all(&root)?;
 
-        // Missing case returns clear bounded error without creating a file.
         let missing_case = root.join("missing.kdft");
         let err = execute_evidence_volumes(&EvidenceVolumesArgs {
             case: missing_case.clone(),
@@ -2291,7 +728,6 @@ mod tests {
         assert!(msg.chars().count() <= MAX_VOLUME_DIAGNOSTIC_CHARS + 20);
         assert!(!missing_case.exists());
 
-        // Missing image file for attached image evidence returns clear bounded error.
         let case_path = root.join("case.kdft");
         create_case(
             &case_path,
@@ -2317,7 +753,6 @@ mod tests {
                 notes: None,
             },
         )?;
-        // Undecodable VMDK descriptor (missing extents) must fail clearly and boundedly.
         let undecodable_err = execute_evidence_volumes(&EvidenceVolumesArgs {
             case: case_path.clone(),
             evidence_id: ev_id,
@@ -2354,7 +789,6 @@ mod tests {
             },
         )?;
 
-        // 1. Non-image folder evidence remains backward-compatible.
         let folder = root.join("triage-folder");
         fs::create_dir_all(&folder)?;
         fs::write(folder.join("sample.txt"), b"hello")?;
@@ -2368,17 +802,15 @@ mod tests {
             },
         )?;
 
-        // 2. Minimal MBR raw image with one Linux partition holding an EXT magic superblock.
         let img_path = root.join("disk.img");
         let partition_start: usize = 2048 * 512;
         let partition_size: usize = 2048 * 512;
         let mut disk = vec![0u8; partition_start + partition_size];
-        disk[446 + 4] = 0x83; // Linux partition type
+        disk[446 + 4] = 0x83;
         disk[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());
         disk[446 + 12..446 + 16].copy_from_slice(&2048u32.to_le_bytes());
         disk[510] = 0x55;
         disk[511] = 0xAA;
-        // EXT magic 0xEF53 at partition_start + 0x438.
         disk[partition_start + 0x438..partition_start + 0x43A]
             .copy_from_slice(&0xEF53u16.to_le_bytes());
         fs::write(&img_path, &disk)?;
@@ -2403,7 +835,6 @@ mod tests {
         drop(ro_conn_before);
         let entries_before = filesystem_entry_count(&case_path)?;
 
-        // Inspect non-image evidence.
         let folder_report = execute_evidence_volumes(&EvidenceVolumesArgs {
             case: case_path.clone(),
             evidence_id: folder_ev,
@@ -2413,7 +844,6 @@ mod tests {
         assert_eq!(folder_report.volume_count, 0);
         assert!(folder_report.volumes.is_empty());
 
-        // Inspect image evidence.
         let image_report = execute_evidence_volumes(&EvidenceVolumesArgs {
             case: case_path.clone(),
             evidence_id: image_ev,
@@ -2428,7 +858,6 @@ mod tests {
         assert_eq!(image_report.volumes[0].start_offset, partition_start as u64);
         assert_eq!(image_report.volumes[0].size_bytes, partition_size as u64);
 
-        // Verify zero mutations: case generation, job count, entry count, case bytes, and image bytes are identical.
         let case_bytes_after = fs::read(&case_path)?;
         let ro_conn_after = rusqlite::Connection::open_with_flags(
             &case_path,
@@ -2498,8 +927,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "kdft-cli-collected-triage-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
                 .expect("clock")
                 .as_nanos()
         ));
@@ -2557,20 +986,21 @@ mod tests {
             csv_dir.to_str().unwrap(),
             "--json",
         ])?;
+        let out_ctx = OutputContext::resolve(&cli.global, true);
         let proc_args = match cli.command {
             Command::Evidence {
                 command: EvidenceCommand::Process(args),
             } => args,
             other => panic!("unexpected command: {other:?}"),
         };
-        let output = execute_process_evidence(&proc_args)?;
+        let (output, exit_code) = execute_process_evidence(&proc_args, &out_ctx)?;
+        assert_eq!(exit_code, CliExitCode::Success);
         assert_eq!(output["processing_preset"], "collected_triage");
         assert_eq!(output["cancelled"], false);
         assert!(csv_dir.join("triage_manifest.csv").is_file());
         assert!(csv_dir.join("windows_artifacts.csv").is_file());
         assert!(csv_dir.join("triage_provenance_index.csv").is_file());
 
-        // Also test `kdft evidence perf-summary --export-json ... --export-csv ...`
         let perf_json = root.join("perf.json");
         let perf_csv = root.join("perf.csv");
         let perf_cli = Cli::try_parse_from([
@@ -2611,7 +1041,397 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn global_format_progress_and_terminal_escaping_rules_are_enforced() -> Result<()> {
+        // Legacy --json resolves to Json when --format is omitted.
+        let global_default = GlobalOptionsArgs::default();
+        assert_eq!(
+            OutputContext::resolve(&global_default, true).format,
+            OutputFormat::Json
+        );
+        assert_eq!(
+            OutputContext::resolve(&global_default, false).format,
+            OutputFormat::Human
+        );
+
+        // Explicit --format jsonl takes precedence.
+        let global_jsonl = GlobalOptionsArgs {
+            format: Some(OutputFormatArg::Jsonl),
+            ..Default::default()
+        };
+        assert_eq!(
+            OutputContext::resolve(&global_jsonl, false).format,
+            OutputFormat::Jsonl
+        );
+
+        // JSON stdout is never contaminated by auto progress.
+        let json_auto = OutputContext::test_context(
+            OutputFormat::Json,
+            ProgressModeArg::Auto,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(json_auto.effective_progress(), EffectiveProgressMode::None);
+
+        // Human interactive TTY writes progress to stdout (PowerShell-safe, no red stderr).
+        let human_tty = OutputContext::test_context(
+            OutputFormat::Human,
+            ProgressModeArg::Auto,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(
+            human_tty.effective_progress(),
+            EffectiveProgressMode::PlainStdout
+        );
+
+        // Redirected or --non-interactive suppresses progress cleanly.
+        let redirected = OutputContext::test_context(
+            OutputFormat::Human,
+            ProgressModeArg::Auto,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(redirected.effective_progress(), EffectiveProgressMode::None);
+
+        // --progress jsonl with --format jsonl streams JSONL to stdout; with --format json streams to stderr.
+        let jsonl_both = OutputContext::test_context(
+            OutputFormat::Jsonl,
+            ProgressModeArg::Jsonl,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(
+            jsonl_both.effective_progress(),
+            EffectiveProgressMode::JsonlStdout
+        );
+        let json_with_jsonl_prog = OutputContext::test_context(
+            OutputFormat::Json,
+            ProgressModeArg::Jsonl,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(
+            json_with_jsonl_prog.effective_progress(),
+            EffectiveProgressMode::JsonlStderr
+        );
+
+        // --quiet silences even explicit --progress plain.
+        let quiet_ctx = OutputContext::test_context(
+            OutputFormat::Human,
+            ProgressModeArg::Plain,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(quiet_ctx.effective_progress(), EffectiveProgressMode::None);
+
+        // Untrusted ANSI control codes are escaped.
+        assert_eq!(
+            escape_terminal_text("bad\x1b[31mred\x07file.txt"),
+            "bad\\u{001B}[31mred\\u{0007}file.txt"
+        );
+
+        // JSONL progress event is valid JSON.
+        let tracker = cli_progress_tracker(1, "test", &json_auto);
+        let line = format_cli_progress_jsonl(&tracker.snapshot())?;
+        let parsed: serde_json::Value = serde_json::from_str(&line)?;
+        assert_eq!(parsed["event"], "progress");
+        assert_eq!(parsed["state"], "active");
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_plan_is_read_only_deduplicates_lvm_targets_and_discloses_skipped_processors(
+    ) -> Result<()> {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("kdft-cli-plan-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let case_path = root.join("plan_case.kdft");
+        let fixture = kdft_case::test_fixtures::build_lvm_ext_vmdk(&root)?;
+
+        create_case(
+            &case_path,
+            CreateCaseOptions {
+                name: "CLI Evidence Plan Test".to_string(),
+                examiner_name: None,
+                case_number: None,
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )?;
+        let evidence_id = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: fixture.vmdk_path.clone(),
+                kind: EvidenceKind::Image,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )?;
+
+        let case_bytes_before = fs::read(&case_path)?;
+        let cli = Cli::try_parse_from([
+            "kdft",
+            "--format",
+            "json",
+            "evidence",
+            "plan",
+            "--case",
+            case_path.to_str().unwrap(),
+            "--evidence-id",
+            &evidence_id.to_string(),
+            "--preset",
+            "ir-triage",
+            "--all-browsable-volumes",
+        ])?;
+        let plan_args = match cli.command {
+            Command::Evidence {
+                command: EvidenceCommand::Plan(args),
+            } => args,
+            other => panic!("unexpected command: {other:?}"),
+        };
+        let plan = build_evidence_plan(&plan_args)?;
+        assert!(plan.read_only);
+        assert_eq!(plan.preset, "ir_triage");
+        assert_eq!(plan.discovered_volume_count, 2);
+        assert_eq!(plan.selected_volume_indices, vec![1]);
+        assert_eq!(plan.deduplicated_physical_targets.len(), 1);
+        assert_eq!(
+            plan.deduplicated_physical_targets[0].target_role,
+            "lvm2_parent_physical_volume"
+        );
+        assert!(plan
+            .enabled_processors
+            .iter()
+            .any(|p| p.id == "linux_system_artifacts"));
+        assert!(plan
+            .skipped_processors
+            .iter()
+            .any(|p| p.id == "office_documents"));
+        assert!(plan
+            .skipped_processors
+            .iter()
+            .any(|p| p.id == "hashing_content_capture"));
+        assert!(!plan.content_capture_runs);
+        assert!(!plan.unsupported_processors.is_empty());
+        // Shared-catalog coverage: every catalog plan_id appears exactly
+        // once across enabled/skipped/unsupported — in particular the two
+        // unimplemented groups must be disclosed, never silently omitted.
+        {
+            use kdft_desktop_core::PROCESSOR_CATALOG;
+            let mut seen: Vec<&str> = Vec::new();
+            for entry in plan
+                .enabled_processors
+                .iter()
+                .chain(plan.skipped_processors.iter())
+                .chain(plan.unsupported_processors.iter())
+            {
+                assert!(
+                    !seen.contains(&entry.id),
+                    "duplicate plan entry {}",
+                    entry.id
+                );
+                seen.push(entry.id);
+            }
+            for catalog_entry in PROCESSOR_CATALOG.iter() {
+                assert!(
+                    seen.contains(&catalog_entry.plan_id),
+                    "catalog processor {} missing from plan",
+                    catalog_entry.plan_id
+                );
+            }
+            assert!(plan
+                .unsupported_processors
+                .iter()
+                .any(|p| p.id == "sqlite_databases"));
+            assert!(plan
+                .unsupported_processors
+                .iter()
+                .any(|p| p.id == "pictures_media"));
+        }
+
+        let human = format_evidence_plan_human(&plan);
+        assert!(human.contains("Processing Plan (read-only)"));
+        assert!(human.contains("lvm2_parent_physical_volume"));
+        assert!(human.contains("Enabled processors"));
+        assert!(human.contains("Skipped processors"));
+
+        // Verify strictly read-only: case bytes unchanged and zero jobs created.
+        assert_eq!(fs::read(&case_path)?, case_bytes_before);
+
+        // Verify multiple LVM LVs under the same PV deduplicate to 1 physical target.
+        let mut multi_lvm = vec![
+            VolumeInclusion {
+                volume_index: 1,
+                name: "rootvg/rootlv".to_string(),
+                filesystem: "BTRFS".to_string(),
+                start_offset: 1_048_576,
+                size_bytes: 1024,
+                is_bitlocker: false,
+                unlocked_for_session: false,
+                included: false,
+                browsable: true,
+                role: VolumeRole::LvmLogicalVolume,
+                partition_number_one_based: Some(2),
+                lvm: Some(VolumeLvmDetails {
+                    parent_partition_start_offset: 1_048_576,
+                    parent_partition_size_bytes: 8_388_608,
+                    volume_group_name: "rootvg".to_string(),
+                    physical_volume_name: "pv0".to_string(),
+                    logical_volume_name: "rootlv".to_string(),
+                    logical_volume_id: "lv-1".to_string(),
+                    reader_supported: true,
+                    warning: None,
+                }),
+            },
+            VolumeInclusion {
+                volume_index: 2,
+                name: "rootvg/homelv".to_string(),
+                filesystem: "EXT".to_string(),
+                start_offset: 1_048_576,
+                size_bytes: 2048,
+                is_bitlocker: false,
+                unlocked_for_session: false,
+                included: false,
+                browsable: true,
+                role: VolumeRole::LvmLogicalVolume,
+                partition_number_one_based: Some(2),
+                lvm: Some(VolumeLvmDetails {
+                    parent_partition_start_offset: 1_048_576,
+                    parent_partition_size_bytes: 8_388_608,
+                    volume_group_name: "rootvg".to_string(),
+                    physical_volume_name: "pv0".to_string(),
+                    logical_volume_name: "homelv".to_string(),
+                    logical_volume_id: "lv-2".to_string(),
+                    reader_supported: true,
+                    warning: None,
+                }),
+            },
+        ];
+        apply_volume_selection(&mut multi_lvm, &[1, 2], false)?;
+        let dedup = deduplicate_physical_targets(&multi_lvm);
+        assert_eq!(dedup.len(), 1);
+        assert_eq!(dedup[0].source_volume_indices, vec![1, 2]);
+        assert!(apply_volume_selection(&mut multi_lvm, &[99], false).is_err());
+
+        // Plan command must never accept a BitLocker recovery key flag.
+        assert!(Cli::try_parse_from([
+            "kdft",
+            "evidence",
+            "plan",
+            "--case",
+            "case.kdft",
+            "--evidence-id",
+            "1",
+            "--recovery-key",
+            "000000-000000",
+        ])
+        .is_err());
+
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn exit_codes_and_case_busy_locking_behave_cleanly() -> Result<()> {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("kdft-cli-busy-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let case_path = root.join("busy.kdft");
+        let folder = root.join("evidence");
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join("note.txt"), b"hello")?;
+
+        create_case(
+            &case_path,
+            CreateCaseOptions {
+                name: "Busy Case Test".to_string(),
+                examiner_name: None,
+                case_number: None,
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )?;
+        let evidence_id = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: folder.clone(),
+                kind: EvidenceKind::Folder,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )?;
+
+        // Hold an active cross-process case job lock (simulating KDFT Desktop processing).
+        let lock = CaseJobLock::try_acquire(&case_path, evidence_id, "forensic_analysis")?;
+
+        // Read-only `case_info` still succeeds immediately without hanging!
+        let info = case_info(&case_path)?;
+        assert_eq!(info.name, "Busy Case Test");
+
+        // A contending mutating process command fails immediately with CaseBusy exit code!
+        let proc_args = ProcessEvidenceArgs {
+            case: case_path.clone(),
+            evidence_id,
+            max_entries: 0,
+            preset: crate::cli::CliProcessingPreset::FilesystemMetadataOnly,
+            processors: Vec::new(),
+            metadata_only: true,
+            skip_emails: false,
+            registry_full_tree: false,
+            volumes: Vec::new(),
+            all_browsable_volumes: false,
+            rebuild_filesystem_snapshot: false,
+            export_csv_dir: None,
+            json: true,
+        };
+        let out_ctx = OutputContext::test_context(
+            OutputFormat::Json,
+            ProgressModeArg::None,
+            true,
+            true,
+            false,
+        );
+        let err = execute_process_evidence(&proc_args, &out_ctx)
+            .expect_err("contending process must fail fast when lock is held");
+        assert!(err.downcast_ref::<CaseBusyError>().is_some());
+        assert_eq!(classify_error(&err), CliExitCode::CaseBusy);
+        assert_eq!(CliExitCode::CaseBusy.code(), 4);
+
+        // Verify other documented error classifications.
+        let export_err: anyhow::Error =
+            CliCommandError::new(CliExitCode::ExportFailed, "export failed").into();
+        assert_eq!(classify_error(&export_err), CliExitCode::ExportFailed);
+        let integrity_err: anyhow::Error = CliCommandError::new(
+            CliExitCode::IntegrityVerificationFailed,
+            "golden corpus validation did not pass",
+        )
+        .into();
+        assert_eq!(
+            classify_error(&integrity_err),
+            CliExitCode::IntegrityVerificationFailed
+        );
+
+        drop(lock);
+        let _ = fs::remove_dir_all(root);
         Ok(())
     }
 }

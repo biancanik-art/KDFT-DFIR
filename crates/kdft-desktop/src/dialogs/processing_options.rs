@@ -180,7 +180,7 @@ pub fn show(
                         state.preset = ProcessingPreset::FullForensicAnalysis;
                         state.preset.apply(&mut state.groups);
                         state.content_capture_enabled = true;
-                        state.capture_limit = "64 KiB".to_string();
+                        state.capture_limit = "4 KiB".to_string();
                     }
                     if ui.selectable_label(state.preset == ProcessingPreset::IncidentResponseTriage, "IR Triage").clicked() {
                         state.preset = ProcessingPreset::IncidentResponseTriage;
@@ -346,14 +346,14 @@ pub fn show(
                 ui.strong("Limits and Content Capture");
                 let chk_res = ui.checkbox(
                     &mut state.content_capture_enabled,
-                    "Index the first 64 KiB of eligible files for quick content search",
+                    "Index the first 4 KiB of eligible files for quick content search",
                 ).on_hover_text(
                     "Enables bounded prefix capture (up to the limit) for text and hex content indexing into SQLite FTS5 for Deep Search, without buffering full files into memory."
                 );
                 if chk_res.changed() {
                     if state.content_capture_enabled {
                         if state.capture_limit == "Off" {
-                            state.capture_limit = "64 KiB".to_string();
+                            state.capture_limit = "4 KiB".to_string();
                         }
                     } else {
                         state.capture_limit = "Off".to_string();
@@ -368,7 +368,7 @@ pub fn show(
                     egui::ComboBox::from_id_salt("capture_limit_combo")
                         .selected_text(&state.capture_limit)
                         .show_ui(ui, |ui| {
-                            for opt in ["Off", "64 KiB", "256 KiB", "1 MiB"] {
+                            for opt in ["Off", "4 KiB"] {
                                 ui.selectable_value(&mut state.capture_limit, opt.to_string(), opt);
                             }
                         });

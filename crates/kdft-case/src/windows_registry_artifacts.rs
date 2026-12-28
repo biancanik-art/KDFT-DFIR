@@ -17,10 +17,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    active_case_id, add_entry_category, audit_actor, collect_registry_hive_import_with_cancel,
-    ensure_evidence_source, open_existing_case, recover_filesystem_entry_in_session,
-    sanitize_logical_segment, upsert_filesystem_entry, BitLockerProcessingContext,
-    EvidenceReadSession, RecoverEntryOptions, RegistryImportData, RegistryImportEntry,
+    active_case_id, add_entry_category, audit_actor,
+    collect_registry_hive_import_projected_with_cancel, ensure_evidence_source, open_existing_case,
+    recover_filesystem_entry_in_session, sanitize_logical_segment, upsert_filesystem_entry,
+    BitLockerProcessingContext, EvidenceReadSession, RecoverEntryOptions, RegistryImportData,
+    RegistryImportEntry, RegistryImportProjection,
 };
 use shimcache::decode_appcompat_cache;
 use srum::{decode_srum_database, probe_ese_database, SrumDecodeResult};
@@ -1268,14 +1269,20 @@ fn parse_one_hive(
             }
         }
 
-        let import = collect_registry_hive_import_with_cancel(
+        let is_standalone = candidate.logical_path.starts_with("/Registry/");
+        let projection = if is_standalone || scope == RegistryProcessingScope::TargetedArtifacts {
+            RegistryImportProjection::TargetedArtifacts
+        } else {
+            RegistryImportProjection::Full
+        };
+        let import = collect_registry_hive_import_projected_with_cancel(
             &staging_path,
             &candidate.name,
             MAX_EMBEDDED_REGISTRY_ENTRIES,
+            projection,
             active_cancellation_requested,
         )
         .with_context(|| format!("parsing Registry hive {}", candidate.exact_path))?;
-        let is_standalone = candidate.logical_path.starts_with("/Registry/");
         let (mut records, mut counts) =
             derive_hive_records_for_scope(candidate, &import, scope, is_standalone)?;
         fail_if_active_cancellation_requested("Registry external parser dispatch")?;
@@ -1535,6 +1542,32 @@ fn reserve_staging_destination(entry_id: i64, name: &str) -> Result<(PathBuf, Pa
         }
     }
     bail!("could not reserve a unique Registry staging directory")
+}
+
+/// Superset of keys consumed by the specialized derivations below. Keep this
+/// alongside those derivations so targeted extraction never needs to retain
+/// the unrelated generic tree. Complete-tree processing does not use it.
+pub(super) fn targeted_registry_key_is_relevant(hive: &str, path: &str) -> bool {
+    let path = normalized_registry_key(path);
+    match hive.to_ascii_lowercase().as_str() {
+        "amcache.hve" => [
+            "/root/inventoryapplicationfile/",
+            "/root/inventoryapplication/",
+            "/root/file/",
+            "/root/programs/",
+        ]
+        .iter()
+        .any(|marker| path.contains(marker)),
+        "ntuser.dat" | "usrclass.dat" => {
+            path.contains("/software/microsoft/windows/currentversion/explorer")
+                || path.contains("/shell/bagmru")
+                || path.contains("/muicache")
+                || is_startup_registry_key(&path)
+        }
+        "software" => is_startup_registry_key(&path),
+        "system" => path.ends_with("/control/session manager/appcompatcache"),
+        _ => false,
+    }
 }
 
 pub(crate) fn derive_specialized_hive_records(
@@ -3052,7 +3085,7 @@ mod tests {
 
     #[test]
     fn registry_import_checks_cancellation_before_opening_a_hive() {
-        let error = collect_registry_hive_import_with_cancel(
+        let error = super::super::collect_registry_hive_import_with_cancel(
             Path::new("this-hive-must-never-be-opened.dat"),
             "SYSTEM",
             MAX_EMBEDDED_REGISTRY_ENTRIES,
@@ -3283,6 +3316,94 @@ mod tests {
         assert!(records.iter().all(|record| {
             record.metadata["registry_value_file_relative_offset"] == serde_json::json!(4096)
         }));
+    }
+
+    #[test]
+    fn targeted_registry_projection_keeps_every_supported_family() {
+        let paths = [
+            ("Amcache.hve", r"ROOT\Root\InventoryApplicationFile\abc"),
+            ("Amcache.hve", r"ROOT\Root\InventoryApplication\abc"),
+            ("Amcache.hve", r"ROOT\Root\File\abc"),
+            ("Amcache.hve", r"ROOT\Root\Programs\abc"),
+            (
+                "NTUSER.DAT",
+                r"ROOT\Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist\guid\Count",
+            ),
+            (
+                "USRCLASS.DAT",
+                r"ROOT\Local Settings\Software\Microsoft\Windows\Shell\BagMRU\0",
+            ),
+            (
+                "NTUSER.DAT",
+                r"ROOT\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU",
+            ),
+            (
+                "NTUSER.DAT",
+                r"ROOT\Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs\.pdf",
+            ),
+            (
+                "NTUSER.DAT",
+                r"ROOT\Software\Microsoft\Windows\CurrentVersion\Explorer\WordWheelQuery",
+            ),
+            (
+                "NTUSER.DAT",
+                r"ROOT\Software\Microsoft\Windows\CurrentVersion\Explorer\TypedPaths",
+            ),
+            (
+                "NTUSER.DAT",
+                r"ROOT\Software\Microsoft\Windows\CurrentVersion\Explorer\Map Network Drive MRU",
+            ),
+            (
+                "NTUSER.DAT",
+                r"ROOT\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\share",
+            ),
+            (
+                "USRCLASS.DAT",
+                r"ROOT\Local Settings\Software\Microsoft\Windows\Shell\MuiCache",
+            ),
+            (
+                "NTUSER.DAT",
+                r"ROOT\Software\Microsoft\Windows\CurrentVersion\Explorer",
+            ),
+            (
+                "NTUSER.DAT",
+                r"ROOT\Software\Microsoft\Windows\CurrentVersion\Run",
+            ),
+            (
+                "SOFTWARE",
+                r"ROOT\Software\Microsoft\Windows\CurrentVersion\RunOnce",
+            ),
+            (
+                "SOFTWARE",
+                r"ROOT\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run",
+            ),
+            (
+                "SOFTWARE",
+                r"ROOT\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run",
+            ),
+            (
+                "SOFTWARE",
+                r"ROOT\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
+            ),
+            (
+                "SYSTEM",
+                r"ROOT\ControlSet001\Control\Session Manager\AppCompatCache",
+            ),
+        ];
+        for (hive, path) in paths {
+            assert!(
+                targeted_registry_key_is_relevant(hive, path),
+                "{hive}: {path}"
+            );
+            assert!(targeted_registry_key_is_relevant(
+                hive,
+                &path.replace('\\', "/")
+            ));
+            assert!(!targeted_registry_key_is_relevant(
+                hive,
+                r"ROOT\Unrelated\Run\Noise"
+            ));
+        }
     }
 
     #[test]

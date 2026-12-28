@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
 mod artifact_view;
+mod workbench_api;
+#[cfg(test)]
+mod workbench_tests;
 
 use anyhow::{bail, Context, Result};
 use kdft_case::progress::{
@@ -206,11 +209,16 @@ fn print_server_help() {
 struct ServerConfig {
     default_case_path: String,
     default_case_pinned: bool,
+    #[allow(dead_code)]
     default_vhd_sample_path: String,
+    #[allow(dead_code)]
     default_history_path: String,
+    #[allow(dead_code)]
     default_report_path: String,
+    #[allow(dead_code)]
     workspace_root: String,
     progress: ProgressRegistry,
+    workbench_jobs: workbench_api::WorkbenchJobManager,
     auth_token: String,
     exported_reports: Mutex<HashSet<PathBuf>>,
 }
@@ -243,6 +251,7 @@ impl ServerConfig {
                 .into_owned(),
             workspace_root: cwd.to_string_lossy().into_owned(),
             progress: ProgressRegistry::default(),
+            workbench_jobs: workbench_api::WorkbenchJobManager::default(),
             auth_token: random_auth_token()?,
             exported_reports: Mutex::new(HashSet::new()),
         })
@@ -797,10 +806,23 @@ fn bind_listener(host: &str, port: u16) -> Result<(TcpListener, u16)> {
     ) {
         bail!("the KDFT UI can bind only to a loopback host (127.0.0.1, ::1, or localhost)");
     }
+    if port == 0 {
+        let listener = TcpListener::bind((host, 0))
+            .with_context(|| format!("could not bind local UI server on {host}:0"))?;
+        let bound_port = listener
+            .local_addr()
+            .context("reading OS-assigned local UI port")?
+            .port();
+        return Ok((listener, bound_port));
+    }
     for offset in 0..25_u16 {
         let candidate = port.saturating_add(offset);
         if let Ok(listener) = TcpListener::bind((host, candidate)) {
-            return Ok((listener, candidate));
+            let bound_port = listener
+                .local_addr()
+                .map(|addr| addr.port())
+                .unwrap_or(candidate);
+            return Ok((listener, bound_port));
         }
     }
     bail!("could not bind local UI server starting at {host}:{port}");
@@ -973,6 +995,13 @@ fn authorize_request(
         let expected = format!("http://{}", host.to_ascii_lowercase());
         if origin.to_ascii_lowercase() != expected {
             return Err(json_error(403, "cross-origin requests are not allowed"));
+        }
+    }
+    if request.method == "POST" {
+        if let Some(fetch_site) = request.headers.get("sec-fetch-site") {
+            if fetch_site.eq_ignore_ascii_case("cross-site") {
+                return Err(json_error(403, "cross-site mutations are not allowed"));
+            }
         }
     }
 
@@ -1253,6 +1282,96 @@ fn route_request(mut request: HttpRequest, config: &ServerConfig) -> HttpRespons
             api_response(api_export_report(&mut request.body, config))
         }
         ("POST", "/api/report/open") => api_response(api_open_report(&mut request.body, config)),
+        ("GET", "/api/workbench/case/summary") => {
+            api_response(workbench_api::api_wb_case_summary(&query))
+        }
+        ("POST", "/api/workbench/case/reconcile") => {
+            api_response(workbench_api::api_wb_case_reconcile(&mut request.body))
+        }
+        ("GET", "/api/workbench/evidence/volumes") => {
+            api_response(workbench_api::api_wb_evidence_volumes(&query))
+        }
+        ("POST", "/api/workbench/evidence/integrity") => {
+            api_response(workbench_api::api_wb_evidence_integrity(&mut request.body))
+        }
+        ("POST", "/api/workbench/browse/dir") => {
+            api_response(workbench_api::api_wb_browse_dir(&mut request.body))
+        }
+        ("POST", "/api/workbench/process/plan") => {
+            api_response(workbench_api::api_wb_process_plan(&mut request.body))
+        }
+        ("POST", "/api/workbench/process/start") => {
+            let parsed = parse_json_body::<workbench_api::StartProcessRequest>(&mut request.body);
+            api_response(parsed.and_then(|req| config.workbench_jobs.start_job(req)))
+        }
+        ("GET", "/api/workbench/process/status") => {
+            let result = query
+                .get("job_token")
+                .map(String::as_str)
+                .context("job_token query parameter is required")
+                .and_then(|token| config.workbench_jobs.status(token));
+            api_response(result)
+        }
+        ("POST", "/api/workbench/process/cancel") => api_response(
+            workbench_api::api_wb_process_cancel(&mut request.body, &config.workbench_jobs),
+        ),
+        ("GET", "/api/workbench/process/history") => {
+            api_response(workbench_api::api_wb_process_history(&query))
+        }
+        ("GET", "/api/workbench/artifacts/tree") => {
+            api_response(workbench_api::api_wb_artifacts_tree(&query))
+        }
+        ("POST", "/api/workbench/artifacts/page") => {
+            api_response(workbench_api::api_wb_artifacts_page(&mut request.body))
+        }
+        ("POST", "/api/workbench/artifacts/export-csv") => api_response(
+            workbench_api::api_wb_artifacts_export_csv(&mut request.body, config),
+        ),
+        ("POST", "/api/workbench/bytes/read") => {
+            api_response(workbench_api::api_wb_bytes_read(&mut request.body))
+        }
+        ("POST", "/api/workbench/bytes/text-preview") => {
+            api_response(workbench_api::api_wb_bytes_text_preview(&mut request.body))
+        }
+        ("POST", "/api/workbench/bytes/strings") => {
+            api_response(workbench_api::api_wb_bytes_strings(&mut request.body))
+        }
+        ("GET", "/api/workbench/entry/detail") => {
+            api_response(workbench_api::api_wb_entry_detail(&query))
+        }
+        ("POST", "/api/workbench/search/deep") => {
+            api_response(workbench_api::api_wb_search_deep(&mut request.body))
+        }
+        ("GET", "/api/workbench/timeline/facets") => {
+            api_response(workbench_api::api_wb_timeline_facets(&query))
+        }
+        ("POST", "/api/workbench/timeline/query") => {
+            api_response(workbench_api::api_wb_timeline_query(&mut request.body))
+        }
+        ("POST", "/api/workbench/timeline/export-csv") => api_response(
+            workbench_api::api_wb_timeline_export_csv(&mut request.body, config),
+        ),
+        ("GET", "/api/workbench/reports/preview") => {
+            api_response(workbench_api::api_wb_reports_preview(&query))
+        }
+        ("POST", "/api/workbench/reports/export") => api_response(
+            workbench_api::api_wb_reports_export(&mut request.body, config),
+        ),
+        ("GET", "/api/workbench/exports/download") => {
+            match workbench_api::api_wb_export_download(&query, config) {
+                Ok((content_type, file_name, body)) => HttpResponse {
+                    status: 200,
+                    reason: "OK",
+                    content_type,
+                    body,
+                    headers: vec![(
+                        "Content-Disposition",
+                        format!("attachment; filename=\"{file_name}\""),
+                    )],
+                },
+                Err(err) => api_error_response(&err),
+            }
+        }
         ("GET", "/favicon.ico") => HttpResponse {
             status: 204,
             reason: "No Content",
@@ -2465,8 +2584,8 @@ static PICK_DIALOG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 
 fn api_pick_path(query: &HashMap<String, String>) -> Result<PickResult> {
     let mode = query.get("mode").map(String::as_str).unwrap_or("file");
-    if mode != "file" && mode != "folder" {
-        bail!("mode must be file or folder");
+    if mode != "file" && mode != "folder" && mode != "save_file" {
+        bail!("mode must be file, folder, or save_file");
     }
     let filter = query.get("filter").map(String::as_str).unwrap_or("any");
     let start = query.get("start").map(String::as_str).unwrap_or("");
@@ -2492,6 +2611,9 @@ fn run_native_pick_dialog(mode: &str, filter: &str, start: &str) -> Result<Optio
             let patterns = "History;History.db;places.sqlite;*.sqlite;*.sqlite3;*.db;*.db3";
             format!("Browser history databases ({patterns})|{patterns}|All files (*.*)|*.*")
         }
+        "case" => {
+            "KDFT cases (*.kdft;*.sqlite;*.db)|*.kdft;*.sqlite;*.db|All files (*.*)|*.*".to_string()
+        }
         _ => "All files (*.*)|*.*".to_string(),
     };
     // Single-quoted PowerShell strings only terminate on a quote; doubling
@@ -2501,6 +2623,11 @@ fn run_native_pick_dialog(mode: &str, filter: &str, start: &str) -> Result<Optio
         .filter(|ch| !ch.is_control())
         .collect::<String>()
         .replace('\'', "''");
+    let dialog_type = if mode == "save_file" {
+        "SaveFileDialog"
+    } else {
+        "OpenFileDialog"
+    };
     let dialog_body = if mode == "folder" {
         // OpenFileDialog with a placeholder file name doubles as a modern
         // Explorer folder picker; FolderBrowserDialog on .NET Framework is the
@@ -2513,6 +2640,10 @@ $dialog.FileName = 'Select this folder'
 $dialog.AddExtension = $false
 $dialog.Filter = 'Folders|*.kdft-folder-picker'"#
             .to_string()
+    } else if mode == "save_file" {
+        format!(
+            "$dialog.Title = 'Save KDFT case as'\n$dialog.OverwritePrompt = $true\n$dialog.AddExtension = $true\n$dialog.DefaultExt = 'kdft'\n$dialog.Filter = '{ps_filter}'"
+        )
     } else {
         format!(
             "$dialog.Title = 'Select evidence file'\n$dialog.CheckFileExists = $true\n$dialog.Filter = '{ps_filter}'"
@@ -2521,11 +2652,12 @@ $dialog.Filter = 'Folders|*.kdft-folder-picker'"#
     let script = format!(
         r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Windows.Forms | Out-Null
-$dialog = New-Object System.Windows.Forms.OpenFileDialog
+$dialog = New-Object System.Windows.Forms.{dialog_type}
 $dialog.RestoreDirectory = $true
 {dialog_body}
 $start = '{ps_start}'
 if ($start) {{
+  if ('{mode}' -eq 'save_file') {{ $dialog.FileName = [System.IO.Path]::GetFileName($start) }}
   if (Test-Path -LiteralPath $start -PathType Container) {{ $dialog.InitialDirectory = $start }}
   else {{
     $parent = $null
@@ -2598,15 +2730,15 @@ if ($result -eq [System.Windows.Forms.DialogResult]::OK) {{
 #[cfg(not(windows))]
 #[cfg(target_os = "macos")]
 fn run_native_pick_dialog(mode: &str, _filter: &str, start: &str) -> Result<Option<String>> {
-    let prompt = if mode == "folder" {
-        "Select folder"
-    } else {
-        "Select evidence file"
+    let prompt = match mode {
+        "folder" => "Select folder",
+        "save_file" => "Save KDFT case as",
+        _ => "Select evidence file",
     };
-    let command = if mode == "folder" {
-        "choose folder"
-    } else {
-        "choose file"
+    let command = match mode {
+        "folder" => "choose folder",
+        "save_file" => "choose file name",
+        _ => "choose file",
     };
     let mut script = format!(
         "POSIX path of ({command} with prompt \"{}\"",
@@ -2665,7 +2797,9 @@ fn picker_existing_start_location(start: &str) -> Option<String> {
             .filter(|parent| parent.exists())
             .map(|parent| parent.to_string_lossy().to_string())
     } else {
-        None
+        path.parent()
+            .filter(|parent| parent.exists())
+            .map(|parent| parent.to_string_lossy().to_string())
     }
 }
 
@@ -2699,7 +2833,12 @@ fn run_zenity_pick_dialog(mode: &str, filter: &str, start: &str) -> Result<Optio
     if mode == "folder" {
         command.arg("--directory");
     }
-    if let Some(location) = picker_existing_start_location(start) {
+    if mode == "save_file" {
+        command.args(["--save", "--confirm-overwrite"]);
+    }
+    if mode == "save_file" && !start.trim().is_empty() {
+        command.arg(format!("--filename={}", start.trim()));
+    } else if let Some(location) = picker_existing_start_location(start) {
         let filename = if location.ends_with('/') {
             location
         } else {
@@ -2707,12 +2846,16 @@ fn run_zenity_pick_dialog(mode: &str, filter: &str, start: &str) -> Result<Optio
         };
         command.arg(format!("--filename={filename}"));
     }
-    if mode == "file" && filter == "image" {
+    if mode != "folder" && filter == "image" {
         command.arg("--file-filter=Disk images | *.E01 *.EX01 *.L01 *.dd *.raw *.img *.001 *.vhd *.vhdx *.vmdk *.vdi *.iso");
         command.arg("--file-filter=All files | *");
     }
-    if mode == "file" && filter == "browser_history" {
+    if mode != "folder" && filter == "browser_history" {
         command.arg("--file-filter=Browser history databases | History History.db places.sqlite *.sqlite *.sqlite3 *.db *.db3");
+        command.arg("--file-filter=All files | *");
+    }
+    if mode != "folder" && filter == "case" {
+        command.arg("--file-filter=KDFT cases | *.kdft *.sqlite *.db");
         command.arg("--file-filter=All files | *");
     }
     let output = command.output().context("launching zenity file dialog")?;
@@ -2724,10 +2867,14 @@ fn run_kdialog_pick_dialog(mode: &str, start: &str) -> Result<Option<String>> {
     let mut command = Command::new("kdialog");
     if mode == "folder" {
         command.arg("--getexistingdirectory");
+    } else if mode == "save_file" {
+        command.arg("--getsavefilename");
     } else {
         command.arg("--getopenfilename");
     }
-    if let Some(location) = picker_existing_start_location(start) {
+    if mode == "save_file" && !start.trim().is_empty() {
+        command.arg(start.trim());
+    } else if let Some(location) = picker_existing_start_location(start) {
         command.arg(location);
     }
     let output = command.output().context("launching kdialog file dialog")?;
@@ -3404,7 +3551,7 @@ fn api_process_evidence_tracked(
     unlock: UnlockOnly,
     tracker: &JobProgressTracker,
 ) -> Result<serde_json::Value> {
-    let processor_selection = resolved_processor_selection(request)?;
+    let (resolved_preset, processor_selection) = resolved_preset_and_selection(request)?;
     let stage_count = process_stage_count(request, &processor_selection);
     let mut stage_index = 1_usize;
     let inventory_stage = if processor_selection.hashing_content_capture {
@@ -3442,7 +3589,7 @@ fn api_process_evidence_tracked(
             capture_content: processor_selection.hashing_content_capture,
             parse_emails: processor_selection.email,
             parse_browsers: processor_selection.browser_activity,
-            targeted_triage: request.processing_preset.as_deref() == Some("ir_triage"),
+            targeted_triage: resolved_preset == ProcessingPreset::IncidentResponseTriage,
         },
         bitlocker_ctx,
     )?;
@@ -3649,34 +3796,40 @@ fn response_contains_truncated_pass(response: &serde_json::Value) -> bool {
 }
 
 fn processing_preset(value: &str) -> Result<ProcessingPreset> {
-    match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-        "full" | "full_forensic" | "full_forensic_analysis" => {
-            Ok(ProcessingPreset::FullForensicAnalysis)
-        }
-        "ir" | "triage" | "ir_triage" | "incident_response_triage" => {
-            Ok(ProcessingPreset::IncidentResponseTriage)
-        }
-        "collected_triage" => Ok(ProcessingPreset::CollectedTriage),
-        "filesystem" | "filesystem_only" | "filesystem_metadata_only" => {
-            Ok(ProcessingPreset::FilesystemMetadataOnly)
-        }
-        "custom" => Ok(ProcessingPreset::Custom),
-        other => bail!(
-            "unsupported processing_preset '{other}'; expected full_forensic, ir_triage, collected_triage, filesystem_metadata_only, or custom"
-        ),
-    }
+    // Canonical preset-name parsing lives in the shared engine contract so
+    // kdft-ui aliases can never drift from Desktop/CLI identifiers.
+    ProcessingPreset::from_name(value)
 }
 
 /// Resolve the web request into the exact processor-group model used by the
 /// desktop application. Older API clients keep their historical coarse
 /// switches, while current clients can send the complete shared selection.
-fn resolved_processor_selection(
+/// The resolved preset enum is returned alongside the groups so preset-gated
+/// engine behavior (IR targeted collection) follows the shared contract
+/// instead of a raw request-string comparison.
+fn resolved_preset_and_selection(
     request: &ProcessEvidenceRequest,
-) -> Result<ProcessorGroupSelection> {
+) -> Result<(ProcessingPreset, ProcessorGroupSelection)> {
+    // An explicit complete selection goes through the shared resolver: it
+    // keeps the named preset only when it exactly matches that preset's
+    // canonical selection, otherwise it is truthfully Custom. Legacy coarse
+    // overlays never override an explicit complete selection (as before).
+    if let Some(explicit) = request.processor_selection.as_ref() {
+        let preset = match request.processing_preset.as_deref() {
+            Some(value) => processing_preset(value)?,
+            None => ProcessingPreset::Custom,
+        };
+        return Ok(kdft_desktop_core::resolve_preset_selection(
+            preset,
+            Some(explicit),
+        ));
+    }
     let mut groups = ProcessorGroupSelection::default();
     let has_named_preset = request.processing_preset.is_some();
-    if let Some(value) = request.processing_preset.as_deref() {
-        processing_preset(value)?.apply(&mut groups);
+    let preset = if let Some(value) = request.processing_preset.as_deref() {
+        let preset = processing_preset(value)?;
+        preset.apply(&mut groups);
+        preset
     } else {
         // Requests from pre-Linux/AWS clients have no way to express these
         // new processor groups. Preserve their historical Windows-focused
@@ -3685,7 +3838,8 @@ fn resolved_processor_selection(
         // shared processor selection below.
         groups.linux_system_artifacts = false;
         groups.aws_cloud_artifacts = false;
-    }
+        ProcessingPreset::Custom
+    };
 
     // Backward-compatible legacy overlays. Omitted switches retain the chosen
     // preset. The old Windows switch intentionally maps to every Windows
@@ -3730,10 +3884,13 @@ fn resolved_processor_selection(
         groups.srum_network = legacy_content_default;
     }
 
-    if let Some(explicit) = request.processor_selection.as_ref() {
-        groups = explicit.clone();
-    }
-    Ok(groups)
+    Ok((preset, groups))
+}
+
+fn resolved_processor_selection(
+    request: &ProcessEvidenceRequest,
+) -> Result<ProcessorGroupSelection> {
+    Ok(resolved_preset_and_selection(request)?.1)
 }
 
 fn windows_artifact_processing_enabled(groups: &ProcessorGroupSelection) -> bool {
@@ -5152,7 +5309,7 @@ fn api_deep_search(body: &mut [u8]) -> Result<kdft_case::DeepSearchPage> {
     let request: DeepSearchRequest = parse_json_body(&mut body.to_vec())?;
     let case_path = request_path(&request.case_path, "case_path")?;
     let page_size = request.max_results.unwrap_or(200);
-    kdft_case::deep_search_page(
+    kdft_case::deep_search_page_read_only(
         &case_path,
         DeepSearchOptions {
             query: request.query,
@@ -6130,10 +6287,10 @@ mod tests {
         cached_indexed_directory, external_preview_extension, external_preview_output_path,
         inline_script_json, normalize_request_path, normalized_browser_profile_identity,
         observed_browser_profile_count, process_stage_count, registry_processing_enabled,
-        resolved_processor_selection, run_optional_processing_pass, safe_external_preview_name,
-        trim_balanced_path_quotes, validate_bitlocker_raster_preview,
-        windows_artifact_processing_enabled, ProcessEvidenceRequest, ServerArgs, ServerConfig,
-        StreamingDiagnosticLog, INDEX_HTML,
+        resolved_preset_and_selection, resolved_processor_selection, run_optional_processing_pass,
+        safe_external_preview_name, trim_balanced_path_quotes, validate_bitlocker_raster_preview,
+        windows_artifact_processing_enabled, ProcessEvidenceRequest, ProcessingPreset, ServerArgs,
+        ServerConfig, StreamingDiagnosticLog, INDEX_HTML,
     };
     use super::{DeepSearchRequest, ProgressRegistry, RawSearchRequest};
     use kdft_case::progress::{JobProgressState, JobProgressTracker};
@@ -6677,6 +6834,28 @@ mod tests {
         assert!(!groups.archives_containers);
         assert!(!groups.office_documents);
         assert!(!groups.hashing_content_capture);
+    }
+
+    #[test]
+    fn legacy_preset_resolution_follows_shared_contract_for_targeted_triage() {
+        // Hyphenated preset spellings must resolve to the canonical IR preset
+        // (targeted collection), not depend on a raw "ir_triage" string.
+        let mut request = processing_request(false, None, None, None);
+        request.processing_preset = Some("ir-triage".to_string());
+        request.processor_selection =
+            Some(ProcessingPreset::IncidentResponseTriage.applied_selection());
+        let (preset, groups) = resolved_preset_and_selection(&request).unwrap();
+        assert_eq!(preset, ProcessingPreset::IncidentResponseTriage);
+        assert!(groups.linux_system_artifacts);
+
+        // An explicit selection that differs from the named preset is
+        // truthfully Custom under the shared resolver.
+        let mut altered = ProcessingPreset::IncidentResponseTriage.applied_selection();
+        altered.email = true;
+        request.processor_selection = Some(altered.clone());
+        let (preset, groups) = resolved_preset_and_selection(&request).unwrap();
+        assert_eq!(preset, ProcessingPreset::Custom);
+        assert_eq!(groups, altered);
     }
 
     #[test]
@@ -9944,12 +10123,36 @@ fn json_ok<T: Serialize>(value: T) -> HttpResponse {
     }
 }
 
+fn api_error_response(err: &anyhow::Error) -> HttpResponse {
+    if err
+        .downcast_ref::<kdft_case::case_lock::CaseBusyError>()
+        .is_some()
+        || err.chain().any(|cause| {
+            cause
+                .downcast_ref::<kdft_case::case_lock::CaseBusyError>()
+                .is_some()
+        })
+    {
+        return json_error(409, &workbench_api::bound_text(&format!("{err:#}"), 512));
+    }
+    let rendered = format!("{err:#}");
+    let lower = rendered.to_ascii_lowercase();
+    if lower.starts_with("forbidden:") || lower.contains("forbidden:") {
+        return json_error(403, &workbench_api::bound_text(&rendered, 512));
+    }
+    if lower.contains("database is locked")
+        || lower.contains("database table is locked")
+        || lower.contains("case is currently busy")
+    {
+        return json_error(409, &workbench_api::bound_text(&rendered, 512));
+    }
+    json_error(400, &workbench_api::bound_text(&rendered, 512))
+}
+
 fn api_response<T: Serialize>(result: Result<T>) -> HttpResponse {
     match result {
         Ok(value) => json_ok(value),
-        // {err:#} keeps the cause chain (e.g. "... : No such file or directory")
-        // so the UI notice explains WHY, not just where, an operation failed.
-        Err(err) => json_error(400, &format!("{err:#}")),
+        Err(err) => api_error_response(&err),
     }
 }
 
@@ -9959,12 +10162,14 @@ fn json_error(status: u16, message: &str) -> HttpResponse {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         413 => "Content Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Error",
     };
-    let body = serde_json::to_vec(&json!({ "ok": false, "error": message }))
+    let bounded = workbench_api::bound_text(message, 512);
+    let body = serde_json::to_vec(&json!({ "ok": false, "error": bounded }))
         .unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"serialization failed\"}".to_vec());
     HttpResponse {
         status,
@@ -10065,19 +10270,23 @@ fn api_evidence_status_wraps_latest_progress_snapshot_in_progress_object() {
     assert_eq!(progress["total_items"], 100);
 }
 
+const WORKBENCH_HTML: &str = include_str!("frontend/workbench.html");
+const WORKBENCH_CSS: &str = include_str!("frontend/workbench.css");
+const WORKBENCH_JS: &str = include_str!("frontend/workbench.js");
+
 fn index_html(config: &ServerConfig) -> String {
+    // Do not expose local workspace or sample paths in the unauthenticated
+    // HTML shell; keep only the explicitly pinned case path (if passed via
+    // `--case`) and classifier version.
     let bootstrap = json!({
         "defaultCasePath": config.default_case_path,
         "defaultCasePinned": config.default_case_pinned,
-        "defaultVhdSamplePath": config.default_vhd_sample_path,
-        "defaultHistoryPath": config.default_history_path,
-        "defaultReportPath": config.default_report_path,
-        "workspaceRoot": config.workspace_root,
-        // Lets the page detect entries categorized by an OLDER classifier and
-        // only then offer the category-refresh maintenance action.
         "classifierVersion": kdft_case::ENTRY_CATEGORY_CLASSIFIER_VERSION,
     });
-    INDEX_HTML.replace("__KDFT_BOOTSTRAP__", &inline_script_json(&bootstrap))
+    WORKBENCH_HTML
+        .replace("__KDFT_CSS__", WORKBENCH_CSS)
+        .replace("__KDFT_JS__", WORKBENCH_JS)
+        .replace("__KDFT_BOOTSTRAP__", &inline_script_json(&bootstrap))
 }
 
 fn inline_script_json(value: &serde_json::Value) -> String {
@@ -10094,6 +10303,7 @@ fn inline_script_json(value: &serde_json::Value) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
+#[cfg(test)]
 const INDEX_HTML: &str = r###"<!doctype html>
 <html lang="en">
 <head>
@@ -15389,7 +15599,7 @@ const INDEX_HTML: &str = r###"<!doctype html>
       },
       collected_triage: {
         optCaptureContent: false, optParseEmails: false, optRunBrowserParse: true,
-        optParseIdentities: true, optParseLinuxArtifacts: false, optParseAwsArtifacts: false, optParseArchives: false, optParseDocuments: false,
+        optParseIdentities: true, optParseLinuxArtifacts: true, optParseAwsArtifacts: true, optParseArchives: false, optParseDocuments: false,
         optParseRegistry: true, optRegistryFullTree: false, optParseEventLogs: true,
         optParseLnkJumpLists: true, optParsePrefetch: true,
         optParseScheduledTasks: true, optParseSrum: true
@@ -15429,9 +15639,13 @@ const INDEX_HTML: &str = r###"<!doctype html>
     }
 
     function processorSelectionPayload() {
+      // Mirror the canonical preset selections shared with Desktop/CLI:
+      // collected_triage skips filesystem inventory entirely, and
+      // deleted/recovery metadata is on for full/filesystem-only/custom.
+      const presetValue = $("optProcessingPreset").value;
       return {
-        filesystem_metadata: true,
-        deleted_recovery_metadata: $("optProcessingPreset").value !== "ir_triage",
+        filesystem_metadata: presetValue !== "collected_triage",
+        deleted_recovery_metadata: presetValue !== "ir_triage" && presetValue !== "collected_triage",
         windows_registry: $("optParseRegistry").checked,
         registry_full_tree: $("optParseRegistry").checked && $("optRegistryFullTree").checked,
         windows_event_logs: $("optParseEventLogs").checked,

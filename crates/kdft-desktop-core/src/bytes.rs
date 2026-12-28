@@ -658,7 +658,8 @@ impl NativeByteService {
 
             let eof = request.offset.saturating_add(res.bytes.len() as u64) >= res.total_size;
             let ntfs_file_record_size = (|| -> Option<u64> {
-                let conn = Connection::open(&request.case_path).ok()?;
+                let conn =
+                    kdft_case::open_existing_case_read_only(&request.case_path, 2_000).ok()?;
                 let (source_kind, source_path): (String, String) = conn
                     .query_row(
                         "SELECT source_kind, source_path FROM evidence_sources WHERE id = ?1",
@@ -696,7 +697,7 @@ impl NativeByteService {
         }
 
         // 2. Query evidence source
-        let conn = Connection::open(&request.case_path)
+        let conn = kdft_case::open_existing_case_read_only(&request.case_path, 2_000)
             .with_context(|| format!("opening case at {}", request.case_path.display()))?;
         let (source_kind, source_path): (String, String) = conn
             .query_row(

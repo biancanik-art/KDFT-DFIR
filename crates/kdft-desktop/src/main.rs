@@ -4,6 +4,11 @@
 )]
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_os = "windows"))]
+compile_error!(
+    "kdft-desktop is Windows-only. Use the cross-platform kdft-ui browser workbench or kdft CLI on Linux and macOS."
+);
+
 fn main() {
     if let Err(error) = run() {
         report_startup_error(&error);

@@ -28,9 +28,9 @@ pub mod unlock;
 mod workflow;
 
 pub use artifacts::{
-    ArtifactCategoryNode, ArtifactCategoryTreeSnapshot, ArtifactPageQuery, ArtifactPageSnapshot,
-    ArtifactRow, ArtifactsPage, NativeArtifactService, DEFAULT_ARTIFACTS_PAGE_SIZE,
-    MAX_ARTIFACTS_PAGE_SIZE,
+    ArtifactCategoryNode, ArtifactCategoryTreeSnapshot, ArtifactExportFilters, ArtifactPageQuery,
+    ArtifactPageSnapshot, ArtifactRow, ArtifactsPage, NativeArtifactService,
+    DEFAULT_ARTIFACTS_PAGE_SIZE, MAX_ARTIFACTS_PAGE_SIZE,
 };
 
 pub use bookmarks::{
@@ -96,9 +96,10 @@ pub use workflow::{
 };
 
 pub use processing::{
-    reconcile_orphaned_jobs_in_case, NativeAnalysisConfig, NativeAnalysisResult,
-    NativeProcessingService, ProcessingJobRecord, ProcessingJobState, ProcessingPreset,
-    ProcessorCoverageRecord, ProcessorExecutionRecord, ProcessorGroupSelection, VolumeInclusion,
+    reconcile_orphaned_jobs_in_case, resolve_preset_selection, NativeAnalysisConfig,
+    NativeAnalysisResult, NativeProcessingService, ProcessingJobRecord, ProcessingJobState,
+    ProcessingPreset, ProcessorCatalogEntry, ProcessorCoverageRecord, ProcessorExecutionRecord,
+    ProcessorGroupSelection, VolumeInclusion, PROCESSOR_CATALOG, PROCESSOR_GROUP_KEYS,
 };
 
 pub use kdft_case::VolumeTarget;

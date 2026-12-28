@@ -23,7 +23,6 @@ use kdft_case::{
     },
     ProcessEvidenceOptions, ProcessingProfile,
 };
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -176,13 +175,13 @@ impl ProcessingPreset {
     pub fn scope_summary(&self) -> &'static str {
         match self {
             Self::FullForensicAnalysis => {
-                "All implemented artifact modules, including mail, documents, archives, and bounded 64 KiB content-head capture."
+                "All implemented artifact modules, including mail, documents, archives, and bounded 4 KiB content-head capture."
             }
             Self::IncidentResponseTriage => {
                 "Targeted allocated-file inventory plus high-value Windows, Linux, and AWS IR artifacts. Skips deleted-space recovery, mail, documents, archives, and content-head capture."
             }
             Self::CollectedTriage => {
-                "Fast read-only triage bundle mode for KAPE and Binalyze folders. Builds a bounded candidate manifest and runs native EVTX, Registry, browser, Prefetch, LNK/Jump List, Scheduled Task, SRUM, and Identity parsers while skipping full filesystem inventory, deleted-record carving, and raw-sector work."
+                "Fast read-only triage bundle mode for KAPE and Binalyze folders. Builds a bounded candidate manifest and runs native EVTX, Registry, browser, Prefetch, LNK/Jump List, Scheduled Task, SRUM, Identity, Linux, and AWS parsers while skipping full filesystem inventory, deleted-record carving, and raw-sector work."
             }
             Self::FilesystemMetadataOnly => {
                 "Filesystem and deleted/recovery metadata only; no Registry, event-log, browser, document, archive, or content-head parsing."
@@ -231,8 +230,11 @@ impl ProcessingPreset {
                 groups.scheduled_tasks = true;
                 groups.srum_network = true;
                 groups.accounts_identity = true;
-                groups.linux_system_artifacts = false;
-                groups.aws_cloud_artifacts = false;
+                // Collected bundles may be Windows or Linux/AWS exports: every
+                // implemented candidate-driven parser runs; families with no
+                // candidates in this bundle complete with truthful zero counts.
+                groups.linux_system_artifacts = true;
+                groups.aws_cloud_artifacts = true;
                 groups.archives_containers = false;
                 groups.office_documents = false;
                 groups.sqlite_databases = false;
@@ -277,8 +279,10 @@ impl ProcessingPreset {
                 groups.aws_cloud_artifacts = true;
                 groups.archives_containers = true;
                 groups.office_documents = true;
-                groups.sqlite_databases = true;
-                groups.pictures_media = true;
+                // No engine stage exists for these two groups yet (coverage
+                // reports them Unsupported); a preset must not claim them.
+                groups.sqlite_databases = false;
+                groups.pictures_media = false;
                 groups.hashing_content_capture = true;
             }
             Self::Custom => {}
@@ -336,12 +340,325 @@ impl Default for ProcessorGroupSelection {
             aws_cloud_artifacts: true,
             archives_containers: true,
             office_documents: true,
-            sqlite_databases: true,
-            pictures_media: true,
+            sqlite_databases: false,
+            pictures_media: false,
             hashing_content_capture: true,
         };
         ProcessingPreset::FullForensicAnalysis.apply(&mut groups);
         groups
+    }
+}
+
+/// Canonical selection-field keys, in `ProcessorGroupSelection` declaration
+/// order. This is the single Rust-owned processor contract shared by the
+/// Desktop dialog, the CLI, and kdft-ui: interfaces may present these
+/// differently, but identifiers and meaning must not diverge. Contract tests
+/// in each crate fail when a field is added/removed/renamed here without
+/// updating every interface.
+pub const PROCESSOR_GROUP_KEYS: [&str; 19] = [
+    "filesystem_metadata",
+    "deleted_recovery_metadata",
+    "windows_registry",
+    "registry_full_tree",
+    "windows_event_logs",
+    "browser_activity",
+    "email",
+    "lnk_jump_lists",
+    "prefetch",
+    "scheduled_tasks",
+    "srum_network",
+    "accounts_identity",
+    "linux_system_artifacts",
+    "aws_cloud_artifacts",
+    "archives_containers",
+    "office_documents",
+    "sqlite_databases",
+    "pictures_media",
+    "hashing_content_capture",
+];
+
+/// One row of the shared processor catalog: the selection key, the canonical
+/// examiner label, the plan/stage identifier used in persisted execution
+/// records, and whether an engine stage actually implements the group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessorCatalogEntry {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub plan_id: &'static str,
+    /// Engine stage (`processor_executions.processor_name`) that runs this
+    /// group, or "" when no stage exists.
+    pub stage: &'static str,
+    pub implemented: bool,
+}
+
+/// The shared processor catalog. `sqlite_databases` and `pictures_media` are
+/// reserved selection fields with no engine stage: every interface must
+/// disclose them as not implemented rather than offering them as runnable
+/// processors (coverage records already report them Unsupported).
+pub const PROCESSOR_CATALOG: [ProcessorCatalogEntry; 19] = [
+    ProcessorCatalogEntry {
+        key: "filesystem_metadata",
+        label: "Filesystem & NTFS Metadata",
+        plan_id: "filesystem_inventory",
+        stage: "filesystem_inventory",
+        implemented: true,
+    },
+    ProcessorCatalogEntry {
+        key: "deleted_recovery_metadata",
+        label: "Deleted & Recovery Records",
+        plan_id: "deleted_recovery_metadata",
+        stage: "filesystem_inventory",
+        implemented: true,
+    },
+    ProcessorCatalogEntry {
+        key: "windows_registry",
+        label: "Windows Registry",
+        plan_id: "windows_registry",
+        stage: "windows_registry",
+        implemented: true,
+    },
+    ProcessorCatalogEntry {
+        key: "registry_full_tree",
+        label: "Registry Full Tree",
+        plan_id: "registry_full_tree",
+        stage: "windows_registry",
+        implemented: true,
+    },
+    ProcessorCatalogEntry {
+        key: "windows_event_logs",
+        label: "Windows Event Logs",
+        plan_id: "windows_event_logs",
+        stage: "windows_artifacts",
+        implemented: true,
+    },
+    ProcessorCatalogEntry {
+        key: "browser_activity",
+        label: "Web Browsers",
+        plan_id: "browser_activity",
+        stage: "browser_activity",
+        implemented: true,
+    },
+    ProcessorCatalogEntry {
+        key: "email",
+        label: "Email & Mailboxes",
+        plan_id: "email",
+        stage: "email",
+        implemented: true,
+    },
+    ProcessorCatalogEntry {
+        key: "lnk_jump_lists",
+        label: "LNK & Jump Lists",
+        plan_id: "lnk_jump_lists",
+        stage: "windows_artifacts",
+        implemented: true,
+    },
+    ProcessorCatalogEntry {
+        key: "prefetch",
+        label: "Prefetch & Execution",
+        plan_id: "prefetch",
+        stage: "windows_artifacts",
+        implemented: true,
+    },
+    ProcessorCatalogEntry {
+        key: "scheduled_tasks",
+        label: "Scheduled Tasks",
+        plan_id: "scheduled_tasks",
+        stage: "windows_artifacts",
+        implemented: true,
+    },
+    ProcessorCatalogEntry {
+        key: "srum_network",
+        label: "SRUM & Network",
+        plan_id: "srum_network",
+        stage: "windows_registry",
+        implemented: true,
+    },
+    ProcessorCatalogEntry {
+        key: "accounts_identity",
+        label: "Accounts & Identity",
+        plan_id: "accounts_identity",
+        stage: "accounts_identity",
+        implemented: true,
+    },
+    ProcessorCatalogEntry {
+        key: "linux_system_artifacts",
+        label: "Linux System & Logs",
+        plan_id: "linux_system_artifacts",
+        stage: "linux_cloud_artifacts",
+        implemented: true,
+    },
+    ProcessorCatalogEntry {
+        key: "aws_cloud_artifacts",
+        label: "AWS Cloud Artifacts",
+        plan_id: "aws_cloud_artifacts",
+        stage: "linux_cloud_artifacts",
+        implemented: true,
+    },
+    ProcessorCatalogEntry {
+        key: "archives_containers",
+        label: "Archives & Containers",
+        plan_id: "archives_containers",
+        stage: "archives",
+        implemented: true,
+    },
+    ProcessorCatalogEntry {
+        key: "office_documents",
+        label: "Documents & Office",
+        plan_id: "office_documents",
+        stage: "documents",
+        implemented: true,
+    },
+    ProcessorCatalogEntry {
+        key: "sqlite_databases",
+        label: "SQLite Databases",
+        plan_id: "sqlite_databases",
+        stage: "",
+        implemented: false,
+    },
+    ProcessorCatalogEntry {
+        key: "pictures_media",
+        label: "Pictures & Media Metadata",
+        plan_id: "pictures_media",
+        stage: "",
+        implemented: false,
+    },
+    ProcessorCatalogEntry {
+        key: "hashing_content_capture",
+        label: "Content-Head Capture (4 KiB/file)",
+        plan_id: "hashing_content_capture",
+        stage: "filesystem_inventory",
+        implemented: true,
+    },
+];
+
+impl ProcessorGroupSelection {
+    pub fn get_by_key(&self, key: &str) -> Option<bool> {
+        Some(match key {
+            "filesystem_metadata" => self.filesystem_metadata,
+            "deleted_recovery_metadata" => self.deleted_recovery_metadata,
+            "windows_registry" => self.windows_registry,
+            "registry_full_tree" => self.registry_full_tree,
+            "windows_event_logs" => self.windows_event_logs,
+            "browser_activity" => self.browser_activity,
+            "email" => self.email,
+            "lnk_jump_lists" => self.lnk_jump_lists,
+            "prefetch" => self.prefetch,
+            "scheduled_tasks" => self.scheduled_tasks,
+            "srum_network" => self.srum_network,
+            "accounts_identity" => self.accounts_identity,
+            "linux_system_artifacts" => self.linux_system_artifacts,
+            "aws_cloud_artifacts" => self.aws_cloud_artifacts,
+            "archives_containers" => self.archives_containers,
+            "office_documents" => self.office_documents,
+            "sqlite_databases" => self.sqlite_databases,
+            "pictures_media" => self.pictures_media,
+            "hashing_content_capture" => self.hashing_content_capture,
+            _ => return None,
+        })
+    }
+
+    pub fn set_by_key(&mut self, key: &str, value: bool) -> bool {
+        match key {
+            "filesystem_metadata" => self.filesystem_metadata = value,
+            "deleted_recovery_metadata" => self.deleted_recovery_metadata = value,
+            "windows_registry" => self.windows_registry = value,
+            "registry_full_tree" => self.registry_full_tree = value,
+            "windows_event_logs" => self.windows_event_logs = value,
+            "browser_activity" => self.browser_activity = value,
+            "email" => self.email = value,
+            "lnk_jump_lists" => self.lnk_jump_lists = value,
+            "prefetch" => self.prefetch = value,
+            "scheduled_tasks" => self.scheduled_tasks = value,
+            "srum_network" => self.srum_network = value,
+            "accounts_identity" => self.accounts_identity = value,
+            "linux_system_artifacts" => self.linux_system_artifacts = value,
+            "aws_cloud_artifacts" => self.aws_cloud_artifacts = value,
+            "archives_containers" => self.archives_containers = value,
+            "office_documents" => self.office_documents = value,
+            "sqlite_databases" => self.sqlite_databases = value,
+            "pictures_media" => self.pictures_media = value,
+            "hashing_content_capture" => self.hashing_content_capture = value,
+            _ => return false,
+        }
+        true
+    }
+
+    /// Enabled selection keys in canonical catalog order.
+    pub fn enabled_keys(&self) -> Vec<&'static str> {
+        PROCESSOR_GROUP_KEYS
+            .iter()
+            .copied()
+            .filter(|key| self.get_by_key(key) == Some(true))
+            .collect()
+    }
+}
+
+impl ProcessingPreset {
+    /// Every preset in canonical order. Custom carries no applied defaults.
+    pub fn all() -> [ProcessingPreset; 5] {
+        [
+            ProcessingPreset::FullForensicAnalysis,
+            ProcessingPreset::IncidentResponseTriage,
+            ProcessingPreset::CollectedTriage,
+            ProcessingPreset::FilesystemMetadataOnly,
+            ProcessingPreset::Custom,
+        ]
+    }
+
+    /// Canonical preset-name parsing shared by every interface. Accepts the
+    /// canonical `as_str()` names, hyphenated variants, and the historical
+    /// short aliases older kdft-ui clients used (`full`, `ir`, `filesystem`).
+    pub fn from_name(value: &str) -> Result<ProcessingPreset> {
+        let normalized = value.trim().to_ascii_lowercase().replace('-', "_");
+        match normalized.as_str() {
+            "full" | "full_forensic" | "full_forensic_analysis" => {
+                Ok(ProcessingPreset::FullForensicAnalysis)
+            }
+            "ir" | "triage" | "ir_triage" | "incident_response_triage" => {
+                Ok(ProcessingPreset::IncidentResponseTriage)
+            }
+            "collected_triage" => Ok(ProcessingPreset::CollectedTriage),
+            "filesystem" | "filesystem_only" | "filesystem_metadata_only" | "metadata_only" => {
+                Ok(ProcessingPreset::FilesystemMetadataOnly)
+            }
+            "custom" => Ok(ProcessingPreset::Custom),
+            other => bail!(
+                "unsupported processing preset '{other}'; expected full_forensic, ir_triage, collected_triage, filesystem_metadata_only, or custom"
+            ),
+        }
+    }
+
+    /// The selection a preset applies on top of the struct defaults.
+    pub fn applied_selection(&self) -> ProcessorGroupSelection {
+        let mut groups = ProcessorGroupSelection::default();
+        self.apply(&mut groups);
+        groups
+    }
+}
+
+/// The one preset-resolution rule shared by Desktop, CLI-compatible API
+/// clients, and kdft-ui: an explicit selection is authoritative. When it
+/// exactly matches the named preset's canonical selection the named preset
+/// is retained (preset-gated engine behavior such as IR targeted collection
+/// and collected-triage manifest discovery keeps working); otherwise the
+/// effective preset is truthfully relabelled `Custom` instead of claiming a
+/// named preset while running different processors. With no explicit
+/// selection, the preset's canonical selection applies. `Custom` with no
+/// explicit selection falls back to the full defaults.
+pub fn resolve_preset_selection(
+    preset: ProcessingPreset,
+    explicit: Option<&ProcessorGroupSelection>,
+) -> (ProcessingPreset, ProcessorGroupSelection) {
+    if let Some(groups) = explicit {
+        if preset != ProcessingPreset::Custom && *groups == preset.applied_selection() {
+            (preset, groups.clone())
+        } else {
+            (ProcessingPreset::Custom, groups.clone())
+        }
+    } else if preset == ProcessingPreset::Custom {
+        (preset, ProcessorGroupSelection::default())
+    } else {
+        (preset, preset.applied_selection())
     }
 }
 
@@ -524,10 +841,13 @@ impl VolumeInclusion {
 /// Resolves each selected volume to the physical target KDFT will process and
 /// drops repeated geometries, so several LVs on one PV (or an LV plus its PV)
 /// produce exactly one physical target.
+type ProcessingTargetGeometry = (Option<u32>, u64, u64, bool);
+type ResolvedProcessingTarget<'a> = (&'a VolumeInclusion, ProcessingTargetGeometry);
+
 fn unique_processing_targets<'a>(
     selected: &[&'a VolumeInclusion],
     discovered_volumes: &[kdft_case::LiveVolume],
-) -> Vec<(&'a VolumeInclusion, (Option<u32>, u64, u64, bool))> {
+) -> Vec<ResolvedProcessingTarget<'a>> {
     let mut seen = HashSet::new();
     selected
         .iter()
@@ -542,7 +862,7 @@ fn unique_processing_targets<'a>(
 fn resolve_processing_target_geometry(
     selected: &VolumeInclusion,
     discovered_volumes: &[kdft_case::LiveVolume],
-) -> (Option<u32>, u64, u64, bool) {
+) -> ProcessingTargetGeometry {
     // Prefer the structured LVM identity captured at inspection time; fall
     // back to the re-discovered volume list for older configurations.
     if let Some(lvm) = &selected.lvm {
@@ -754,6 +1074,14 @@ impl Drop for ActiveWorkerReservation {
 /// never interrupted, while genuinely orphaned jobs from a prior process crash
 /// or abrupt restart are safely marked `interrupted`.
 pub fn reconcile_orphaned_jobs_in_case(case_path: &Path) -> Result<usize> {
+    // If another live KDFT process (e.g., CLI or Desktop) currently holds the
+    // OS-enforced cross-process job lock for this case, never misclassify its
+    // live running job as orphaned. If that process crashed or was killed, the
+    // OS kernel automatically releases the lock and reconciliation proceeds.
+    if kdft_case::case_lock::CaseJobLock::is_actively_held(case_path) {
+        return Ok(0);
+    }
+
     let mut conn = kdft_case::open_existing_case(case_path)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
@@ -1189,15 +1517,7 @@ impl NativeProcessingService {
         evidence_id: i64,
         unlock_mgr: Option<&TransientUnlockManager>,
     ) -> Result<NativeAnalysisConfig> {
-        if !case_path.exists() {
-            bail!("case does not exist: {}", case_path.display());
-        }
-        let conn = Connection::open_with_flags(
-            case_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .with_context(|| format!("opening case {}", case_path.display()))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let conn = kdft_case::open_existing_case_read_only(case_path, 2_000)?;
         let (source_kind, source_path): (String, String) = conn
             .query_row(
                 "SELECT source_kind, source_path FROM evidence_sources WHERE id = ?1",
@@ -1611,11 +1931,18 @@ impl NativeProcessingService {
                 })
                 .collect();
 
-        // Reserve ownership before opening the job-creation transaction. A
-        // concurrent Start request must fail before either request can commit
-        // a second running master row for the same evidence source.
+        // Reserve in-process ownership first so same-process duplicates keep
+        // their established diagnostic, then acquire the cross-process OS case
+        // job lock before touching durable SQLite job state so a second KDFT
+        // process fails fast with CaseBusyError rather than misclassifying a
+        // live Desktop/CLI job as orphaned.
         let mut worker_reservation =
             ActiveWorkerReservation::acquire(&config.case_path, config.evidence_id)?;
+        let _case_job_lock = kdft_case::case_lock::CaseJobLock::try_acquire(
+            &config.case_path,
+            config.evidence_id,
+            "forensic_analysis",
+        )?;
 
         // Create master forensic_analysis job record, plan, and all requested stage execution records in ONE immediate transaction.
         let (master_job_id, plan_id, stage_executions) = {
@@ -3571,6 +3898,180 @@ mod tests {
         assert!(ProcessingPreset::FullForensicAnalysis
             .timing_disclosure()
             .contains("No pre-run ETA"));
+    }
+
+    #[test]
+    fn full_preset_does_not_claim_unimplemented_processors_or_capture_size() {
+        // SQLite/pictures have no engine stage (coverage reports them
+        // Unsupported), so no preset may present them as selected work.
+        let mut groups = ProcessorGroupSelection::default();
+        ProcessingPreset::FullForensicAnalysis.apply(&mut groups);
+        assert!(!groups.sqlite_databases);
+        assert!(!groups.pictures_media);
+        // The engine's content-head bound is CONTENT_INDEX_BYTES (4 KiB);
+        // examiner text must not overclaim a larger capture.
+        let scope = ProcessingPreset::FullForensicAnalysis.scope_summary();
+        assert!(scope.contains("4 KiB"), "{scope}");
+        assert!(!scope.contains("64 KiB"), "{scope}");
+    }
+
+    #[test]
+    fn processor_catalog_keys_match_selection_fields_and_presets() {
+        // The catalog is the shared contract: its keys must be exactly the
+        // ProcessorGroupSelection fields, in order, with working accessors.
+        assert_eq!(PROCESSOR_CATALOG.len(), PROCESSOR_GROUP_KEYS.len());
+        let mut selection = ProcessorGroupSelection {
+            filesystem_metadata: false,
+            deleted_recovery_metadata: false,
+            windows_registry: false,
+            registry_full_tree: false,
+            windows_event_logs: false,
+            browser_activity: false,
+            email: false,
+            lnk_jump_lists: false,
+            prefetch: false,
+            scheduled_tasks: false,
+            srum_network: false,
+            accounts_identity: false,
+            linux_system_artifacts: false,
+            aws_cloud_artifacts: false,
+            archives_containers: false,
+            office_documents: false,
+            sqlite_databases: false,
+            pictures_media: false,
+            hashing_content_capture: false,
+        };
+        for (entry, key) in PROCESSOR_CATALOG.iter().zip(PROCESSOR_GROUP_KEYS) {
+            assert_eq!(entry.key, key);
+            assert!(!entry.label.is_empty());
+            assert!(!entry.plan_id.is_empty());
+            if entry.implemented {
+                assert!(!entry.stage.is_empty(), "{} must name its stage", entry.key);
+            } else {
+                assert_eq!(entry.stage, "", "{} has no stage", entry.key);
+            }
+            assert_eq!(selection.get_by_key(entry.key), Some(false));
+            assert!(selection.set_by_key(entry.key, true));
+            assert_eq!(selection.get_by_key(entry.key), Some(true));
+            assert!(selection.set_by_key(entry.key, false));
+        }
+        assert_eq!(selection.get_by_key("no_such_processor"), None);
+        assert!(!selection.set_by_key("no_such_processor", true));
+        assert_eq!(selection.enabled_keys(), Vec::<&str>::new());
+
+        // Only the two reserved, unimplemented groups may lack a stage.
+        let unimplemented: Vec<&str> = PROCESSOR_CATALOG
+            .iter()
+            .filter(|e| !e.implemented)
+            .map(|e| e.key)
+            .collect();
+        assert_eq!(unimplemented, vec!["sqlite_databases", "pictures_media"]);
+
+        // Every preset's enabled implemented set is pinned: changing a
+        // preset without updating this contract (and every interface) fails.
+        let expected: [(ProcessingPreset, &[&str]); 4] = [
+            (
+                ProcessingPreset::FullForensicAnalysis,
+                &[
+                    "filesystem_metadata",
+                    "deleted_recovery_metadata",
+                    "windows_registry",
+                    "windows_event_logs",
+                    "browser_activity",
+                    "email",
+                    "lnk_jump_lists",
+                    "prefetch",
+                    "scheduled_tasks",
+                    "srum_network",
+                    "accounts_identity",
+                    "linux_system_artifacts",
+                    "aws_cloud_artifacts",
+                    "archives_containers",
+                    "office_documents",
+                    "hashing_content_capture",
+                ],
+            ),
+            (
+                ProcessingPreset::IncidentResponseTriage,
+                &[
+                    "filesystem_metadata",
+                    "windows_registry",
+                    "windows_event_logs",
+                    "browser_activity",
+                    "lnk_jump_lists",
+                    "prefetch",
+                    "scheduled_tasks",
+                    "srum_network",
+                    "accounts_identity",
+                    "linux_system_artifacts",
+                    "aws_cloud_artifacts",
+                ],
+            ),
+            (
+                ProcessingPreset::CollectedTriage,
+                &[
+                    "windows_registry",
+                    "windows_event_logs",
+                    "browser_activity",
+                    "lnk_jump_lists",
+                    "prefetch",
+                    "scheduled_tasks",
+                    "srum_network",
+                    "accounts_identity",
+                    "linux_system_artifacts",
+                    "aws_cloud_artifacts",
+                ],
+            ),
+            (
+                ProcessingPreset::FilesystemMetadataOnly,
+                &["filesystem_metadata", "deleted_recovery_metadata"],
+            ),
+        ];
+        for (preset, keys) in expected {
+            let applied = preset.applied_selection();
+            assert_eq!(applied.enabled_keys(), keys, "preset {}", preset.as_str());
+            assert!(!applied.sqlite_databases && !applied.pictures_media);
+        }
+
+        // Canonical name round-trip plus historical aliases.
+        for preset in ProcessingPreset::all() {
+            assert_eq!(
+                ProcessingPreset::from_name(preset.as_str()).unwrap(),
+                preset
+            );
+        }
+        assert_eq!(
+            ProcessingPreset::from_name("ir-triage").unwrap(),
+            ProcessingPreset::IncidentResponseTriage
+        );
+        assert_eq!(
+            ProcessingPreset::from_name("full").unwrap(),
+            ProcessingPreset::FullForensicAnalysis
+        );
+        assert!(ProcessingPreset::from_name("bogus").is_err());
+
+        // Shared resolution: matching explicit keeps the named preset,
+        // differing explicit truthfully becomes Custom, none applies preset.
+        let ir = ProcessingPreset::IncidentResponseTriage;
+        let ir_applied = ir.applied_selection();
+        assert_eq!(
+            resolve_preset_selection(ir, Some(&ir_applied)),
+            (ir, ir_applied.clone())
+        );
+        let mut altered = ir_applied.clone();
+        altered.email = true;
+        assert_eq!(
+            resolve_preset_selection(ir, Some(&altered)),
+            (ProcessingPreset::Custom, altered)
+        );
+        assert_eq!(resolve_preset_selection(ir, None), (ir, ir_applied));
+        assert_eq!(
+            resolve_preset_selection(ProcessingPreset::Custom, None),
+            (
+                ProcessingPreset::Custom,
+                ProcessingPreset::FullForensicAnalysis.applied_selection()
+            )
+        );
     }
 
     #[test]
@@ -5656,6 +6157,255 @@ mod tests {
     }
 
     #[test]
+    fn collected_triage_linux_bundle_parses_linux_and_aws_without_duplication() {
+        let root = std::env::temp_dir().join(format!(
+            "kdft-collected-triage-linux-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let bundle_dir = root.join("export");
+        std::fs::create_dir_all(&bundle_dir).expect("create bundle root");
+        write_fixture_file(
+            &bundle_dir,
+            "acquisition.json",
+            br#"{"hostname":"synthetic-linux-01","acquisition":"synthetic"}"#,
+        );
+        write_fixture_file(
+            &bundle_dir,
+            "etc/systemd/system/agent.service",
+            b"[Unit]\nDescription=Synthetic Agent\n[Service]\nExecStart=/usr/bin/agent --token SYNTH_LINUX_SECRET\n",
+        );
+        write_fixture_file(
+            &bundle_dir,
+            "etc/cron.d/cleanup",
+            b"0 2 * * * root /usr/bin/cleanup\n",
+        );
+        write_fixture_file(&bundle_dir, "etc/ld.so.preload", b"/tmp/synthetic.so\n");
+        write_fixture_file(
+            &bundle_dir,
+            "etc/passwd",
+            b"alice:x:1000:1000:Alice:/home/alice:/bin/bash\n",
+        );
+        write_fixture_file(
+            &bundle_dir,
+            "var/log/auth.log",
+            b"2026-04-01T12:00:00Z synthetic-linux-01 sshd[100]: Accepted publickey for alice from 203.0.113.9 port 22 ssh2\n",
+        );
+        write_fixture_file(
+            &bundle_dir,
+            "home/alice/.bash_history",
+            b"#1785240000\nsystemctl status agent\n",
+        );
+        write_fixture_file(
+            &bundle_dir,
+            "home/alice/.ssh/authorized_keys",
+            b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISynthetic alice@synthetic\n",
+        );
+        write_fixture_file(
+            &bundle_dir,
+            "home/alice/.aws/credentials",
+            b"[default]\naws_access_key_id=SYNTH_AWS_KEY\naws_secret_access_key=SYNTH_AWS_SECRET\nregion=eu-west-1\n",
+        );
+        write_fixture_file(
+            &bundle_dir,
+            "var/lib/docker/containers/0123456789abcdef/config.v2.json",
+            br#"{"ID":"0123456789abcdef","Created":"2026-04-01T14:20:00Z","Name":"/agent","Path":"agent","State":{"Running":true,"Pid":42},"Config":{"Image":"agent:1","Env":["AGENT_TOKEN=SYNTH_DOCKER_SECRET"]}}"#,
+        );
+        write_fixture_file(
+            &bundle_dir,
+            "var/log/notes.txt",
+            b"unrelated noise must not be indexed",
+        );
+
+        let case_path = root.join("linux_triage.kdft");
+        kdft_case::create_case(
+            &case_path,
+            kdft_case::CreateCaseOptions {
+                name: "Linux Collected Triage Test".to_string(),
+                examiner_name: None,
+                case_number: None,
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )
+        .expect("create case");
+        let evidence_id = kdft_case::add_evidence(
+            &case_path,
+            kdft_case::AddEvidenceOptions {
+                path: bundle_dir.clone(),
+                kind: kdft_case::EvidenceKind::CollectedTriage,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )
+        .expect("attach linux collected evidence");
+
+        let config = NativeProcessingService::inspect_evidence(&case_path, evidence_id, None)
+            .expect("inspect linux collected evidence");
+        assert_eq!(config.source_kind, "collected_triage");
+        assert_eq!(config.preset, ProcessingPreset::CollectedTriage);
+        assert!(
+            config.processors.linux_system_artifacts,
+            "canonical collected_triage preset must enable Linux artifacts"
+        );
+        assert!(
+            config.processors.aws_cloud_artifacts,
+            "canonical collected_triage preset must enable AWS artifacts"
+        );
+
+        let count_linux_kinds = |conn: &rusqlite::Connection| -> Vec<String> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT COALESCE(json_extract(metadata_json, '$.artifact_kind'), '')
+                     FROM filesystem_entries
+                     WHERE evidence_id = ?1 AND json_valid(metadata_json) = 1
+                     ORDER BY 1",
+                )
+                .expect("prepare kinds");
+            stmt.query_map([evidence_id], |r| r.get(0))
+                .expect("query kinds")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect kinds")
+        };
+        let derived_count = |conn: &rusqlite::Connection| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM filesystem_entries WHERE evidence_id = ?1 AND COALESCE(json_extract(metadata_json, '$.linux_cloud_derived'), 0) = 1",
+                [evidence_id],
+                |r| r.get(0),
+            )
+            .expect("count linux derived")
+        };
+
+        let tracker1 = JobProgressTracker::new("triage-linux-1", "analysis", None);
+        let run1 = NativeProcessingService::execute_analysis(&config, &tracker1, None)
+            .expect("first linux collected run");
+        assert!(!run1.cancelled);
+
+        let conn = rusqlite::Connection::open(&case_path).expect("open case");
+        let kinds = count_linux_kinds(&conn);
+        for expected in [
+            "linux_service_unit",
+            "linux_scheduled_task",
+            "linux_persistence_entry",
+            "linux_container_record",
+            "linux_auth_event",
+            "linux_shell_history",
+            "linux_account",
+            "aws_profile",
+        ] {
+            assert!(
+                kinds.iter().any(|k| k == expected),
+                "missing {expected} in collected linux kinds {kinds:?}"
+            );
+        }
+        assert!(
+            !kinds.iter().any(|k| k == "filesystem_entry"),
+            "collected mode must not inventory unrelated files: {kinds:?}"
+        );
+        let host: String = conn
+            .query_row(
+                "SELECT json_extract(metadata_json, '$.collected_host')
+                 FROM filesystem_entries
+                 WHERE evidence_id = ?1 AND json_extract(metadata_json, '$.artifact_kind') = 'linux_service_unit'
+                 LIMIT 1",
+                [evidence_id],
+                |r| r.get(0),
+            )
+            .expect("linux record must carry collected_host provenance");
+        assert_eq!(host, "synthetic-linux-01");
+        // No absolute bundle path may leak into derived metadata.
+        let leaked_abs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM filesystem_entries WHERE evidence_id = ?1 AND metadata_json LIKE ?2",
+                rusqlite::params![evidence_id, format!("%{}%", bundle_dir.display())],
+                |r| r.get(0),
+            )
+            .expect("count absolute leaks");
+        assert_eq!(leaked_abs, 0, "absolute host path leaked into artifacts");
+        // Synthetic secrets never persist in normalized rows.
+        for secret in [
+            "SYNTH_LINUX_SECRET",
+            "SYNTH_AWS_KEY",
+            "SYNTH_AWS_SECRET",
+            "SYNTH_DOCKER_SECRET",
+        ] {
+            let leaked: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM filesystem_entries WHERE evidence_id = ?1 AND metadata_json LIKE ?2",
+                    rusqlite::params![evidence_id, format!("%{secret}%")],
+                    |r| r.get(0),
+                )
+                .expect("count secret leaks");
+            assert_eq!(leaked, 0, "secret {secret} leaked into case rows");
+        }
+        let count1 = derived_count(&conn);
+        assert!(count1 >= 8, "expected linux/aws derived rows, got {count1}");
+        let derived_ids_before: Vec<(String, i64)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT logical_path, id FROM filesystem_entries
+                     WHERE evidence_id = ?1
+                       AND COALESCE(json_extract(metadata_json, '$.linux_cloud_derived'), 0) = 1
+                     ORDER BY logical_path",
+                )
+                .expect("prepare derived identity snapshot");
+            stmt.query_map([evidence_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .expect("query derived identity snapshot")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect derived identity snapshot")
+        };
+        // Noise file was never indexed as a candidate entry.
+        let noise: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM filesystem_entries WHERE evidence_id = ?1 AND logical_path LIKE '%notes.txt%'",
+                [evidence_id],
+                |r| r.get(0),
+            )
+            .expect("count noise");
+        assert_eq!(noise, 0);
+        drop(conn);
+
+        // Idempotent rerun: derived counts unchanged, no duplicates.
+        let tracker2 = JobProgressTracker::new("triage-linux-2", "analysis", None);
+        let run2 = NativeProcessingService::execute_analysis(&config, &tracker2, None)
+            .expect("second linux collected run");
+        assert!(!run2.cancelled);
+        let conn = rusqlite::Connection::open(&case_path).expect("reopen case");
+        assert_eq!(
+            derived_count(&conn),
+            count1,
+            "rerunning Linux collected triage must be idempotent"
+        );
+        let derived_ids_after: Vec<(String, i64)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT logical_path, id FROM filesystem_entries
+                     WHERE evidence_id = ?1
+                       AND COALESCE(json_extract(metadata_json, '$.linux_cloud_derived'), 0) = 1
+                     ORDER BY logical_path",
+                )
+                .expect("prepare rerun identity snapshot");
+            stmt.query_map([evidence_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .expect("query rerun identity snapshot")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect rerun identity snapshot")
+        };
+        assert_eq!(
+            derived_ids_after, derived_ids_before,
+            "rerunning collected triage must preserve stable entry ids for bookmarks"
+        );
+        drop(conn);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn collected_triage_cancellation_preserves_prior_committed_generation() {
         let root = std::env::temp_dir().join(format!(
             "kdft-collected-triage-cancel-{}-{}",
@@ -6487,6 +7237,7 @@ mod tests {
             &csv_path,
             &crate::linux_cloud::LinuxCloudCsvExportOptions {
                 evidence_id: Some(evidence_id),
+                ..Default::default()
             },
         )
         .expect("export normalized Linux CSV");
@@ -6494,6 +7245,94 @@ mod tests {
         assert_eq!(export.linux_rows, 6);
         assert_eq!(export.aws_rows, 0);
         assert_eq!(export.diagnostic_rows, 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconcile_orphaned_jobs_respects_live_cross_process_lock_and_recovers_after_release() {
+        let root = std::env::temp_dir().join(format!(
+            "kdft-orphan-xproc-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let case_path = root.join("xproc_lock.kdft");
+        let ev_dir = root.join("ev");
+        std::fs::create_dir_all(&ev_dir).expect("create ev dir");
+        std::fs::write(ev_dir.join("note.txt"), b"sample").expect("write note");
+
+        kdft_case::create_case(
+            &case_path,
+            kdft_case::CreateCaseOptions {
+                name: "CrossProcess Lock Reconcile".to_string(),
+                examiner_name: None,
+                case_number: None,
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )
+        .expect("create case");
+        let evidence_id = kdft_case::add_evidence(
+            &case_path,
+            kdft_case::AddEvidenceOptions {
+                path: ev_dir,
+                kind: kdft_case::EvidenceKind::Folder,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )
+        .expect("add evidence");
+
+        // Insert a running job simulating a live worker in another KDFT process
+        // (not registered in this process's in-memory ActiveWorkerRegistry).
+        {
+            let conn = kdft_case::open_existing_case(&case_path).expect("open case");
+            let case_id = kdft_case::active_case_id(&conn).expect("case id");
+            conn.execute(
+                "INSERT INTO evidence_jobs(id, case_id, evidence_id, job_type, status, parameters_json, started_at)
+                 VALUES (7701, ?1, ?2, 'forensic_analysis', 'running', '{}', CURRENT_TIMESTAMP)",
+                rusqlite::params![case_id, evidence_id],
+            )
+            .expect("insert running job");
+        }
+
+        // While the OS cross-process job lock is held, reconciliation must NOT interrupt the job.
+        let lock_guard = kdft_case::case_lock::CaseJobLock::try_acquire(
+            &case_path,
+            evidence_id,
+            "forensic_analysis",
+        )
+        .expect("acquire cross-process lock");
+        let reconciled_while_held =
+            reconcile_orphaned_jobs_in_case(&case_path).expect("reconcile while locked");
+        assert_eq!(
+            reconciled_while_held, 0,
+            "live cross-process job lock must protect running job from orphan reconciliation"
+        );
+
+        // Once the lock is released (simulating process exit, Ctrl+C, or crash),
+        // reconciliation safely transitions the abandoned job to 'interrupted'.
+        drop(lock_guard);
+        let reconciled_after_drop =
+            reconcile_orphaned_jobs_in_case(&case_path).expect("reconcile after release");
+        assert_eq!(reconciled_after_drop, 1);
+
+        let conn = kdft_case::open_existing_case_read_only(&case_path, 2_000).expect("reopen RO");
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM evidence_jobs WHERE id = 7701",
+                [],
+                |r| r.get(0),
+            )
+            .expect("read reconciled status");
+        assert_eq!(status, "interrupted");
 
         let _ = std::fs::remove_dir_all(&root);
     }

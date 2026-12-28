@@ -118,6 +118,8 @@ impl SparseExtentHeader {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     fn valid_header() -> Vec<u8> {

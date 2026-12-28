@@ -179,7 +179,9 @@ mod tests {
 
     #[test]
     fn test_standard_information() {
-        let mut testfs1 = crate::helpers::tests::testfs1();
+        let Some(mut testfs1) = crate::helpers::tests::testfs1() else {
+            return;
+        };
         let ntfs = Ntfs::new(&mut testfs1).unwrap();
         let mft = ntfs
             .file(&mut testfs1, KnownNtfsFileRecordNumber::MFT as u64)

@@ -53,11 +53,6 @@ trace = ["dep:tracing"]
 name = "vmdk"
 path = "src/lib.rs"
 
-[[example]]
-name = "emit_fixture"
-path = "examples/emit_fixture.rs"
-required-features = ["test-helpers"]
-
 [[test]]
 name = "corpus"
 path = "tests/corpus.rs"

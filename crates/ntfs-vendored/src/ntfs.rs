@@ -203,7 +203,9 @@ mod tests {
 
     #[test]
     fn test_basics() {
-        let mut testfs1 = crate::helpers::tests::testfs1();
+        let Some(mut testfs1) = crate::helpers::tests::testfs1() else {
+            return;
+        };
         let ntfs = Ntfs::new(&mut testfs1).unwrap();
         assert_eq!(ntfs.cluster_size(), 512);
         assert_eq!(ntfs.sector_size(), 512);
@@ -212,7 +214,9 @@ mod tests {
 
     #[test]
     fn test_volume_info() {
-        let mut testfs1 = crate::helpers::tests::testfs1();
+        let Some(mut testfs1) = crate::helpers::tests::testfs1() else {
+            return;
+        };
         let ntfs = Ntfs::new(&mut testfs1).unwrap();
         let volume_info = ntfs.volume_info(&mut testfs1).unwrap();
         assert_eq!(volume_info.major_version(), 3);
@@ -221,7 +225,9 @@ mod tests {
 
     #[test]
     fn test_volume_name() {
-        let mut testfs1 = crate::helpers::tests::testfs1();
+        let Some(mut testfs1) = crate::helpers::tests::testfs1() else {
+            return;
+        };
         let ntfs = Ntfs::new(&mut testfs1).unwrap();
         let volume_name = ntfs.volume_name(&mut testfs1).unwrap().unwrap();
         assert_eq!(volume_name.name_length(), 14);

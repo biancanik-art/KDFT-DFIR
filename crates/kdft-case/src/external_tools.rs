@@ -14,8 +14,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const DEFAULT_OUTPUT_LIMIT: u64 = 128 * 1024 * 1024;
+// For adapters that write their complete artifacts to a separate file.
+// Stdout-based parsers (e.g. RegRipper) must keep the original output budget.
+const DIAGNOSTIC_SAMPLE_LIMIT: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ExternalToolRun {
@@ -102,6 +111,41 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    run_bounded_with_capture_limit(
+        tool_path,
+        arguments,
+        working_directory,
+        DEFAULT_OUTPUT_LIMIT,
+    )
+}
+
+pub(crate) fn run_bounded_diagnostics<I, S>(
+    tool_path: &Path,
+    arguments: I,
+    working_directory: &Path,
+) -> Result<ExternalToolRun>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_bounded_with_capture_limit(
+        tool_path,
+        arguments,
+        working_directory,
+        DIAGNOSTIC_SAMPLE_LIMIT,
+    )
+}
+
+fn run_bounded_with_capture_limit<I, S>(
+    tool_path: &Path,
+    arguments: I,
+    working_directory: &Path,
+    capture_limit: u64,
+) -> Result<ExternalToolRun>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     if !tool_path.is_file() {
         bail!(
             "configured external parser does not exist: {}",
@@ -127,12 +171,18 @@ where
         .map(|value| value.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     let started = Instant::now();
-    let mut child = Command::new(tool_path)
+    let mut command = Command::new(tool_path);
+    command
         .args(&arguments)
         .current_dir(tool_path.parent().unwrap_or(working_directory))
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
-        .stderr(Stdio::from(stderr_file))
+        .stderr(Stdio::from(stderr_file));
+    // KDFT Desktop is a windowed application. Optional console adapters such
+    // as EvtxECmd must not flash a console for every recovered source.
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    let mut child = command
         .spawn()
         .with_context(|| format!("starting external parser {}", tool_path.display()))?;
     let mut forced_status = None::<&str>;
@@ -175,8 +225,8 @@ where
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let (stdout, stdout_truncated) = read_bounded(&stdout_path, DEFAULT_OUTPUT_LIMIT)?;
-    let (stderr, stderr_truncated) = read_bounded(&stderr_path, DEFAULT_OUTPUT_LIMIT)?;
+    let (stdout, stdout_truncated) = read_bounded(&stdout_path, capture_limit)?;
+    let (stderr, stderr_truncated) = read_bounded(&stderr_path, capture_limit)?;
     let status = forced_status.map(ToString::to_string).unwrap_or_else(|| {
         if exit.success() {
             "completed"
@@ -202,6 +252,30 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifact_stdout_budget_is_separate_from_diagnostic_sampling() {
+        // RegRipper returns artifact data on stdout; EvtxECmd writes artifact
+        // files instead. Diagnostic sampling must not truncate the former.
+        let working_directory = std::env::temp_dir().join(format!(
+            "kdft-external-capture-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos(),
+        ));
+        std::fs::create_dir(&working_directory).expect("create unique scratch directory");
+        let path = working_directory.join("synthetic-stdout.txt");
+        let data = "artifact row\n".repeat(10_000);
+        std::fs::write(&path, &data).expect("write synthetic stdout");
+        let (artifact, artifact_truncated) = read_bounded(&path, DEFAULT_OUTPUT_LIMIT).unwrap();
+        let (sample, sample_truncated) = read_bounded(&path, DIAGNOSTIC_SAMPLE_LIMIT).unwrap();
+        assert_eq!(artifact, data);
+        assert!(!artifact_truncated);
+        assert_eq!(sample.len() as u64, DIAGNOSTIC_SAMPLE_LIMIT);
+        assert!(sample_truncated);
+    }
 
     #[test]
     fn external_parser_is_stopped_by_examiner_cancellation() {

@@ -7,7 +7,6 @@
 
 use anyhow::{Context, Result};
 use kdft_case::{record_report_export, render_report, report_data, ReportData};
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -35,7 +34,7 @@ impl NativeReportService {
             .with_context(|| format!("gathering report data from {}", case_path.display()))?;
 
         // Check for partial or truncated processing jobs in the case
-        let conn = Connection::open(case_path)?;
+        let conn = kdft_case::open_existing_case_read_only(case_path, 2_000)?;
         let mut limitations = Vec::new();
         let mut has_incomplete_jobs = false;
 

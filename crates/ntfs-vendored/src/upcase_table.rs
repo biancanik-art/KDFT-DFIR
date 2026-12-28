@@ -149,7 +149,9 @@ mod tests {
 
     #[test]
     fn test_upcase_table() {
-        let mut testfs1 = crate::helpers::tests::testfs1();
+        let Some(mut testfs1) = crate::helpers::tests::testfs1() else {
+            return;
+        };
         let ntfs = Ntfs::new(&mut testfs1).unwrap();
         let upcase_table = UpcaseTable::read(&ntfs, &mut testfs1).unwrap();
 

@@ -18,6 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::artifacts::{ArtifactExportFilters, CompiledArtifactExportFilters};
+
 const CSV_SCHEMA: &str = "kdft.windows-registry.normalized.v1";
 const DECODED_SUMMARY_MAX_CHARS: usize = 4 * 1024;
 
@@ -52,6 +54,7 @@ struct RegistryCsvManifest {
     artifact_types: Vec<String>,
     parser_names: Vec<String>,
     include_raw_metadata_json: bool,
+    filters: ArtifactExportFilters,
     decoded_summary_max_chars: usize,
     limitations: Vec<&'static str>,
 }
@@ -76,6 +79,20 @@ impl NativeRegistryExportService {
         destination: &Path,
         options: &RegistryCsvExportOptions,
     ) -> Result<RegistryCsvExport> {
+        Self::export_normalized_csv_filtered(
+            case_path,
+            destination,
+            options,
+            &ArtifactExportFilters::default(),
+        )
+    }
+
+    pub fn export_normalized_csv_filtered(
+        case_path: &Path,
+        destination: &Path,
+        options: &RegistryCsvExportOptions,
+        filters: &ArtifactExportFilters,
+    ) -> Result<RegistryCsvExport> {
         let manifest_path = manifest_path_for(destination)?;
         if manifest_path.exists() {
             bail!(
@@ -92,8 +109,10 @@ impl NativeRegistryExportService {
         })?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let case_id = active_case_id(&tx)?;
+        let compiled_filters = CompiledArtifactExportFilters::new(filters)?;
         let mut statement = tx.prepare(
-            "SELECT fe.id, fe.evidence_id, fe.logical_path, fe.name, fe.metadata_json
+            "SELECT fe.id, fe.evidence_id, fe.logical_path, fe.name, fe.metadata_json,
+                    fe.entry_kind, fe.is_deleted
                FROM filesystem_entries fe
               WHERE fe.case_id = ?1
                 AND (?2 IS NULL OR fe.evidence_id = ?2)
@@ -128,8 +147,19 @@ impl NativeRegistryExportService {
             let logical_path: String = row.get(2)?;
             let display_name: String = row.get(3)?;
             let metadata_text: String = row.get(4)?;
+            let entry_kind: String = row.get(5)?;
+            let is_deleted = row.get::<_, i64>(6)? != 0;
             let metadata: Value = serde_json::from_str(&metadata_text)
                 .with_context(|| format!("decoding Registry metadata for entry {entry_id}"))?;
+            if !compiled_filters.matches(
+                &display_name,
+                &logical_path,
+                &entry_kind,
+                is_deleted,
+                &metadata,
+            ) {
+                continue;
+            }
             let projected = project_row(
                 entry_id,
                 evidence_id,
@@ -171,6 +201,7 @@ impl NativeRegistryExportService {
             artifact_types: artifact_types.clone(),
             parser_names,
             include_raw_metadata_json: options.include_raw_metadata_json,
+            filters: filters.clone(),
             decoded_summary_max_chars: DECODED_SUMMARY_MAX_CHARS,
             limitations: vec![
                 "A Registry key LastWrite time belongs to the containing key; Windows does not record an individual value modification time.",

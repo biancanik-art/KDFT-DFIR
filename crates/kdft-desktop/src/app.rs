@@ -1790,22 +1790,39 @@ impl KDFTDesktopApp {
             previous.store(true, Ordering::Relaxed);
         }
         self.search_state.loading = true;
-        let needs_projection = query.query.trim().chars().count() >= 3
-            && !NativeSearchService::search_projection_ready(&query.case_path);
-        self.search_state.loading_message = Some(if needs_projection {
-            "Preparing the one-time indexed Deep Search projection for this legacy case..."
-                .to_string()
-        } else {
-            "Searching across indexed case records...".to_string()
-        });
+        self.search_state.error = None;
+        if query.cursor.is_none() {
+            self.search_state.results.clear();
+            self.search_state.total_matches = None;
+            self.search_state.has_more = false;
+        }
+        self.search_state.loading_message = Some(
+            "Searching a bounded batch of indexed records (Cancel is available)...".to_string(),
+        );
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::sync_channel(2);
         std::thread::spawn(move || {
-            match NativeSearchService::search_page_with_cancel(&query, &worker_cancel) {
+            let started = std::time::Instant::now();
+            match NativeSearchService::search_page_with_progress(
+                &query,
+                &worker_cancel,
+                |batches, matches| {
+                    let _ = sender.try_send(SearchWorkerResult {
+                    progress_message: Some(format!("Searched {batches} bounded batches; {matches} matches on this page; elapsed {}s. Cancel is available.", started.elapsed().as_secs())),
+                    results: Ok(Vec::new()),
+                    next_cursor: None,
+                    has_more: true,
+                    total_matches: None,
+                    coverage_statement: None,
+                });
+                    context.request_repaint();
+                },
+            ) {
                 Ok(page) => {
                     let count = page.results.len();
                     let _ = sender.send(SearchWorkerResult {
+                        progress_message: None,
                         results: Ok(page.results),
                         next_cursor: page.next_cursor,
                         has_more: page.has_more,
@@ -1815,6 +1832,7 @@ impl KDFTDesktopApp {
                 }
                 Err(e) => {
                     let _ = sender.send(SearchWorkerResult {
+                        progress_message: None,
                         results: Err(e.to_string()),
                         next_cursor: None,
                         has_more: false,
@@ -3340,17 +3358,35 @@ impl KDFTDesktopApp {
     }
 
     pub fn poll_search_worker(&mut self) {
-        let Some(receiver) = &self.search_pending else {
-            return;
+        // Drain queued progress samples in the same frame so a terminal result
+        // cannot remain stranded behind one after switching to another tab.
+        let response = loop {
+            let Some(receiver) = &self.search_pending else {
+                return;
+            };
+            match receiver.try_recv() {
+                Ok(SearchWorkerResult {
+                    progress_message: Some(message),
+                    ..
+                }) => {
+                    self.search_state.loading_message = Some(message);
+                }
+                response => break response,
+            }
         };
-        match receiver.try_recv() {
+        match response {
             Ok(SearchWorkerResult {
+                progress_message,
                 results,
                 next_cursor,
                 has_more,
                 total_matches,
                 coverage_statement,
             }) => {
+                if let Some(message) = progress_message {
+                    self.search_state.loading_message = Some(message);
+                    return;
+                }
                 self.search_pending = None;
                 self.search_cancel = None;
                 self.search_state.loading = false;
@@ -5561,6 +5597,9 @@ impl eframe::App for KDFTDesktopApp {
                                     false,
                                     self.selected_evidence_id,
                                 );
+                                // Export progress, cancellation and the final
+                                // destination are visible in Reports.
+                                self.active_tab = TopLevelTab::Reports;
                             }
                         }
                         artifacts::ArtifactsViewAction::RefreshQuery => {
