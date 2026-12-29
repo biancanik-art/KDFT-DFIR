@@ -107,6 +107,13 @@ struct CasePathArgs {
 
 #[derive(Debug, Subcommand)]
 enum EvidenceCommand {
+    /// Inspect live partition offsets and volume types without creating a case.
+    Partitions {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     Add(AddEvidenceArgs),
     Process(ProcessEvidenceArgs),
     SignatureAnalysis(SignatureAnalysisArgs),
@@ -571,6 +578,14 @@ fn main() -> Result<()> {
             }
         },
         Command::Evidence { command } => match command {
+            EvidenceCommand::Partitions { path, json } => {
+                let volumes = kdft_case::list_image_volumes(&path)?;
+                anyhow::ensure!(
+                    !volumes.is_empty(),
+                    "No readable volume layout found. Verify the image and segment set."
+                );
+                print_json_or_debug(json, &volumes)?;
+            }
             EvidenceCommand::Add(args) => {
                 let evidence_path = args.path.clone();
                 let add_result = add_evidence(
