@@ -352,6 +352,14 @@ pub struct ArtifactRow {
     pub evtx_user: Option<String>,
     #[serde(default)]
     pub evtx_payload_preview: Option<String>,
+    /// Verified byte position within the original logical EVTX file, never a
+    /// filesystem, decoded-media, or acquisition-container coordinate.
+    #[serde(default)]
+    pub evtx_record_file_offset: Option<u64>,
+    /// Complete EVTX record length. Byte views may highlight only the bounded
+    /// portion of this range present on their current page.
+    #[serde(default)]
+    pub evtx_record_length: Option<u64>,
     #[serde(default)]
     pub linux_time_display: Option<String>,
     #[serde(default)]
@@ -406,6 +414,44 @@ struct VerifiedSourceEntry {
     evidence_id: i64,
     logical_path: String,
     volume_index: Option<usize>,
+    size_bytes: Option<u64>,
+}
+
+pub(crate) const EVTX_RECORD_OFFSET_BASIS: &str =
+    "byte offset within original logical EVTX file; not filesystem/media/container offset";
+
+fn verified_evtx_record_range(
+    metadata: &serde_json::Value,
+    source: Option<&VerifiedSourceEntry>,
+) -> Option<(u64, u64)> {
+    let source = source?;
+    if metadata
+        .get("artifact_kind")
+        .and_then(serde_json::Value::as_str)
+        != Some("evtx_event_record")
+        || metadata
+            .get("evtx_record_offset_exact")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        || metadata
+            .get("evtx_record_offset_basis")
+            .and_then(serde_json::Value::as_str)
+            != Some(EVTX_RECORD_OFFSET_BASIS)
+    {
+        return None;
+    }
+    let offset = metadata.get("evtx_record_file_offset")?.as_u64()?;
+    let length = metadata.get("evtx_record_length")?.as_u64()?;
+    // An EVTX record includes its 24-byte header and trailing size word.
+    // Refuse malformed/overflowing ranges instead of coercing them to zero.
+    if length < 28 {
+        return None;
+    }
+    let end = offset.checked_add(length)?;
+    if source.size_bytes.is_some_and(|size| end > size) {
+        return None;
+    }
+    Some((offset, length))
 }
 
 fn candidate_source_entry_id(metadata: &serde_json::Value) -> Option<i64> {
@@ -431,7 +477,7 @@ fn verified_source_entries(
     let conn = open_existing_case_read_only(case_path, 2_000)?;
     let case_id = active_case_id(&conn)?;
     let mut statement = conn.prepare(
-        "SELECT evidence_id, logical_path, entry_kind, metadata_json
+        "SELECT evidence_id, logical_path, entry_kind, metadata_json, size_bytes
            FROM filesystem_entries
           WHERE case_id = ?1 AND id = ?2",
     )?;
@@ -444,10 +490,12 @@ fn verified_source_entries(
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
                 ))
             })
             .optional()?;
-        let Some((evidence_id, logical_path, entry_kind, metadata_json)) = source else {
+        let Some((evidence_id, logical_path, entry_kind, metadata_json, size_bytes)) = source
+        else {
             continue;
         };
         let normalized_path = logical_path.to_ascii_lowercase();
@@ -476,6 +524,7 @@ fn verified_source_entries(
                 evidence_id,
                 logical_path,
                 volume_index,
+                size_bytes: size_bytes.and_then(|size| u64::try_from(size).ok()),
             },
         );
     }
@@ -979,6 +1028,8 @@ impl NativeArtifactService {
                     let source_entry_id = source.map(|(source_id, _)| source_id);
                     let source_logical_path = source.map(|(_, row)| row.logical_path.clone());
                     let source_volume_index = source.and_then(|(_, row)| row.volume_index);
+                    let evtx_record_range =
+                        verified_evtx_record_range(&e.metadata_json, source.map(|(_, row)| row));
 
                     ArtifactRow {
                         id: e.id,
@@ -1029,6 +1080,8 @@ impl NativeArtifactService {
                         evtx_computer,
                         evtx_user,
                         evtx_payload_preview,
+                        evtx_record_file_offset: evtx_record_range.map(|(offset, _)| offset),
+                        evtx_record_length: evtx_record_range.map(|(_, length)| length),
                         linux_time_display,
                         linux_actor,
                         linux_host_process,
@@ -1670,6 +1723,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn evtx_record_ranges_require_exact_file_basis_and_a_verified_source() {
+        let source = VerifiedSourceEntry {
+            evidence_id: 1,
+            logical_path: "/Security.evtx".to_string(),
+            volume_index: None,
+            size_bytes: Some(69632),
+        };
+        let valid = serde_json::json!({
+            "artifact_kind": "evtx_event_record",
+            "evtx_record_file_offset": 4608,
+            "evtx_record_length": 640,
+            "evtx_record_offset_exact": true,
+            "evtx_record_offset_basis": EVTX_RECORD_OFFSET_BASIS,
+        });
+        assert_eq!(
+            verified_evtx_record_range(&valid, Some(&source)),
+            Some((4608, 640))
+        );
+        assert_eq!(verified_evtx_record_range(&valid, None), None);
+        for (key, value) in [
+            ("evtx_record_offset_exact", serde_json::json!(false)),
+            (
+                "evtx_record_offset_basis",
+                serde_json::json!("decoded media"),
+            ),
+            ("evtx_record_file_offset", serde_json::json!("4608")),
+            ("evtx_record_file_offset", serde_json::json!(-1)),
+            ("evtx_record_file_offset", serde_json::json!(u64::MAX)),
+            ("evtx_record_file_offset", serde_json::json!(69632)),
+            ("evtx_record_length", serde_json::json!(0)),
+            ("evtx_record_length", serde_json::json!(27)),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[key] = value;
+            assert_eq!(
+                verified_evtx_record_range(&invalid, Some(&source)),
+                None,
+                "{key}"
+            );
+        }
+        let mut missing_flag = valid.clone();
+        missing_flag
+            .as_object_mut()
+            .unwrap()
+            .remove("evtx_record_offset_exact");
+        assert_eq!(
+            verified_evtx_record_range(&missing_flag, Some(&source)),
+            None
+        );
+    }
+
+    #[test]
     fn query_clamps_page_limits() {
         let q = ArtifactPageQuery {
             case_path: PathBuf::from("test.sqlite"),
@@ -1726,6 +1831,14 @@ mod tests {
     #[test]
     fn evtx_rows_project_examiner_columns_and_named_payload() {
         let (path, conn) = fixture_case("evtx-column-projection");
+        conn.execute(
+            "INSERT INTO filesystem_entries(
+                 id, case_id, evidence_id, logical_path, name, entry_kind, size_bytes, metadata_json
+             ) VALUES (50, 1, 1, '/Windows/System32/winevt/Logs/Security.evtx',
+                       'Security.evtx', 'file', 69632, '{}')",
+            [],
+        )
+        .expect("insert original EVTX source");
         let metadata = serde_json::json!({
             "artifact_kind": "evtx_event_record",
             "category_main": "Operating System",
@@ -1738,6 +1851,11 @@ mod tests {
             "evtx_channel": "Security",
             "evtx_computer": "LAB-PC",
             "evtx_user": "alice",
+            "source_entry_id": 50,
+            "evtx_record_file_offset": 4608,
+            "evtx_record_length": 640,
+            "evtx_record_offset_exact": true,
+            "evtx_record_offset_basis": EVTX_RECORD_OFFSET_BASIS,
             "evtx_fields": {"IpAddress": "10.0.0.5", "TargetUserName": "alice"},
             "evtxecmd_fields": {"LogonType": 3, "TargetUserName": "adapter-value"}
         });
@@ -1769,6 +1887,9 @@ mod tests {
         .expect("query EVTX projection");
         assert_eq!(page.rows.len(), 1);
         let row = &page.rows[0];
+        assert_eq!(row.source_entry_id, Some(50));
+        assert_eq!(row.evtx_record_file_offset, Some(4608));
+        assert_eq!(row.evtx_record_length, Some(640));
         assert_eq!(row.evtx_event_id.as_deref(), Some("4624"));
         assert_eq!(
             row.evtx_provider.as_deref(),

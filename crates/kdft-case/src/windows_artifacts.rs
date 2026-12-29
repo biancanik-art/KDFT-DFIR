@@ -38,8 +38,8 @@ use super::{
     EvtxParserSettings, RecoverEntryOptions, RecoverEntryResult, RecoverySafetyBounds,
 };
 
-const WINDOWS_ARTIFACT_PARSER_NAME: &str = "kdft-windows-artifacts-v2";
-const WINDOWS_ARTIFACT_TEXT_PARSER_NAME: &str = "kdft-windows-artifacts-v2";
+const WINDOWS_ARTIFACT_PARSER_NAME: &str = "kdft-windows-artifacts-v3";
+const WINDOWS_ARTIFACT_TEXT_PARSER_NAME: &str = "kdft-windows-artifacts-v3";
 const EVTXECMD_TEXT_PARSER_NAME: &str = "EvtxECmd examiner-supplied adapter";
 const EVTXECMD_JSON_FILE_NAME: &str = "kdft-evtxecmd-full.json";
 const EVTXECMD_MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
@@ -53,6 +53,7 @@ static TEMPORARY_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const EVTX_NATIVE_RECORD_LOOKUP_SQL: &str = "SELECT id, metadata_json
     FROM filesystem_entries
     WHERE json_extract(metadata_json, '$.windows_artifact_derived') = 1
+      AND json_extract(metadata_json, '$.artifact_kind') = 'evtx_event_record'
       AND CAST(json_extract(metadata_json, '$.windows_artifact_source_entry_id') AS INTEGER) = ?1
       AND CAST(json_extract(metadata_json, '$.evtx_record_id') AS INTEGER) = ?2
     ORDER BY id
@@ -61,6 +62,7 @@ const EVTX_NATIVE_RECORD_LOOKUP_SQL: &str = "SELECT id, metadata_json
 const CANDIDATE_FILTER_SQL: &str = r#"
     AND entry_kind = 'file'
     AND COALESCE(json_extract(metadata_json, '$.windows_artifact_derived'), 0) <> 1
+    AND COALESCE(json_extract(metadata_json, '$.evtx_native_source_already_parsed'), 0) <> 1
     AND lower('/' || replace(COALESCE(
         NULLIF(json_extract(metadata_json, '$.source_path_exact'), ''),
         NULLIF(json_extract(metadata_json, '$.ntfs_path'), ''),
@@ -150,7 +152,7 @@ const PENDING_CANDIDATE_FILTER_SQL: &str = r#"
         COALESCE(json_extract(
             metadata_json,
             '$.windows_artifact_parser_committed.parser_name'
-        ), '') = 'kdft-windows-artifacts-v2'
+        ), '') = 'kdft-windows-artifacts-v3'
         AND COALESCE(json_extract(
             metadata_json,
             '$.windows_artifact_parser_committed.status'
@@ -265,6 +267,7 @@ fn candidate_filter_sql(filter: Option<WindowsArtifactFilter>) -> String {
         r#"
     AND entry_kind = 'file'
     AND COALESCE(json_extract(metadata_json, '$.windows_artifact_derived'), 0) <> 1
+    AND COALESCE(json_extract(metadata_json, '$.evtx_native_source_already_parsed'), 0) <> 1
     AND lower('/' || replace(COALESCE(
         NULLIF(json_extract(metadata_json, '$.source_path_exact'), ''),
         NULLIF(json_extract(metadata_json, '$.ntfs_path'), ''),
@@ -562,8 +565,10 @@ struct EvtxEcmdAdapterDetails {
     output_file_bytes: u64,
     records_seen: u64,
     records_matched_to_native: u64,
-    external_only_records_added: u64,
+    observations_preserved: u64,
     records_without_id: u64,
+    invalid_record_ids: u64,
+    conflicting_record_ids: u64,
     record_ids_out_of_range: u64,
     ambiguous_record_ids: u64,
     malformed_records: u64,
@@ -588,8 +593,10 @@ impl EvtxEcmdAdapterDetails {
             output_file_bytes: 0,
             records_seen: 0,
             records_matched_to_native: 0,
-            external_only_records_added: 0,
+            observations_preserved: 0,
             records_without_id: 0,
+            invalid_record_ids: 0,
+            conflicting_record_ids: 0,
             record_ids_out_of_range: 0,
             ambiguous_record_ids: 0,
             malformed_records: 0,
@@ -1720,7 +1727,7 @@ fn source_supported_scope(kind: WindowsArtifactKind) -> &'static str {
             "One indexed, recoverable Windows Prefetch source parsed by the bounded KDFT Prefetch parser; a structurally valid recovered SCCA prefix may be retained as explicitly partial when MAM output is short, without fabricated padding"
         }
         WindowsArtifactKind::Evtx => {
-            "All records yielded by evtx 0.12.2 are streamed; unreadable records are counted exactly and sampled diagnostics are bounded; ETL and provider message-template expansion are outside scope"
+            "All records yielded by evtx 0.15.1 are streamed; unreadable records are counted exactly and sampled diagnostics are bounded; ETL and provider message-template expansion are outside scope"
         }
         WindowsArtifactKind::AutomaticJumpList => {
             "Indexed, recoverable CFB streams and DestList summary supported by the KDFT AutomaticDestinations parser; valid zero-length DestList streams require no MiniFAT chain, auxiliary property-store streams are identified separately, and every emitted embedded LNK is parsed through one bounded temporary spool"
@@ -2429,6 +2436,22 @@ fn parse_prefetch_source(
     })
 }
 
+fn evtx_record_system_fields_complete(metadata: &serde_json::Value) -> bool {
+    // The shared normalizer distinguishes decoded values from filename hints
+    // and validates XML timestamps. Presence alone must never upgrade its
+    // explicitly partial result to complete coverage in this source pass.
+    metadata["supported_scope_complete"].as_bool() == Some(true)
+        && metadata["evtx_parser_status"].as_str() == Some("parsed")
+        && [
+            "evtx_event_id",
+            "evtx_provider",
+            "evtx_channel",
+            "evtx_computer",
+        ]
+        .iter()
+        .all(|key| metadata.get(*key).is_some_and(|value| !value.is_null()))
+}
+
 fn parse_evtx_source(
     tx: &Transaction<'_>,
     candidate: &WindowsArtifactCandidate,
@@ -2447,7 +2470,10 @@ fn parse_evtx_source(
     let mut text_segments = 0_u64;
     let mut diagnostics = DiagnosticAccumulator::default();
 
-    for record in parser.records_json_value() {
+    let source_len = fs::metadata(staging_path)
+        .context("reading staged EVTX length for record coordinates")?
+        .len();
+    for record in super::evtx_records::positioned_records(&mut parser, source_len) {
         if records_seen.is_multiple_of(64) {
             if let Some(tracker) = super::progress::active_job_progress() {
                 if tracker.is_cancellation_requested() {
@@ -2457,32 +2483,25 @@ fn parse_evtx_source(
         }
         records_seen = records_seen.saturating_add(1);
         match record {
-            Ok(record) => {
+            Ok(positioned) => {
                 let ordinal =
                     usize::try_from(records_seen).context("EVTX record ordinal exceeds usize")?;
                 let mut entry = evtx_import_entry_from_record(
-                    record,
+                    positioned.record,
                     &root,
                     &candidate.name,
                     &candidate.source_path_exact,
                     channel_hint.as_deref(),
                     ordinal,
                 )?;
-                let record_partial = [
-                    "evtx_event_id",
-                    "evtx_provider",
-                    "evtx_channel",
-                    "evtx_computer",
-                ]
-                .iter()
-                .any(|key| entry.metadata.get(*key).is_none());
+                positioned.coordinates.attach(&mut entry.metadata);
+                let record_partial = !evtx_record_system_fields_complete(&entry.metadata);
                 if record_partial {
                     partial_records = partial_records.saturating_add(1);
                     entry.metadata["evtx_parser_status"] = serde_json::json!("partial");
                     entry.metadata["supported_scope_complete"] = serde_json::json!(false);
                 } else {
                     recognized_records = recognized_records.saturating_add(1);
-                    entry.metadata["supported_scope_complete"] = serde_json::json!(true);
                 }
                 // Per-source coverage and parser policy are committed once on the source entry.
                 // Repeating those static strings on every event accounted for a material share
@@ -2534,10 +2553,11 @@ fn parse_evtx_source(
             candidate.kind,
             &candidate.source_path_exact,
             format!(
-                "{partial_records} EVTX record(s) were emitted with one or more canonical system fields absent"
+                "{partial_records} EVTX record(s) have absent, invalid, conflicting, or unproven System/provenance fields; decoded JSON is retained"
             ),
         ));
     }
+    let native_records_indexed = derived_entries;
     let adapter = apply_evtxecmd_adapter(tx, candidate, staging_path, &mut diagnostics)?;
     derived_entries = derived_entries.saturating_add(adapter.derived_entries);
     text_segments = text_segments.saturating_add(adapter.text_segments);
@@ -2549,7 +2569,10 @@ fn parse_evtx_source(
         diagnostics,
         details: serde_json::json!({
             "evtx_records_seen": records_seen,
-            "evtx_records_indexed": derived_entries,
+            "evtx_records_indexed": native_records_indexed,
+            "evtx_native_records_indexed": native_records_indexed,
+            "evtx_adapter_observations_preserved": adapter.derived_entries,
+            "evtx_canonical_count_basis": "native decoded event records only; unmatched adapter observations are retained separately",
             "evtx_recognized_records": recognized_records,
             "evtx_partial_records": partial_records,
             "evtx_failed_records": failed_records,
@@ -2749,6 +2772,8 @@ fn apply_evtxecmd_adapter(
     }
     details.status = if details.malformed_records > 0 || details.oversized_records > 0 {
         "completed_with_record_errors"
+    } else if details.observations_preserved > 0 {
+        "completed_with_reconciliation_observations"
     } else {
         "completed"
     }
@@ -2761,6 +2786,17 @@ fn apply_evtxecmd_adapter(
             format!(
                 "{} EvtxECmd JSON record(s) exceeded the {} byte per-record safety bound and were not imported",
                 details.oversized_records, EVTXECMD_MAX_RECORD_BYTES
+            ),
+        ));
+    }
+    if details.observations_preserved > 0 {
+        diagnostics.push(source_diagnostic(
+            candidate.entry_id,
+            candidate.kind,
+            &candidate.source_path_exact,
+            format!(
+                "{} EvtxECmd observation(s) could not be uniquely reconciled to native event records; complete JSON and identity diagnostics are preserved separately and are not added to the canonical EVTX event count",
+                details.observations_preserved
             ),
         ));
     }
@@ -2779,7 +2815,8 @@ fn ensure_evtx_adapter_match_index(conn: &Connection) -> Result<()> {
              CAST(json_extract(metadata_json, '$.evtx_record_id') AS INTEGER),
              id
          )
-         WHERE json_extract(metadata_json, '$.windows_artifact_derived') = 1;",
+         WHERE json_extract(metadata_json, '$.windows_artifact_derived') = 1
+           AND json_extract(metadata_json, '$.artifact_kind') = 'evtx_event_record';",
     )
     .context("creating bounded EVTX adapter/native-record lookup index")
 }
@@ -2798,7 +2835,11 @@ fn persist_evtxecmd_record(
     }
     details.records_seen = details.records_seen.saturating_add(1);
     let raw_json = serde_json::to_string(record).context("serializing EvtxECmd JSON record")?;
-    let record_id = evtxecmd_record_id(record);
+    let identity = evtxecmd_record_identity(record);
+    let record_id = match identity {
+        EvtxEcmdRecordIdentity::Declared(record_id) => Some(record_id),
+        _ => None,
+    };
     let fields = super::evtx_named_payload_fields(record);
     details.fields_indexed = details
         .fields_indexed
@@ -2817,14 +2858,26 @@ fn persist_evtxecmd_record(
             Err(_) => {
                 // SQLite INTEGER values are signed 64-bit. Do not coerce an
                 // untrusted external identifier into a different value and
-                // risk enriching the wrong native record; retain it as an
-                // external-only row with an explicit adapter disclosure.
+                // risk enriching the wrong native record; retain a separate
+                // reconciliation observation with an explicit disclosure.
                 details.record_ids_out_of_range = details.record_ids_out_of_range.saturating_add(1);
                 Vec::new()
             }
         },
         None => {
-            details.records_without_id = details.records_without_id.saturating_add(1);
+            match identity {
+                EvtxEcmdRecordIdentity::Missing => {
+                    details.records_without_id = details.records_without_id.saturating_add(1);
+                }
+                EvtxEcmdRecordIdentity::Invalid => {
+                    details.invalid_record_ids = details.invalid_record_ids.saturating_add(1);
+                }
+                EvtxEcmdRecordIdentity::Conflicting => {
+                    details.conflicting_record_ids =
+                        details.conflicting_record_ids.saturating_add(1);
+                }
+                EvtxEcmdRecordIdentity::Declared(_) => {}
+            }
             Vec::new()
         }
     };
@@ -2865,10 +2918,15 @@ fn persist_evtxecmd_record(
             params![metadata.to_string(), entry_id],
         )?;
         tx.execute(
-            "INSERT OR REPLACE INTO filesystem_entry_text_segments(
+            "INSERT INTO filesystem_entry_text_segments(
                  entry_id, parser_name, segment_index, part_name, content, content_encoding
-             ) VALUES (?1, ?2, 0, 'full-json', ?3, 'utf-8')",
-            params![entry_id, EVTXECMD_TEXT_PARSER_NAME, raw_json.as_bytes()],
+             ) VALUES (?1, ?2, ?3, 'full-json', ?4, 'utf-8')",
+            params![
+                entry_id,
+                EVTXECMD_TEXT_PARSER_NAME,
+                i64::try_from(ordinal).context("EVTX adapter ordinal exceeds SQLite INTEGER")?,
+                raw_json.as_bytes()
+            ],
         )?;
         details.records_matched_to_native = details.records_matched_to_native.saturating_add(1);
         *text_segments = text_segments.saturating_add(1);
@@ -2886,23 +2944,39 @@ fn persist_evtxecmd_record(
         .and_then(|event| event.get("System"))
         .and_then(|system| super::evtx_json_path_u64(system, &["EventID"]));
     let logical_path = format!(
-        "/Windows Artifacts/{}/evtx-external/{ordinal:020}-{}.record",
+        "/Windows Artifacts/{}/evtx-adapter-observations/{ordinal:020}-{}.record",
         candidate.entry_id,
         sanitize_logical_segment(&record_id_label)
     );
     let display_name = event_id
-        .map(|event_id| format!("EvtxECmd event {event_id} (record {record_id_label})"))
-        .unwrap_or_else(|| format!("EvtxECmd record {record_id_label}"));
-    let metadata = serde_json::json!({
-        "artifact_kind": "evtx_external_record",
+        .map(|event_id| {
+            format!("EvtxECmd observation: event {event_id} (record {record_id_label})")
+        })
+        .unwrap_or_else(|| format!("EvtxECmd observation (record {record_id_label})"));
+    let match_status = match identity {
+        EvtxEcmdRecordIdentity::Missing => "missing_record_id",
+        EvtxEcmdRecordIdentity::Invalid => "invalid_record_id",
+        EvtxEcmdRecordIdentity::Conflicting => "conflicting_record_ids",
+        EvtxEcmdRecordIdentity::Declared(value) if i64::try_from(value).is_err() => {
+            "record_id_out_of_range"
+        }
+        EvtxEcmdRecordIdentity::Declared(_) if matches.len() > 1 => "ambiguous_native_match",
+        EvtxEcmdRecordIdentity::Declared(_) => "native_record_not_found",
+    };
+    let mut metadata = serde_json::json!({
+        "artifact_kind": "evtx_adapter_observation",
         "evtx_parser": EVTXECMD_TEXT_PARSER_NAME,
-        "evtx_parser_status": "external_only",
+        "evtx_parser_status": "unreconciled_adapter_observation",
+        "evtx_source_log": candidate.name,
         "evtx_record_id": record_id,
         "evtx_event_id": event_id,
+        "canonical_event_proven": false,
+        "evtx_identity_policy": "only declared Event.System.EventRecordID or top-level EventRecordID/RecordNumber; payload identifiers are never event identity",
         "evtxecmd_fields": fields,
         "evtxecmd_field_count": fields.len(),
         "evtxecmd_adapter": {
-            "status": if matches.len() > 1 { "ambiguous_native_match" } else { "native_record_not_found" },
+            "status": match_status,
+            "observation_ordinal": ordinal,
             "executable_path": details.executable_path,
             "executable_sha256": details.executable_sha256,
             "full_json": true,
@@ -2911,6 +2985,7 @@ fn persist_evtxecmd_record(
         "evtxecmd_rendered_json_storage": "filesystem_entry_text_segments: EvtxECmd examiner-supplied adapter/full-json",
         "supported_scope_complete": false,
     });
+    evtxecmd_preserve_system_fields(record, &mut metadata);
     insert_derived_entry_with_parser(
         tx,
         candidate,
@@ -2922,44 +2997,122 @@ fn persist_evtxecmd_record(
         EVTXECMD_TEXT_PARSER_NAME,
         "full-json",
     )?;
-    details.external_only_records_added = details.external_only_records_added.saturating_add(1);
+    details.observations_preserved = details.observations_preserved.saturating_add(1);
     *derived_entries = derived_entries.saturating_add(1);
     *text_segments = text_segments.saturating_add(1);
     Ok(())
 }
 
-fn evtxecmd_record_id(record: &serde_json::Value) -> Option<u64> {
-    record
-        .get("Event")
-        .and_then(|event| event.get("System"))
-        .and_then(|system| super::evtx_json_path_u64(system, &["EventRecordID"]))
-        .or_else(|| evtxecmd_find_named_u64(record, "eventrecordid"))
-        .or_else(|| evtxecmd_find_named_u64(record, "recordnumber"))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvtxEcmdRecordIdentity {
+    Missing,
+    Invalid,
+    Conflicting,
+    Declared(u64),
 }
 
-fn evtxecmd_find_named_u64(value: &serde_json::Value, wanted: &str) -> Option<u64> {
-    match value {
-        serde_json::Value::Object(object) => {
-            for (key, child) in object {
-                let normalized = key
-                    .chars()
-                    .filter(|character| character.is_ascii_alphanumeric())
-                    .flat_map(char::to_lowercase)
-                    .collect::<String>();
-                if normalized == wanted {
-                    if let Some(value) = super::evtx_json_path_u64(child, &[]) {
-                        return Some(value);
-                    }
-                }
+fn evtxecmd_record_identity(record: &serde_json::Value) -> EvtxEcmdRecordIdentity {
+    // Both supported adapter contracts declare identity at a fixed boundary:
+    // full event JSON uses Event.System.EventRecordID; the flat representation
+    // uses EventRecordID/RecordNumber. Recursing through EventData/UserData can
+    // mistake an application payload's record number for the EVTX identity.
+    let system = record.get("Event").and_then(|event| event.get("System"));
+    let mut identity = None;
+    let mut invalid = false;
+    let mut conflicting = false;
+    for (scope, allow_record_number) in [(Some(record), true), (system, false)] {
+        let Some(object) = scope.and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        for (key, value) in object {
+            let normalized: String = key
+                .chars()
+                .filter(|character| character.is_ascii_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect();
+            if normalized != "eventrecordid"
+                && !(allow_record_number && normalized == "recordnumber")
+            {
+                continue;
             }
-            object
-                .values()
-                .find_map(|child| evtxecmd_find_named_u64(child, wanted))
+            match super::evtx_json_path_u64(value, &[]) {
+                Some(value) => {
+                    if identity.is_some_and(|previous| previous != value) {
+                        conflicting = true;
+                    }
+                    identity = Some(value);
+                }
+                None => invalid = true,
+            }
         }
-        serde_json::Value::Array(values) => values
-            .iter()
-            .find_map(|child| evtxecmd_find_named_u64(child, wanted)),
+    }
+    if conflicting {
+        EvtxEcmdRecordIdentity::Conflicting
+    } else if invalid {
+        EvtxEcmdRecordIdentity::Invalid
+    } else if let Some(identity) = identity {
+        EvtxEcmdRecordIdentity::Declared(identity)
+    } else {
+        EvtxEcmdRecordIdentity::Missing
+    }
+}
+
+#[cfg(test)]
+fn evtxecmd_record_id(record: &serde_json::Value) -> Option<u64> {
+    match evtxecmd_record_identity(record) {
+        EvtxEcmdRecordIdentity::Declared(identity) => Some(identity),
         _ => None,
+    }
+}
+
+fn evtxecmd_preserve_system_fields(record: &serde_json::Value, metadata: &mut serde_json::Value) {
+    let Some(system) = record.get("Event").and_then(|event| event.get("System")) else {
+        return;
+    };
+    let Some(object) = metadata.as_object_mut() else {
+        return;
+    };
+    let level_code = super::evtx_json_path_u64(system, &["Level"]);
+    if let Some(level_code) = level_code {
+        object.insert("evtx_level_code".to_string(), serde_json::json!(level_code));
+    }
+    // An adapter observation has no native record-header timestamp fallback.
+    // Missing source values remain missing, never a manufactured current time.
+    for (key, value) in [
+        ("evtx_logged_utc", super::evtx_time_created(system)),
+        ("evtx_provider", super::evtx_provider_name(system)),
+        ("evtx_provider_guid", super::evtx_provider_guid(system)),
+        (
+            "evtx_channel",
+            super::evtx_json_path_string(system, &["Channel"]),
+        ),
+        (
+            "evtx_computer",
+            super::evtx_json_path_string(system, &["Computer"]),
+        ),
+        ("evtx_level", super::evtx_level_label(level_code, None)),
+        (
+            "evtx_process_id",
+            super::evtx_execution_attribute(system, "ProcessID"),
+        ),
+        (
+            "evtx_thread_id",
+            super::evtx_execution_attribute(system, "ThreadID"),
+        ),
+        (
+            "evtx_activity_id",
+            super::evtx_correlation_attribute(system, "ActivityID"),
+        ),
+        (
+            "evtx_related_activity_id",
+            super::evtx_correlation_attribute(system, "RelatedActivityID"),
+        ),
+        (
+            "evtx_system_user_id",
+            super::evtx_security_attribute(system, "UserID"),
+        ),
+    ] {
+        super::insert_optional_string(object, key, value);
     }
 }
 
@@ -4252,6 +4405,112 @@ mod tests {
     }
 
     #[test]
+    fn evtx_candidate_discovery_excludes_explicitly_parsed_original_source() -> Result<()> {
+        let conn = test_connection()?;
+        insert_source(
+            &conn,
+            10,
+            "/Event Logs/Security.evtx/source/Security.evtx",
+            "Security.evtx",
+            serde_json::json!({"artifact_kind":"evtx_source_file", "evtx_native_source_already_parsed":true}),
+        )?;
+        insert_source(
+            &conn,
+            20,
+            "/ordinary/Security.evtx",
+            "Security.evtx",
+            serde_json::json!({}),
+        )?;
+        insert_source(
+            &conn,
+            30,
+            "/ordinary/System.evtx",
+            "System.evtx",
+            serde_json::json!({"evtx_native_source_already_parsed":false}),
+        )?;
+        // Exercise both the constant all-family predicate and its dynamically
+        // constructed selective-family equivalent, without a derived marker.
+        for filter in [
+            None,
+            Some(WindowsArtifactFilter {
+                lnk_jump_lists: false,
+                prefetch: false,
+                windows_event_logs: true,
+                scheduled_tasks: false,
+            }),
+        ] {
+            let snapshot = candidate_snapshot_conn(&conn, 1, 7, false, filter)?;
+            assert_eq!(snapshot.supported_count, 2);
+            assert_eq!(snapshot.count, 2);
+            let page = candidate_page_conn(&conn, 1, 7, 0, 30, 128, false, filter)?;
+            assert_eq!(
+                page.iter()
+                    .map(|candidate| candidate.entry_id)
+                    .collect::<Vec<_>>(),
+                [20, 30]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn evtx_source_completeness_preserves_shared_timestamp_and_channel_diagnostics() -> Result<()> {
+        let valid_system = serde_json::json!({
+            "EventID":4624, "EventRecordID":42,
+            "Provider":{"#attributes":{"Name":"Synthetic Provider"}},
+            "TimeCreated":{"#attributes":{"SystemTime":"2026-07-28T12:34:56Z"}},
+            "Channel":"Security", "Computer":"LAB-PC"
+        });
+        for problem in [
+            None,
+            Some("invalid_xml_time"),
+            Some("filename_channel_hint"),
+        ] {
+            let mut system = valid_system.clone();
+            if problem == Some("invalid_xml_time") {
+                system["TimeCreated"]["#attributes"]["SystemTime"] =
+                    serde_json::json!("not-a-timestamp");
+            }
+            if problem == Some("filename_channel_hint") {
+                system.as_object_mut().unwrap().remove("Channel");
+            }
+            let entry = super::super::evtx_import_entry_from_record(
+                super::super::SerializedEvtxRecord {
+                    event_record_id: 42,
+                    timestamp: "2026-07-28T12:34:56Z".parse()?,
+                    recovered: false,
+                    data: serde_json::json!({"Event":{"System":system}}),
+                },
+                "/Windows Artifacts/10/evtx",
+                "Security.evtx",
+                "synthetic.evtx",
+                Some("Security"),
+                1,
+            )?;
+            // Both partial examples still expose all four table columns. The
+            // original bug checked only those keys and upgraded coverage.
+            for key in [
+                "evtx_event_id",
+                "evtx_provider",
+                "evtx_channel",
+                "evtx_computer",
+            ] {
+                assert!(entry.metadata.get(key).is_some());
+            }
+            assert_eq!(
+                evtx_record_system_fields_complete(&entry.metadata),
+                problem.is_none(),
+                "source pass must preserve the shared normalizer's {problem:?} decision"
+            );
+            assert_eq!(
+                entry.metadata["supported_scope_complete"],
+                problem.is_none()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn evtxecmd_record_id_accepts_full_json_and_flat_record_number() {
         let full = serde_json::json!({
             "Event": {
@@ -4263,6 +4522,46 @@ mod tests {
         let flat = serde_json::json!({"RecordNumber": 99});
         assert_eq!(evtxecmd_record_id(&full), Some(4242));
         assert_eq!(evtxecmd_record_id(&flat), Some(99));
+        assert_eq!(
+            evtxecmd_record_id(&serde_json::json!({"EventRecordId": "123"})),
+            Some(123)
+        );
+        assert_eq!(
+            evtxecmd_record_id(&serde_json::json!({"Event_Record_ID": {"#text": "123"}})),
+            Some(123)
+        );
+    }
+
+    #[test]
+    fn evtxecmd_identity_never_uses_payload_record_numbers_or_disputed_ids() {
+        assert_eq!(
+            evtxecmd_record_identity(&serde_json::json!({
+                "Event": {"EventData": {"RecordNumber": 42, "EventRecordID": 42}},
+                "UserData": {"Nested": {"RecordNumber": 42}}
+            })),
+            EvtxEcmdRecordIdentity::Missing
+        );
+        assert_eq!(
+            evtxecmd_record_identity(&serde_json::json!({
+                "RecordNumber": 42,
+                "Event": {"System": {"EventRecordID": 99}}
+            })),
+            EvtxEcmdRecordIdentity::Conflicting
+        );
+        assert_eq!(
+            evtxecmd_record_identity(&serde_json::json!({
+                "EventRecordID": "not-an-integer",
+                "Event": {"EventData": {"RecordNumber": 42}}
+            })),
+            EvtxEcmdRecordIdentity::Invalid
+        );
+        assert_eq!(
+            evtxecmd_record_identity(&serde_json::json!({
+                "RecordNumber": 42,
+                "Event": {"System": {"EventRecordID": {"#text": "42"}}}
+            })),
+            EvtxEcmdRecordIdentity::Declared(42)
+        );
     }
 
     #[test]
@@ -4373,16 +4672,195 @@ mod tests {
             &mut derived_entries,
             &mut text_segments,
         )?;
-        assert_eq!(details.external_only_records_added, 1);
+        assert_eq!(details.observations_preserved, 1);
         assert_eq!(derived_entries, 1);
         assert_eq!(text_segments, 2);
         let external_count: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM filesystem_entries WHERE json_extract(metadata_json, '$.artifact_kind') = 'evtx_external_record'",
+            "SELECT COUNT(*) FROM filesystem_entries WHERE json_extract(metadata_json, '$.artifact_kind') = 'evtx_adapter_observation'",
             [],
             |row| row.get(0),
         )?;
         assert_eq!(external_count, 1);
         tx.commit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn evtxecmd_observations_cannot_masquerade_as_native_or_inflate_canonical_count() -> Result<()>
+    {
+        let mut conn = test_connection()?;
+        insert_source(
+            &conn,
+            10,
+            "/Security.evtx",
+            "Security.evtx",
+            serde_json::json!({}),
+        )?;
+        let candidate = candidate(
+            10,
+            "/Security.evtx",
+            "Security.evtx",
+            "Security.evtx",
+            WindowsArtifactKind::Evtx,
+        );
+        let tx = conn.transaction()?;
+        let native_id = insert_derived_entry(
+            &tx,
+            &candidate,
+            "/Windows Artifacts/10/evtx/42.record",
+            "Native event 42",
+            "record",
+            serde_json::json!({"artifact_kind":"evtx_event_record", "evtx_record_id":42}),
+            "native-json",
+        )?;
+        // A legacy adapter-only row with the same ID is not a second native hit.
+        insert_derived_entry(
+            &tx,
+            &candidate,
+            "/Windows Artifacts/10/evtx-external/42.record",
+            "Legacy external observation",
+            "artifact",
+            serde_json::json!({"artifact_kind":"evtx_external_record", "evtx_record_id":42}),
+            "legacy-json",
+        )?;
+        ensure_evtx_adapter_match_index(&tx)?;
+        let mut details = EvtxEcmdAdapterDetails::not_configured();
+        let mut derived_entries = 0;
+        let mut text_segments = 0;
+        // Repeated adapter records enrich one native row, but retain both raw JSON records.
+        for ordinal in 1..=2 {
+            let record = serde_json::json!({"RecordNumber":42, "AdapterSequence":ordinal});
+            persist_evtxecmd_record(
+                &tx,
+                &candidate,
+                &record,
+                ordinal,
+                &mut details,
+                &mut derived_entries,
+                &mut text_segments,
+            )?;
+        }
+        assert_eq!(details.records_matched_to_native, 2);
+        assert_eq!(derived_entries, 0);
+        let matched_raw: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM filesystem_entry_text_segments WHERE entry_id = ?1 AND parser_name = ?2",
+            params![native_id, EVTXECMD_TEXT_PARSER_NAME],
+            |row| row.get(0),
+        )?;
+        assert_eq!(matched_raw, 2);
+
+        // Neither the missing native record nor its previously retained observation
+        // can become a canonical event merely because the adapter repeats it.
+        for ordinal in 3..=4 {
+            let observation = serde_json::json!({
+                "Event": {"System": {
+                    "EventID": 1116, "EventRecordID": 99,
+                    "Provider": {"#attributes":{"Name":"Test-Provider"}},
+                    "TimeCreated": {"#attributes":{"SystemTime":"2026-07-28T12:34:56Z"}},
+                    "Channel":"Security", "Computer":"LAB-PC", "Level":4
+                }},
+                "AdapterSequence":ordinal
+            });
+            persist_evtxecmd_record(
+                &tx,
+                &candidate,
+                &observation,
+                ordinal,
+                &mut details,
+                &mut derived_entries,
+                &mut text_segments,
+            )?;
+        }
+        assert_eq!(details.records_matched_to_native, 2);
+        assert_eq!(details.observations_preserved, 2);
+        assert_eq!(derived_entries, 2);
+        let canonical_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM filesystem_entries WHERE json_extract(metadata_json, '$.category_sub') = 'Windows EVTX records'",
+            [], |row| row.get(0),
+        )?;
+        assert_eq!(canonical_count, 1);
+        let metadata_text: String = tx.query_row(
+            "SELECT metadata_json FROM filesystem_entries WHERE json_extract(metadata_json, '$.artifact_kind') = 'evtx_adapter_observation' ORDER BY id LIMIT 1",
+            [], |row| row.get(0),
+        )?;
+        let metadata: serde_json::Value = serde_json::from_str(&metadata_text)?;
+        assert_eq!(metadata["canonical_event_proven"], false);
+        assert_eq!(
+            metadata["evtxecmd_adapter"]["status"],
+            "native_record_not_found"
+        );
+        assert_eq!(metadata["evtx_logged_utc"], "2026-07-28T12:34:56Z");
+        assert_eq!(metadata["evtx_provider"], "Test-Provider");
+        assert_eq!(metadata["evtx_channel"], "Security");
+        assert_eq!(metadata["evtx_computer"], "LAB-PC");
+        assert_eq!(metadata["evtx_source_log"], "Security.evtx");
+        assert_eq!(
+            metadata["category_sub"],
+            "Windows EVTX adapter observations"
+        );
+        assert_eq!(metadata["category_hidden"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn evtxecmd_unproven_identities_remain_accessible_observations_without_invented_time(
+    ) -> Result<()> {
+        let mut conn = test_connection()?;
+        insert_source(
+            &conn,
+            10,
+            "/Security.evtx",
+            "Security.evtx",
+            serde_json::json!({}),
+        )?;
+        let candidate = candidate(
+            10,
+            "/Security.evtx",
+            "Security.evtx",
+            "Security.evtx",
+            WindowsArtifactKind::Evtx,
+        );
+        let tx = conn.transaction()?;
+        let mut details = EvtxEcmdAdapterDetails::not_configured();
+        let mut derived_entries = 0;
+        let mut text_segments = 0;
+        for (index, record) in [
+            serde_json::json!({"Event":{"EventData":{"RecordNumber":42}}}),
+            serde_json::json!({"EventRecordID":"invalid"}),
+            serde_json::json!({"RecordNumber":42,"Event":{"System":{"EventRecordID":99}}}),
+            serde_json::json!({"RecordNumber":u64::MAX}),
+        ]
+        .iter()
+        .enumerate()
+        {
+            persist_evtxecmd_record(
+                &tx,
+                &candidate,
+                record,
+                index as u64 + 1,
+                &mut details,
+                &mut derived_entries,
+                &mut text_segments,
+            )?;
+        }
+        assert_eq!(details.records_without_id, 1);
+        assert_eq!(details.invalid_record_ids, 1);
+        assert_eq!(details.conflicting_record_ids, 1);
+        assert_eq!(details.record_ids_out_of_range, 1);
+        assert_eq!(details.observations_preserved, 4);
+        assert_eq!(derived_entries, 4);
+        assert_eq!(text_segments, 4);
+        let invented_times: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM filesystem_entries WHERE json_extract(metadata_json, '$.evtx_logged_utc') IS NOT NULL",
+            [], |row| row.get(0),
+        )?;
+        assert_eq!(invented_times, 0);
+        let preserved_json: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM filesystem_entry_text_segments WHERE parser_name = ?1",
+            [EVTXECMD_TEXT_PARSER_NAME],
+            |row| row.get(0),
+        )?;
+        assert_eq!(preserved_json, 4);
         Ok(())
     }
 
@@ -4397,7 +4875,14 @@ mod tests {
         let tx = conn.transaction()?;
         for record_id in 0..10_000 {
             tx.execute("INSERT INTO filesystem_entries(metadata_json) VALUES(?1)", [
-                serde_json::json!({"windows_artifact_derived": 1, "windows_artifact_source_entry_id": 77, "evtx_record_id": record_id}).to_string()
+                serde_json::json!({"artifact_kind":"evtx_event_record", "windows_artifact_derived": 1, "windows_artifact_source_entry_id": 77, "evtx_record_id": record_id}).to_string()
+            ])?;
+        }
+        // Repeated unreconciled adapter IDs must not turn a native miss into
+        // a scan of all observations sharing the same two-key identity.
+        for _ in 0..500 {
+            tx.execute("INSERT INTO filesystem_entries(metadata_json) VALUES(?1)", [
+                serde_json::json!({"artifact_kind":"evtx_adapter_observation", "windows_artifact_derived": 1, "windows_artifact_source_entry_id": 77, "evtx_record_id": 10001}).to_string()
             ])?;
         }
         tx.commit()?;
@@ -4445,7 +4930,7 @@ mod tests {
             "regression setup must expose the original full scan"
         );
         // Keep duplicate record IDs ambiguous rather than enriching an arbitrary row.
-        conn.execute("INSERT INTO filesystem_entries(metadata_json) VALUES(?1)", [serde_json::json!({"windows_artifact_derived":1,"windows_artifact_source_entry_id":77,"evtx_record_id":9999}).to_string()])?;
+        conn.execute("INSERT INTO filesystem_entries(metadata_json) VALUES(?1)", [serde_json::json!({"artifact_kind":"evtx_event_record", "windows_artifact_derived":1,"windows_artifact_source_entry_id":77,"evtx_record_id":9999}).to_string()])?;
         let ambiguous = conn
             .prepare(EVTX_NATIVE_RECORD_LOOKUP_SQL)?
             .query_map(params![77_i64, 9999_i64], |row| row.get::<_, i64>(0))?

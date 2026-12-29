@@ -1053,6 +1053,8 @@ mod tests {
             evtx_computer: None,
             evtx_user: None,
             evtx_payload_preview: None,
+            evtx_record_file_offset: None,
+            evtx_record_length: None,
             linux_time_display: Some("2026-04-01T10:15:22Z".to_string()),
             linux_actor: Some("Auth · alice".to_string()),
             linux_host_process: Some("suse-node / sshd[4312]".to_string()),

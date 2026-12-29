@@ -6,6 +6,7 @@ mod browser_history;
 mod btrfs_reader;
 pub mod case_lock;
 pub mod collected_triage;
+mod evtx_records;
 mod external_tools;
 mod identity_network;
 pub mod linux_cloud_artifacts;
@@ -346,7 +347,7 @@ const REGISTRY_STRUCTURED_VALUE_MAX_BYTES: usize = 32 * 1024 * 1024;
 const REGISTRY_MULTI_STRING_ITEM_LIMIT: usize = 128;
 const REGISTRY_MULTI_STRING_ITEM_PREVIEW_CHARS: usize = 1024;
 const REGISTRY_MULTI_STRING_ITEMS_TOTAL_CHARS: usize = REGISTRY_VALUE_TEXT_PREVIEW_CHARS;
-const EVTX_PARSER_NAME: &str = "evtx 0.12.2";
+const EVTX_PARSER_NAME: &str = "evtx 0.15.1";
 const EVTX_EVENT_SUMMARY_PREVIEW_CHARS: usize = 1200;
 const EVTX_PARSER_ERROR_LIMIT: usize = 16;
 const PST_PARSER_NAME: &str = "outlook-pst 1.2.0";
@@ -18050,7 +18051,8 @@ const TIMELINE_TIME_FIELD_KEYS: &[&str] = &[
 const TIMELINE_EXCLUDED_ARTIFACT_KINDS_SQL: &str =
     "COALESCE(json_extract(metadata_json, '$.artifact_kind'), 'filesystem_entry')
          NOT IN ('disk_image_container', 'disk_partition', 'filesystem_volume',
-                 'disk_partition_report', 'partition_report', 'unallocated_space')";
+                 'disk_partition_report', 'partition_report', 'unallocated_space',
+                 'evtx_adapter_observation', 'evtx_external_record')";
 
 fn timeline_time_range_sql_clause() -> String {
     // Stored timestamps mix RFC3339 offset styles ("+00:00" from chrono's
@@ -27614,7 +27616,7 @@ struct EntryCategory {
 /// Version stamp written into every entry's `category_source`. Public so the
 /// UI can detect entries categorized by an older classifier and offer the
 /// DB-only category refresh only when it would actually change something.
-pub const ENTRY_CATEGORY_CLASSIFIER_VERSION: &str = "evidence_path_rules_v8";
+pub const ENTRY_CATEGORY_CLASSIFIER_VERSION: &str = "evidence_path_rules_v9";
 const RECATEGORIZE_BATCH_SIZE: i64 = 1_000;
 const NON_ARTIFACT_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "ico", "bmp", "svg", "webp", "tif", "tiff", "dll", "exe", "sys",
@@ -28312,7 +28314,25 @@ fn classify_entry(
                 &["windows", "evtx", "parser-status"],
             );
         }
-        "evtx_event_record" | "evtx_external_record" => {
+        "evtx_source_file" => {
+            return category(
+                "Operating System",
+                "Windows EVTX files",
+                "Original attached EVTX byte stream",
+                "high",
+                &["windows", "evtx", "source-file"],
+            );
+        }
+        "evtx_adapter_observation" | "evtx_external_record" => {
+            return category(
+                "Operating System",
+                "Windows EVTX adapter observations",
+                "Unreconciled external parser observation; not an additional proven canonical event",
+                "medium",
+                &["windows", "evtx", "external-parser", "reconciliation"],
+            );
+        }
+        "evtx_event_record" => {
             return category(
                 "Operating System",
                 "Windows EVTX records",
@@ -31520,6 +31540,7 @@ struct EvtxImportEntry {
 struct EvtxImportSummary {
     records_indexed: usize,
     records_seen: usize,
+    partial_records: usize,
     parser_error_count: usize,
     parser_errors: Vec<String>,
     parser_errors_omitted: usize,
@@ -31568,9 +31589,12 @@ fn process_evtx_event_log_evidence(
     let root_logical_path = evtx_root_logical_path(&evidence.display_name);
     let channel_hint = evtx_channel_hint(&evidence.display_name);
     let mut summary = EvtxImportSummary::default();
-    // The root row is itself one indexed entry. Reserve it when an examiner
-    // supplied a positive global entry limit; usize::MAX is the unlimited form.
-    let record_limit = max_entries.saturating_sub(1);
+    // Keep an explicit readable source identity distinct from decoded events.
+    // Mark it as already parsed so the later Windows pass cannot ingest it a
+    // second time. Reserve both source/status rows under an explicit cap.
+    let keep_source_file = max_entries >= 2;
+    let root_rows = 1 + usize::from(keep_source_file);
+    let record_limit = max_entries.saturating_sub(root_rows);
 
     let provisional_root = evtx_log_root_metadata(
         evidence,
@@ -31591,22 +31615,65 @@ fn process_evtx_event_log_evidence(
         job_id,
     )?;
 
-    for parsed_record in parser.records_json_value() {
+    let source_entry_id = if keep_source_file {
+        let source_path = format!(
+            "{root_logical_path}/source/{}",
+            sanitize_logical_segment(&evidence.display_name)
+        );
+        let mut source_metadata = serde_json::json!({
+            "artifact_kind":"evtx_source_file", "source_artifact_path":evidence.source_path,
+            "source_path_exact":evidence.source_path,
+            "evtx_native_source_already_parsed":true,
+        });
+        add_entry_category(
+            &mut source_metadata,
+            &source_path,
+            &evidence.display_name,
+            "file",
+        );
+        upsert_filesystem_entry(
+            conn,
+            case_id,
+            evidence.id,
+            &source_path,
+            &evidence.display_name,
+            "file",
+            Some(i64::try_from(metadata.len()).context("EVTX source size exceeds i64")?),
+            &source_metadata.to_string(),
+            job_id,
+        )?;
+        Some(conn.query_row("SELECT id FROM filesystem_entries WHERE case_id=?1 AND evidence_id=?2 AND logical_path=?3",
+            params![case_id,evidence.id,source_path],|row| row.get::<_,i64>(0))?)
+    } else {
+        None
+    };
+
+    for parsed_record in evtx_records::positioned_records(&mut parser, metadata.len()) {
+        if progress::is_cancellation_requested_active() {
+            return Err(anyhow::Error::new(progress::JobCancelled));
+        }
         summary.records_seen = summary.records_seen.saturating_add(1);
         match parsed_record {
-            Ok(record) => {
+            Ok(positioned) => {
                 if summary.records_indexed >= record_limit {
                     summary.limit_reached = true;
                     break;
                 }
-                let entry = evtx_import_entry_from_record(
-                    record,
+                let mut entry = evtx_import_entry_from_record(
+                    positioned.record,
                     &root_logical_path,
                     &evidence.display_name,
                     &evidence.source_path,
                     channel_hint.as_deref(),
                     summary.records_seen,
                 )?;
+                positioned.coordinates.attach(&mut entry.metadata);
+                if let Some(source_entry_id) = source_entry_id {
+                    entry.metadata["source_entry_id"] = source_entry_id.into();
+                }
+                if entry.metadata["evtx_parser_status"] == "partial" {
+                    summary.partial_records = summary.partial_records.saturating_add(1);
+                }
                 progress::progress_current(entry.logical_path.clone());
                 upsert_filesystem_entry(
                     conn,
@@ -31648,7 +31715,8 @@ fn process_evtx_event_log_evidence(
         }
     }
 
-    let truncated = summary.limit_reached || summary.parser_error_count > 0;
+    let truncated =
+        summary.limit_reached || summary.parser_error_count > 0 || summary.partial_records > 0;
     let parser_status = if summary.records_indexed == 0 && summary.parser_error_count > 0 {
         "failed"
     } else if truncated {
@@ -31670,6 +31738,12 @@ fn process_evtx_event_log_evidence(
             summary.parser_errors_omitted
         ));
     }
+    if summary.partial_records > 0 {
+        progress::progress_truncated(format!(
+            "{} EVTX record(s) have incomplete System/provenance fields; header provenance and raw JSON are retained",
+            summary.partial_records,
+        ));
+    }
     let root_metadata = evtx_log_root_metadata(
         evidence,
         channel_hint.as_deref(),
@@ -31689,7 +31763,7 @@ fn process_evtx_event_log_evidence(
         job_id,
     )?;
 
-    Ok((summary.records_indexed.saturating_add(1), truncated))
+    Ok((summary.records_indexed.saturating_add(root_rows), truncated))
 }
 
 fn persist_unsupported_evtx_status(
@@ -31748,11 +31822,12 @@ fn evtx_log_root_metadata(
         "evtx_parser_scope": evtx_parser_scope_text(),
         "evtx_records_indexed": summary.records_indexed,
         "evtx_records_seen": summary.records_seen,
+        "evtx_partial_records": summary.partial_records,
         "evtx_parser_error_count": summary.parser_error_count,
         "evtx_parser_errors": summary.parser_errors,
         "evtx_parser_errors_omitted": summary.parser_errors_omitted,
         "evtx_limit_reached": summary.limit_reached,
-        "evtx_total_records_known": false,
+        "evtx_total_records_known": !summary.limit_reached && summary.parser_error_count == 0,
         "evtx_truncated": truncated,
         "evtx_partial": truncated,
         "evtx_empty_valid_log": summary.records_seen == 0 && summary.parser_error_count == 0,
@@ -31800,14 +31875,33 @@ fn evtx_import_entry_from_record(
             .as_deref(),
     );
     let provider = system.and_then(evtx_provider_name);
-    let logged_utc = system
-        .and_then(evtx_time_created)
-        .unwrap_or_else(|| record.timestamp.to_string());
+    let header_time = record.timestamp.to_string();
+    let xml_time = system.and_then(evtx_time_created);
+    let normalized_xml_time = xml_time
+        .as_deref()
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| {
+            value
+                .with_timezone(&Utc)
+                .to_rfc3339_opts(SecondsFormat::AutoSi, true)
+        });
+    let invalid_xml_time = xml_time.is_some() && normalized_xml_time.is_none();
+    let logged_utc = normalized_xml_time
+        .clone()
+        .unwrap_or_else(|| header_time.clone());
     let provider_guid = system.and_then(evtx_provider_guid);
-    let channel = system
-        .and_then(|system| evtx_json_path_string(system, &["Channel"]))
+    let recorded_channel = system.and_then(|system| evtx_json_path_string(system, &["Channel"]));
+    let channel = recorded_channel
+        .clone()
         .or_else(|| channel_hint.map(ToString::to_string));
     let computer = system.and_then(|system| evtx_json_path_string(system, &["Computer"]));
+    let xml_record_id = system.and_then(|system| evtx_json_path_u64(system, &["EventRecordID"]));
+    let complete = event_id.is_some()
+        && provider.is_some()
+        && recorded_channel.is_some()
+        && computer.is_some()
+        && !invalid_xml_time
+        && !xml_record_id.is_some_and(|id| id != record_id);
     let user_sid = evtx_find_user_sid(&data);
     let user_name = evtx_find_user_name(&data);
     let named_fields = evtx_named_payload_fields(&data);
@@ -31853,11 +31947,20 @@ fn evtx_import_entry_from_record(
     let mut metadata = serde_json::json!({
         "artifact_kind": "evtx_event_record",
         "evtx_parser": EVTX_PARSER_NAME,
-        "evtx_parser_status": "parsed",
+        "evtx_parser_status": if complete { "parsed" } else { "partial" },
+        "supported_scope_complete": complete,
+        "canonical_event_proven": true,
         "evtx_parser_scope": evtx_parser_scope_text(),
         "evtx_source_log": log_display_name,
         "evtx_record_id": record_id,
         "evtx_logged_utc": logged_utc,
+        "evtx_record_header_time_utc": header_time,
+        "evtx_xml_time_utc_raw": xml_time,
+        "evtx_xml_record_id": xml_record_id,
+        "evtx_record_id_mismatch": xml_record_id.is_some_and(|id| id != record_id),
+        "evtx_timestamp_source": if normalized_xml_time.is_some() { "Event.System.TimeCreated.SystemTime" } else { "EVTX binary record header FILETIME" },
+        "evtx_timestamp_invalid_xml": invalid_xml_time,
+        "evtx_channel_source": if recorded_channel.is_some() { "Event.System.Channel" } else { "source filename hint; not a decoded Channel value" },
         "created_utc": logged_utc,
         "evtx_summary": summary.text,
         "evtx_summary_truncated": summary.truncated,
@@ -31867,7 +31970,7 @@ fn evtx_import_entry_from_record(
         "evtx_event_id_curation": "bounded forensic label only; original fields and raw rendered JSON remain authoritative",
         "evtx_event_correlation": "not attempted",
         "evtx_message_template_resolution": "evtx crate rendered JSON only; custom provider message template expansion is deferred",
-        "evtx_rendered_json_storage": "filesystem_entry_text_segments: evtx 0.12.2/record",
+        "evtx_rendered_json_storage": format!("filesystem_entry_text_segments: {EVTX_PARSER_NAME}/record"),
         "source_artifact_path": source_path,
     });
     if let Some(object) = metadata.as_object_mut() {
@@ -32166,17 +32269,23 @@ fn evtx_system_object_attribute(
     object_name: &str,
     attribute: &str,
 ) -> Option<String> {
-    let object = system.get(object_name)?;
-    object
-        .get("#attributes")
+    system
+        .get(format!("{object_name}_attributes"))
         .and_then(|value| value.get(attribute))
         .and_then(evtx_scalar_string)
         .or_else(|| {
+            let object = system.get(object_name)?;
             object
-                .get(format!("@{attribute}"))
+                .get("#attributes")
+                .and_then(|value| value.get(attribute))
                 .and_then(evtx_scalar_string)
+                .or_else(|| {
+                    object
+                        .get(format!("@{attribute}"))
+                        .and_then(evtx_scalar_string)
+                })
+                .or_else(|| object.get(attribute).and_then(evtx_scalar_string))
         })
-        .or_else(|| object.get(attribute).and_then(evtx_scalar_string))
 }
 
 fn evtx_execution_attribute(system: &serde_json::Value, attribute: &str) -> Option<String> {
@@ -66555,6 +66664,136 @@ mod tests {
             evtx_security_attribute(&system, "UserID").as_deref(),
             Some("S-1-5-18")
         );
+        let separate = serde_json::json!({
+            "Execution_attributes": {"ProcessID": 123, "ThreadID": 456},
+            "Correlation_attributes": {"ActivityID": "{A}", "RelatedActivityID": "{B}"},
+            "Security_attributes": {"UserID": "S-1-5-18"}
+        });
+        assert_eq!(
+            evtx_execution_attribute(&separate, "ProcessID").as_deref(),
+            Some("123")
+        );
+        assert_eq!(
+            evtx_execution_attribute(&separate, "ThreadID").as_deref(),
+            Some("456")
+        );
+        assert_eq!(
+            evtx_correlation_attribute(&separate, "ActivityID").as_deref(),
+            Some("{A}")
+        );
+        assert_eq!(
+            evtx_correlation_attribute(&separate, "RelatedActivityID").as_deref(),
+            Some("{B}")
+        );
+        assert_eq!(
+            evtx_security_attribute(&separate, "UserID").as_deref(),
+            Some("S-1-5-18")
+        );
+    }
+
+    #[test]
+    fn evtx_one_event_keeps_system_payload_and_both_timestamp_sources_together() -> Result<()> {
+        let record = SerializedEvtxRecord {
+            event_record_id: 42,
+            timestamp: "2026-01-02T03:04:05Z".parse()?,
+            recovered: false,
+            data: serde_json::json!({"Event": {
+                "System": {
+                    "EventID": 4624, "EventRecordID": 42,
+                    "Provider": {"#attributes": {"Name":"Synthetic Provider"}},
+                    "TimeCreated": {"#attributes": {"SystemTime":"2026-01-02T05:04:05.1234567+02:00"}},
+                    "Channel":"Security", "Computer":"SYNTHETIC-HOST"
+                },
+                "EventData": {"TargetUserName":"synthetic-user", "LogonType":3}
+            }}),
+        };
+        let entry = evtx_import_entry_from_record(
+            record,
+            "/Event Logs/test.evtx",
+            "test.evtx",
+            "synthetic",
+            None,
+            1,
+        )?;
+        assert_eq!(entry.metadata["evtx_record_id"], 42);
+        assert_eq!(
+            entry.metadata["evtx_logged_utc"],
+            "2026-01-02T03:04:05.123456700Z"
+        );
+        assert_eq!(
+            entry.metadata["evtx_record_header_time_utc"],
+            "2026-01-02T03:04:05Z"
+        );
+        assert_eq!(
+            entry.metadata["evtx_xml_time_utc_raw"],
+            "2026-01-02T05:04:05.1234567+02:00"
+        );
+        assert_eq!(entry.metadata["evtx_provider"], "Synthetic Provider");
+        assert_eq!(entry.metadata["evtx_channel"], "Security");
+        assert_eq!(entry.metadata["evtx_computer"], "SYNTHETIC-HOST");
+        assert_eq!(
+            entry.metadata["evtx_fields"]["TargetUserName"],
+            "synthetic-user"
+        );
+        assert_eq!(entry.metadata["evtx_parser_status"], "parsed");
+        assert_eq!(entry.metadata["canonical_event_proven"], true);
+        assert_eq!(entry.metadata["evtx_record_id_mismatch"], false);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&entry.rendered_json)?["Event"]["System"]
+                .is_object()
+        );
+        let mut conflicting = serde_json::from_str::<serde_json::Value>(&entry.rendered_json)?;
+        conflicting["Event"]["System"]["EventRecordID"] = 43.into();
+        let conflicting = evtx_import_entry_from_record(
+            SerializedEvtxRecord {
+                event_record_id: 42,
+                timestamp: "2026-01-02T03:04:05Z".parse()?,
+                recovered: false,
+                data: conflicting,
+            },
+            "/Event Logs/test.evtx",
+            "test.evtx",
+            "synthetic",
+            None,
+            1,
+        )?;
+        assert_eq!(conflicting.metadata["evtx_record_id"], 42);
+        assert_eq!(conflicting.metadata["evtx_xml_record_id"], 43);
+        assert_eq!(conflicting.metadata["evtx_record_id_mismatch"], true);
+        assert_eq!(conflicting.metadata["evtx_parser_status"], "partial");
+        Ok(())
+    }
+
+    #[test]
+    fn evtx_invalid_xml_time_uses_real_header_time_and_marks_partial() -> Result<()> {
+        let entry = evtx_import_entry_from_record(
+            SerializedEvtxRecord {
+                event_record_id: 42,
+                timestamp: "2026-01-02T03:04:05Z".parse()?,
+                recovered: false,
+                data: serde_json::json!({"Event":{"System":{
+                "EventID":4624, "EventRecordID":99, "TimeCreated":{"#attributes":{"SystemTime":"not-a-time"}}
+            },"EventData":{"Field":"retained"}}}),
+            },
+            "/Event Logs/test.evtx",
+            "test.evtx",
+            "synthetic",
+            Some("Security"),
+            1,
+        )?;
+        assert_eq!(entry.metadata["evtx_logged_utc"], "2026-01-02T03:04:05Z");
+        assert_eq!(
+            entry.metadata["evtx_timestamp_source"],
+            "EVTX binary record header FILETIME"
+        );
+        assert_eq!(entry.metadata["evtx_timestamp_invalid_xml"], true);
+        assert_eq!(entry.metadata["evtx_parser_status"], "partial");
+        assert_eq!(entry.metadata["evtx_record_id_mismatch"], true);
+        assert!(entry.metadata["evtx_channel_source"]
+            .as_str()
+            .unwrap()
+            .contains("filename hint"));
+        Ok(())
     }
 
     #[test]
@@ -66628,6 +66867,78 @@ mod tests {
 
         cleanup_case_path(&case_path);
         let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_evtx_reprocessing_keeps_one_native_event_and_readable_source_per_record(
+    ) -> Result<()> {
+        let case_path = unique_case_path("evtx-native-reprocessing");
+        create_test_case(&case_path)?;
+        let directory = unique_temp_dir("evtx-native-reprocessing-source");
+        let path = directory.join("Synthetic.evtx");
+        let (bytes, _) = evtx_records::tests::synthetic_event_log();
+        fs::write(&path, &bytes)?;
+        let evidence_id = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: path.clone(),
+                kind: EvidenceKind::File,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )?;
+        for _ in 0..2 {
+            let processed = process_evidence(
+                &case_path,
+                ProcessEvidenceOptions {
+                    evidence_id,
+                    max_entries: 0,
+                },
+            )?;
+            // These deliberately minimal binary events have no System fields.
+            assert_eq!(processed.status, "completed_with_diagnostics");
+            assert!(processed.partial_artifact_coverage);
+            let entries = list_filesystem_entries(&case_path, Some(evidence_id))?;
+            let sources = entries
+                .iter()
+                .filter(|entry| entry.metadata_json["artifact_kind"] == "evtx_source_file")
+                .collect::<Vec<_>>();
+            assert_eq!(sources.len(), 1);
+            let events = entries
+                .iter()
+                .filter(|entry| entry.metadata_json["artifact_kind"] == "evtx_event_record")
+                .collect::<Vec<_>>();
+            assert_eq!(events.len(), 3);
+            let mut ids = events
+                .iter()
+                .map(|event| event.metadata_json["evtx_record_id"].as_u64().unwrap())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            assert_eq!(ids, [1, 2, 3]);
+            for event in events {
+                assert_eq!(event.metadata_json["source_entry_id"], sources[0].id);
+                let offset = event.metadata_json["evtx_record_file_offset"]
+                    .as_u64()
+                    .context("missing exact file offset")?;
+                let window = read_filesystem_entry_bytes(
+                    &case_path,
+                    ReadEntryBytesOptions {
+                        entry_id: sources[0].id,
+                        offset,
+                        length: 28,
+                    },
+                )?;
+                assert_eq!(window.bytes.len(), 28);
+                assert_eq!(&window.bytes[..4], &[0x2a, 0x2a, 0, 0]);
+                assert_eq!(
+                    u64::from_le_bytes(window.bytes[8..16].try_into()?),
+                    event.metadata_json["evtx_record_id"].as_u64().unwrap()
+                );
+            }
+            assert_eq!(fs::read(&path)?, bytes);
+        }
+        // Retain the scratch case and synthetic source for reproducibility.
         Ok(())
     }
 
@@ -67749,6 +68060,25 @@ mod tests {
             (decoded_evtx_record.main, decoded_evtx_record.sub),
             ("Operating System", "Windows EVTX records")
         );
+        for kind in ["evtx_adapter_observation", "evtx_external_record"] {
+            let mut metadata = serde_json::json!({"artifact_kind":kind,"raw_field":"retained"});
+            add_entry_category(
+                &mut metadata,
+                "/Synthetic/observation.record",
+                "Synthetic observation",
+                "record",
+            );
+            assert_eq!(
+                metadata["category_sub"],
+                "Windows EVTX adapter observations"
+            );
+            assert_eq!(metadata["category_hidden"], false);
+            assert_eq!(metadata["raw_field"], "retained");
+            assert_eq!(
+                metadata["category_source"],
+                ENTRY_CATEGORY_CLASSIFIER_VERSION
+            );
+        }
     }
 
     #[test]

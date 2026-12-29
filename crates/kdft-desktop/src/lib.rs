@@ -3358,6 +3358,8 @@ mod tests {
                     evtx_computer: None,
                     evtx_user: None,
                     evtx_payload_preview: None,
+                    evtx_record_file_offset: None,
+                    evtx_record_length: None,
                     linux_time_display: None,
                     linux_actor: None,
                     linux_host_process: None,

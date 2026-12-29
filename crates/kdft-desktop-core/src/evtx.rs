@@ -10,11 +10,13 @@
 use anyhow::{bail, Context, Result};
 use chrono::{SecondsFormat, Utc};
 use kdft_case::{active_case_id, AtomicOutput};
-use rusqlite::{params_from_iter, types::Value as SqlValue, Connection, OpenFlags};
+use rusqlite::{
+    params_from_iter, types::Value as SqlValue, Connection, OpenFlags, OptionalExtension,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -23,6 +25,21 @@ use crate::artifacts::{ArtifactExportFilters, CompiledArtifactExportFilters};
 
 const CSV_SCHEMA: &str = "kdft.evtx.normalized.v1";
 const PAYLOAD_SUMMARY_MAX_CHARS: usize = 32 * 1024;
+const CSV_BUFFER_CAPACITY: usize = 256 * 1024;
+const EVTX_RENDERED_JSON_SQL: &str = "SELECT segment.content
+    FROM filesystem_entry_text_segments segment
+    WHERE segment.entry_id = ?1
+      AND (?2 = 0
+           OR segment.parser_name LIKE 'evtx %'
+           OR segment.parser_name LIKE 'kdft-windows-artifacts-v%')
+    ORDER BY CASE
+                 WHEN segment.parser_name LIKE 'evtx %' THEN 0
+                 WHEN segment.parser_name LIKE 'kdft-windows-artifacts-v%' THEN 1
+                 ELSE 2
+             END,
+             segment.segment_index,
+             segment.parser_name
+    LIMIT 1";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EvtxCsvExportOptions {
@@ -195,18 +212,19 @@ impl NativeEvtxExportService {
         let case_id = active_case_id(&tx)?;
         let compiled_filters = CompiledArtifactExportFilters::new(filters)?;
 
-        let export_sql = evtx_export_sql(
-            options.include_raw_rendered_json,
-            options.evidence_id.is_some(),
-        );
+        let export_sql = evtx_export_sql(options.evidence_id.is_some());
         let mut statement = tx.prepare(&export_sql)?;
+        let mut rendered_statement = tx.prepare_cached(EVTX_RENDERED_JSON_SQL)?;
         let mut query_values = vec![SqlValue::Integer(case_id)];
         if let Some(evidence_id) = options.evidence_id {
             query_values.push(SqlValue::Integer(evidence_id));
         }
         let mut rows = statement.query(params_from_iter(query_values))?;
 
-        let mut csv = AtomicOutput::create(destination)?;
+        // CSV escaping writes several small pieces per cell. Buffer those
+        // pieces without accumulating the result set or the complete export.
+        let mut csv =
+            BufWriter::with_capacity(CSV_BUFFER_CAPACITY, AtomicOutput::create(destination)?);
         csv.write_all(b"\xEF\xBB\xBF")?;
         write_csv_record(&mut csv, EVTX_CSV_HEADERS.iter().copied())?;
 
@@ -215,10 +233,13 @@ impl NativeEvtxExportService {
         let mut source_logs = BTreeSet::<String>::new();
         let mut parser_names = BTreeSet::<String>::new();
         on_progress(EvtxCsvExportProgress { rows_exported });
-        while let Some(row) = rows.next()? {
+        loop {
             if cancel.load(Ordering::Relaxed) {
                 bail!("EVTX CSV export cancelled after {rows_exported} row(s)");
             }
+            let Some(row) = rows.next()? else {
+                break;
+            };
             let entry_id: i64 = row.get(0)?;
             let evidence_id: i64 = row.get(1)?;
             let logical_path: String = row.get(2)?;
@@ -226,7 +247,6 @@ impl NativeEvtxExportService {
             let metadata_text: String = row.get(4)?;
             let entry_kind: String = row.get(5)?;
             let is_deleted = row.get::<_, i64>(6)? != 0;
-            let rendered_bytes: Option<Vec<u8>> = row.get(7)?;
             let metadata: Value = serde_json::from_str(&metadata_text)
                 .with_context(|| format!("decoding EVTX metadata for entry {entry_id}"))?;
             if !compiled_filters.matches(
@@ -238,6 +258,24 @@ impl NativeEvtxExportService {
             ) {
                 continue;
             }
+            // Image/collected ingestion stores complete EventData/UserData in
+            // the native rendered segment rather than duplicating it in every
+            // metadata object. Read that segment only after filtering, and do
+            // not carry its BLOB through the chronological SQLite temp sort.
+            let needs_payload_fallback = metadata.get("evtx_event_data").is_none()
+                || metadata.get("evtx_user_data").is_none();
+            let rendered_bytes: Option<Vec<u8>> =
+                if options.include_raw_rendered_json || needs_payload_fallback {
+                    // A missing native representation is not permission to
+                    // present an adapter's JSON as the native event payload.
+                    let native_only = metadata.get("artifact_kind").and_then(Value::as_str)
+                        == Some("evtx_event_record");
+                    rendered_statement
+                        .query_row(rusqlite::params![entry_id, native_only], |row| row.get(0))
+                        .optional()?
+                } else {
+                    None
+                };
             let projected = project_row(
                 entry_id,
                 evidence_id,
@@ -263,6 +301,7 @@ impl NativeEvtxExportService {
         on_progress(EvtxCsvExportProgress { rows_exported });
         drop(rows);
         drop(statement);
+        drop(rendered_statement);
         tx.commit()?;
 
         let exported_at_utc = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -294,6 +333,17 @@ impl NativeEvtxExportService {
         if cancel.load(Ordering::Relaxed) {
             bail!("EVTX CSV export cancelled after {rows_exported} row(s)");
         }
+        // Surface buffered write failures before publishing either output.
+        // AtomicOutput still owns syncing and no-replace publication; on any
+        // earlier return its unpublished temporary file is discarded.
+        csv.flush().context("flushing buffered EVTX CSV output")?;
+        let csv = csv
+            .into_inner()
+            .map_err(|error| error.into_error())
+            .context("finishing buffered EVTX CSV output")?;
+        if cancel.load(Ordering::Relaxed) {
+            bail!("EVTX CSV export cancelled after {rows_exported} row(s)");
+        }
 
         // Publish the manifest first so a visible CSV always has its provenance
         // companion. AtomicOutput refuses to replace either destination.
@@ -313,21 +363,7 @@ impl NativeEvtxExportService {
     }
 }
 
-fn evtx_export_sql(include_raw_rendered_json: bool, evidence_scoped: bool) -> String {
-    let rendered_json_projection = if include_raw_rendered_json {
-        "(SELECT segment.content
-            FROM filesystem_entry_text_segments segment
-           WHERE segment.entry_id = fe.id
-           ORDER BY CASE
-                      WHEN segment.parser_name LIKE 'kdft-windows-artifacts-v%' THEN 0
-                      WHEN segment.parser_name LIKE 'evtx %' THEN 1
-                      ELSE 2
-                    END,
-                    segment.segment_index
-           LIMIT 1)"
-    } else {
-        "NULL"
-    };
+fn evtx_export_sql(evidence_scoped: bool) -> String {
     let evidence_filter = if evidence_scoped {
         "AND fe.evidence_id = ?2"
     } else {
@@ -335,8 +371,7 @@ fn evtx_export_sql(include_raw_rendered_json: bool, evidence_scoped: bool) -> St
     };
     format!(
         "SELECT fe.id, fe.evidence_id, fe.logical_path, fe.name, fe.metadata_json,
-                fe.entry_kind, fe.is_deleted,
-                {rendered_json_projection}
+                fe.entry_kind, fe.is_deleted
            FROM filesystem_entries fe
           WHERE fe.case_id = ?1
             {evidence_filter}
@@ -350,8 +385,7 @@ fn evtx_export_sql(include_raw_rendered_json: bool, evidence_scoped: bool) -> St
             AND COALESCE(json_extract(fe.metadata_json, '$.category_hidden'), 0) <> 1
             AND COALESCE(json_extract(fe.metadata_json, '$.artifact_kind'), '')
                 NOT IN ('filesystem_parser_error', 'filesystem_parser_summary')
-            AND json_extract(fe.metadata_json, '$.artifact_kind')
-                IN ('evtx_event_record', 'evtx_external_record')
+            AND json_extract(fe.metadata_json, '$.artifact_kind') = 'evtx_event_record'
           ORDER BY COALESCE(json_extract(fe.metadata_json, '$.evtx_logged_utc'), ''),
                    COALESCE(json_extract(fe.metadata_json, '$.evtx_source_log'), ''),
                    CAST(COALESCE(json_extract(fe.metadata_json, '$.evtx_record_id'), 0) AS INTEGER),
@@ -433,6 +467,25 @@ fn project_row(
     } else {
         String::new()
     };
+    let rendered_record: Option<Value> = if object.get("evtx_event_data").is_none()
+        || object.get("evtx_user_data").is_none()
+    {
+        rendered_bytes
+            .map(serde_json::from_slice)
+            .transpose()
+            .with_context(|| format!("decoding stored rendered EVTX JSON for entry {entry_id}"))?
+    } else {
+        None
+    };
+    let rendered_event = rendered_record
+        .as_ref()
+        .and_then(|record| record.get("Event"));
+    let event_data = object
+        .get("evtx_event_data")
+        .or_else(|| rendered_event.and_then(|event| event.get("EventData")));
+    let user_data = object
+        .get("evtx_user_data")
+        .or_else(|| rendered_event.and_then(|event| event.get("UserData")));
 
     let source_entry_id = value_text(
         object
@@ -464,8 +517,8 @@ fn project_row(
         value_text(object.get("evtx_summary")).or_if_empty(display_name),
         payload_summary,
         payload_fields_json,
-        json_text(object.get("evtx_event_data")),
-        json_text(object.get("evtx_user_data")),
+        json_text(event_data),
+        json_text(user_data),
         source_log.clone(),
         value_text(
             object
@@ -593,10 +646,14 @@ fn write_csv_record<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{evtx_export_sql, EvtxCsvExportOptions, NativeEvtxExportService, EVTX_CSV_HEADERS};
+    use super::{
+        evtx_export_sql, project_row, write_csv_record, EvtxCsvExportOptions,
+        NativeEvtxExportService, CSV_BUFFER_CAPACITY, EVTX_CSV_HEADERS, EVTX_RENDERED_JSON_SQL,
+    };
     use kdft_case::{create_case, CreateCaseOptions};
-    use rusqlite::params;
+    use rusqlite::{params, Connection, OptionalExtension};
     use std::fs;
+    use std::io::{BufWriter, Write};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
@@ -728,6 +785,333 @@ mod tests {
         fs::remove_dir_all(&temp).unwrap();
     }
 
+    fn csv_records(text: &str) -> Vec<Vec<String>> {
+        let mut records = Vec::new();
+        let mut record = Vec::new();
+        let mut field = String::new();
+        let mut quoted = false;
+        let mut chars = text.trim_start_matches('\u{feff}').chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' if quoted && chars.peek() == Some(&'"') => {
+                    chars.next();
+                    field.push('"');
+                }
+                '"' => quoted = !quoted,
+                ',' if !quoted => record.push(std::mem::take(&mut field)),
+                '\r' if !quoted => {}
+                '\n' if !quoted => {
+                    record.push(std::mem::take(&mut field));
+                    records.push(std::mem::take(&mut record));
+                }
+                _ => field.push(ch),
+            }
+        }
+        assert!(!quoted, "unterminated CSV field");
+        assert!(
+            field.is_empty() && record.is_empty(),
+            "missing CSV terminator"
+        );
+        records
+    }
+
+    #[test]
+    fn native_payload_fallback_keeps_one_row_with_adapter_segment_and_optional_raw_json() {
+        let temp = std::env::temp_dir().join(format!(
+            "kdft-evtx-payload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp).unwrap();
+        let case_path = temp.join("case.kdft");
+        create_case(
+            &case_path,
+            CreateCaseOptions {
+                name: "Synthetic EVTX payload export".to_string(),
+                examiner_name: None,
+                case_number: None,
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )
+        .unwrap();
+        let conn = kdft_case::open_existing_case(&case_path).unwrap();
+        conn.execute(
+            "INSERT INTO evidence_sources(case_id, source_kind, source_path, display_name)
+             VALUES (1, 'image', 'synthetic.E01', 'synthetic.E01')",
+            [],
+        )
+        .unwrap();
+        let metadata = serde_json::json!({
+            "category_main": "Operating System",
+            "category_sub": "Windows EVTX records",
+            "artifact_kind": "evtx_event_record",
+            "evtx_parser": "evtx 0.15.1",
+            "evtx_parser_status": "parsed",
+            "evtx_source_log": "Synthetic.evtx",
+            "evtx_record_id": 17,
+            "evtx_logged_utc": "2026-07-28T12:34:56.1234567Z",
+            "evtx_event_id": 9001,
+            "evtx_provider": "Synthetic-Provider",
+            "evtx_provider_guid": "{SYNTHETIC}",
+            "evtx_channel": "Synthetic/Operational",
+            "evtx_computer": "SYNTHETIC-HOST",
+            "evtx_process_id": "123",
+            "evtx_thread_id": "456",
+            "evtx_activity_id": "{ACTIVITY}",
+            "evtx_system_user_id": "S-1-5-18",
+            "evtx_fields": {"Message": "native, \"quoted\"\nsecond line"},
+            "evtxecmd_fields": {"Message": "adapter-only", "AdapterField": "enriched"},
+            "windows_artifact_source_entry_id": 9,
+            "source_path_exact": "Windows/System32/winevt/Logs/Synthetic.evtx"
+        });
+        let native_record = serde_json::json!({
+            "Event": {
+                "System": {
+                    "Provider": {"#attributes": {"Name": "Synthetic-Provider"}},
+                    "EventID": 9001,
+                    "TimeCreated": {"#attributes": {"SystemTime": "2026-07-28T12:34:56.1234567Z"}},
+                    "Channel": "Synthetic/Operational",
+                    "Computer": "SYNTHETIC-HOST"
+                },
+                "EventData": {"Message": "native, \"quoted\"\nsecond line", "Count": 3},
+                "UserData": {"Synthetic": {"Value": "native-user-data"}}
+            }
+        });
+        let native_json = serde_json::to_string(&native_record).unwrap();
+        conn.execute(
+            "INSERT INTO filesystem_entries(
+                 case_id, evidence_id, logical_path, name, entry_kind, metadata_json
+             ) VALUES (1, 1, '/Windows Artifacts/9/evtx/17.record', 'Synthetic event', 'record', ?1)",
+            [metadata.to_string()],
+        )
+        .unwrap();
+        let entry_id = conn.last_insert_rowid();
+        // The adapter sorts first lexically; native-first selection must be
+        // explicit and must never turn two text representations into two rows.
+        conn.execute(
+            "INSERT INTO filesystem_entry_text_segments(
+                 entry_id, parser_name, segment_index, part_name, content, content_encoding
+             ) VALUES (?1, 'EvtxECmd examiner-supplied adapter', 0, 'full-json', ?2, 'utf-8')",
+            params![
+                entry_id,
+                br#"{"Event":{"EventData":{"Message":"adapter-only"}}}"#.as_slice()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO filesystem_entry_text_segments(
+                 entry_id, parser_name, segment_index, part_name, content, content_encoding
+             ) VALUES (?1, 'kdft-windows-artifacts-v2', 0, 'record', ?2, 'utf-8')",
+            params![entry_id, native_json.as_bytes()],
+        )
+        .unwrap();
+        // Historical adapter-only rows may still carry the old native-event
+        // category. They must not be counted as canonical native CSV events.
+        for kind in ["evtx_external_record", "evtx_adapter_observation"] {
+            let mut adapter_metadata = metadata.clone();
+            adapter_metadata["artifact_kind"] = serde_json::json!(kind);
+            adapter_metadata["canonical_event_proven"] = serde_json::json!(false);
+            conn.execute(
+                "INSERT INTO filesystem_entries(
+                     case_id, evidence_id, logical_path, name, entry_kind, metadata_json
+                 ) VALUES (1, 1, ?1, 'Unmatched synthetic adapter row', 'record', ?2)",
+                params![
+                    format!("/Synthetic/{kind}.record"),
+                    adapter_metadata.to_string()
+                ],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        for include_raw_rendered_json in [false, true] {
+            let destination = temp.join(format!("payload-{include_raw_rendered_json}.csv"));
+            let exported = NativeEvtxExportService::export_normalized_csv_prepared(
+                &case_path,
+                &destination,
+                &EvtxCsvExportOptions {
+                    evidence_id: Some(1),
+                    include_raw_rendered_json,
+                },
+            )
+            .unwrap();
+            assert_eq!(exported.rows_exported, 1);
+            assert_eq!(exported.incomplete_rows, 0);
+            let csv = fs::read_to_string(&destination).unwrap();
+            let records = csv_records(&csv);
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[1].len(), EVTX_CSV_HEADERS.len());
+            let cell = |header: &str| {
+                let index = EVTX_CSV_HEADERS
+                    .iter()
+                    .position(|name| *name == header)
+                    .unwrap();
+                records[1][index].as_str()
+            };
+            assert_eq!(cell("timestamp_utc"), "2026-07-28T12:34:56.1234567Z");
+            assert_eq!(cell("event_id"), "9001");
+            assert_eq!(cell("provider"), "Synthetic-Provider");
+            assert_eq!(cell("channel"), "Synthetic/Operational");
+            assert_eq!(cell("computer"), "SYNTHETIC-HOST");
+            assert_eq!(cell("process_id"), "123");
+            assert_eq!(cell("thread_id"), "456");
+            assert_eq!(cell("activity_id"), "{ACTIVITY}");
+            assert_eq!(cell("system_user_id"), "S-1-5-18");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(cell("event_data_json")).unwrap(),
+                native_record["Event"]["EventData"]
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(cell("user_data_json")).unwrap(),
+                native_record["Event"]["UserData"]
+            );
+            assert_eq!(
+                cell("raw_rendered_json"),
+                if include_raw_rendered_json {
+                    &native_json
+                } else {
+                    ""
+                }
+            );
+            assert!(!csv.contains("adapter-only"));
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(&exported.manifest_path).unwrap()).unwrap();
+            assert_eq!(
+                manifest["include_raw_rendered_json"],
+                include_raw_rendered_json
+            );
+        }
+
+        let destination = temp.join("cancel-after-row.csv");
+        let cancel = AtomicBool::new(false);
+        let error = NativeEvtxExportService::export_normalized_csv_prepared_with_progress(
+            &case_path,
+            &destination,
+            &EvtxCsvExportOptions::default(),
+            &cancel,
+            |progress| {
+                if progress.rows_exported > 0 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        assert!(!destination.exists());
+        assert!(!temp.join("cancel-after-row.csv.manifest.json").exists());
+        assert!(fs::read_dir(&temp).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".kdft-output-")
+        }));
+        fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
+    fn persisted_payload_values_and_nulls_remain_authoritative() {
+        let mut metadata = serde_json::json!({
+            "evtx_parser_status": "parsed",
+            "evtx_event_data": {"Value": "persisted"}
+        });
+        let rendered =
+            br#"{"Event":{"EventData":{"Value":"rendered"},"UserData":{"Value":"rendered"}}}"#;
+        let projected = project_row(
+            1,
+            1,
+            "/synthetic.record",
+            "Synthetic",
+            &metadata,
+            Some(rendered),
+            false,
+        )
+        .unwrap();
+        assert_eq!(projected.cells[24], r#"{"Value":"persisted"}"#);
+        assert_eq!(projected.cells[25], r#"{"Value":"rendered"}"#);
+        assert_eq!(projected.cells[33], "");
+
+        metadata["evtx_user_data"] = serde_json::Value::Null;
+        let projected = project_row(
+            1,
+            1,
+            "/synthetic.record",
+            "Synthetic",
+            &metadata,
+            Some(rendered),
+            false,
+        )
+        .unwrap();
+        assert_eq!(projected.cells[24], r#"{"Value":"persisted"}"#);
+        assert_eq!(projected.cells[25], "");
+        assert_eq!(projected.cells[33], "");
+    }
+
+    #[test]
+    fn missing_native_segment_does_not_substitute_adapter_payload() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE filesystem_entry_text_segments(
+                 entry_id INTEGER, parser_name TEXT, segment_index INTEGER, content BLOB
+             );
+             INSERT INTO filesystem_entry_text_segments VALUES(
+                 1, 'EvtxECmd examiner-supplied adapter', 0, x'7B7D'
+             );",
+        )
+        .unwrap();
+        let mut statement = conn.prepare(EVTX_RENDERED_JSON_SQL).unwrap();
+        let native: Option<Vec<u8>> = statement
+            .query_row(params![1, true], |row| row.get(0))
+            .optional()
+            .unwrap();
+        assert!(native.is_none());
+        let external: Option<Vec<u8>> = statement
+            .query_row(params![1, false], |row| row.get(0))
+            .optional()
+            .unwrap();
+        assert_eq!(external.as_deref(), Some(b"{}".as_slice()));
+    }
+
+    #[test]
+    fn bounded_buffer_combines_small_csv_writes() {
+        #[derive(Debug, Default)]
+        struct CountingWriter {
+            writes: usize,
+            bytes: Vec<u8>,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut buffered = BufWriter::with_capacity(CSV_BUFFER_CAPACITY, CountingWriter::default());
+        for _ in 0..2048 {
+            write_csv_record(&mut buffered, ["synthetic", "quoted \"value\"", "payload"]).unwrap();
+        }
+        buffered.flush().unwrap();
+        let writer = buffered.into_inner().unwrap();
+        assert!(
+            writer.writes < 4,
+            "small cells should be combined into bounded writes"
+        );
+        assert_eq!(
+            csv_records(std::str::from_utf8(&writer.bytes).unwrap()).len(),
+            2048
+        );
+    }
+
     #[test]
     fn export_query_uses_catalog_index_and_skips_raw_segments_by_default() {
         let temp = std::env::temp_dir().join(format!(
@@ -755,7 +1139,7 @@ mod tests {
         )
         .unwrap();
         let conn = kdft_case::open_existing_case(&case_path).unwrap();
-        let export_sql = evtx_export_sql(false, false);
+        let export_sql = evtx_export_sql(false);
         assert!(!export_sql.contains("segment.content"));
         let explain_sql = format!("EXPLAIN QUERY PLAN {export_sql}");
         let details = conn
@@ -770,6 +1154,19 @@ mod tests {
                 .iter()
                 .any(|detail| { detail.contains("ix_filesystem_entries_artifact_catalog_all") }),
             "EVTX export must seek the artifact catalog index: {details:?}"
+        );
+        let segment_details = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {EVTX_RENDERED_JSON_SQL}"))
+            .unwrap()
+            .query_map(params![1, true], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            segment_details
+                .iter()
+                .any(|detail| detail.contains("SEARCH segment") && detail.contains("entry_id=?")),
+            "Payload fallback must seek one entry's text segments: {segment_details:?}"
         );
         // Chronological examiner order is applied only after the catalog
         // index has reduced the input from the whole filesystem inventory to

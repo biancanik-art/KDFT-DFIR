@@ -4380,6 +4380,12 @@ impl KDFTDesktopApp {
         let target_evidence_id = row.evidence_id;
         let target_volume_index = row.source_volume_index.unwrap_or(0);
         let uses_source = target_entry_id != entry_id;
+        let record_window = artifact_evtx_source_window(
+            row.source_entry_id,
+            row.evtx_record_file_offset,
+            row.evtx_record_length,
+        );
+        let initial_offset = record_window.map(|(offset, _)| offset).unwrap_or(0);
         self.clear_hex_viewer();
         self.evidence_detail_tab = EvidenceDetailTab::HexAscii;
         self.hex_viewer_state.active = true;
@@ -4389,6 +4395,9 @@ impl KDFTDesktopApp {
         self.hex_viewer_state.entry_id = Some(target_entry_id);
         self.hex_viewer_state.mapping_entry_id = Some(target_entry_id);
         self.hex_viewer_state.logical_path = target_path.clone();
+        self.hex_viewer_state.current_offset = initial_offset;
+        self.hex_viewer_state.selected_byte_offset = record_window.map(|_| 0);
+        self.hex_viewer_state.selected_byte_length = record_window.map(|(_, length)| length);
         let mut request = BoundedByteRequest::simple(
             case_path,
             target_evidence_id,
@@ -4396,13 +4405,23 @@ impl KDFTDesktopApp {
             Some(target_path.clone()),
             Some(target_entry_id),
             ByteSourceNamespace::LogicalFile,
-            0,
+            initial_offset,
             512,
             false,
         );
         request.mapping_entry_id = Some(target_entry_id);
         self.begin_hex_read(ctx.clone(), request);
-        self.status = if uses_source {
+        self.status = if let Some((offset, highlighted_length)) = record_window {
+            format!(
+                "Loading EVTX record at original logical-file offset 0x{offset:X}; selecting the first {highlighted_length} record byte(s) on this bounded page. Not a media/container offset: {target_path}"
+            )
+        } else if row.evtx_event_id.is_some()
+            || row.artifact_kind.as_deref() == Some("evtx_event_record")
+        {
+            format!(
+                "EVTX record offset unavailable or unverified; loading source file at offset 0 (file-level fallback, not the selected event location): {target_path}"
+            )
+        } else if uses_source {
             format!(
                 "Loading original source entry #{target_entry_id} in forensic views: {target_path}"
             )
@@ -7106,9 +7125,55 @@ pub fn format_size(size: Option<i64>) -> String {
     }
 }
 
+/// Row coordinates have already been checked against the referenced source by
+/// the artifact service. Keep the initial selection within one byte-view page;
+/// asynchronous replies remain tied to begin_hex_read's request ID.
+fn artifact_evtx_source_window(
+    source_entry_id: Option<i64>,
+    record_offset: Option<u64>,
+    record_length: Option<u64>,
+) -> Option<(u64, usize)> {
+    source_entry_id?;
+    let offset = record_offset?;
+    let length = record_length?;
+    if length < 28 || offset.checked_add(length).is_none() {
+        return None;
+    }
+    Some((offset, usize::try_from(length.min(512)).ok()?))
+}
+
 #[cfg(test)]
 mod non_browse_panel_tests {
     use super::*;
+
+    #[test]
+    fn evtx_source_window_selects_only_the_bounded_original_file_record_range() {
+        assert_eq!(
+            artifact_evtx_source_window(Some(10), Some(4608), Some(640)),
+            Some((4608, 512))
+        );
+        assert_eq!(
+            artifact_evtx_source_window(Some(10), Some(4608), Some(120)),
+            Some((4608, 120))
+        );
+        assert_eq!(
+            artifact_evtx_source_window(None, Some(4608), Some(640)),
+            None
+        );
+        assert_eq!(artifact_evtx_source_window(Some(10), None, Some(640)), None);
+        assert_eq!(
+            artifact_evtx_source_window(Some(10), Some(4608), None),
+            None
+        );
+        assert_eq!(
+            artifact_evtx_source_window(Some(10), Some(4608), Some(0)),
+            None
+        );
+        assert_eq!(
+            artifact_evtx_source_window(Some(10), Some(u64::MAX), Some(640)),
+            None
+        );
+    }
 
     #[test]
     fn non_browse_hex_panel_uses_one_persisted_id_and_clamps_requested_height() {

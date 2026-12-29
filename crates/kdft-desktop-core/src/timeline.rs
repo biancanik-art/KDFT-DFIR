@@ -14,11 +14,11 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_TIMELINE_PAGE_SIZE: usize = 100;
 pub const MAX_TIMELINE_PAGE_SIZE: usize = 1_000;
-// Version 3 extends Version 2 with proven-UTC Linux/AWS normalized artifact
-// events (`linux_cloud_derived = 1` with non-null `artifact_time_utc`). Rows
-// with only raw local/syslog timestamps have `artifact_time_utc = null` and
-// never receive fabricated UTC timeline entries.
-const TIMELINE_PROJECTION_VERSION: i64 = 3;
+// Version 4 excludes unproven EVTX adapter-only observations from Event Log
+// events. Native legacy records remain eligible without an explicit proof flag.
+// Version 3 added proven-UTC Linux/AWS normalized artifact events; raw-only
+// local/syslog timestamps still never receive fabricated UTC timeline entries.
+const TIMELINE_PROJECTION_VERSION: i64 = 4;
 const TIMELINE_SEARCH_PROJECTION_VERSION: i64 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -736,6 +736,7 @@ fn read_only_timeline_source_cte(use_projection: bool) -> String {
               (6, 'Linux/AWS Event', 'Parsed Linux/AWS artifact event time (proven UTC only; raw local/syslog timestamps are excluded)', 'Parsed Linux/AWS artifact', NULL)
         ), raw_events AS (
             SELECT fe.id AS entry_id, fe.evidence_id, event_types.event_kind,
+                   COALESCE(json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.canonical_event_proven'), 0) AS canonical_event_proven,
                    CASE event_types.event_kind
                      WHEN 1 THEN COALESCE(
                          json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.created_at'),
@@ -775,6 +776,9 @@ fn read_only_timeline_source_cte(use_projection: bool) -> String {
                AND trim(CAST(timestamp_utc AS TEXT)) <> ''
                AND julianday(timestamp_utc) IS NOT NULL
                AND (event_kind <> 5 OR artifact_kind = 'registry_key')
+               AND (event_kind <> 4
+                    OR artifact_kind NOT IN ('evtx_adapter_observation', 'evtx_external_record')
+                    OR canonical_event_proven = 1)
         )"#.to_string()
     }
 }
@@ -1008,11 +1012,11 @@ fn ensure_timeline_projection_schema(conn: &Connection) -> Result<()> {
     )
     .context("ensuring normalized Timeline projection schema")?;
 
-    // Projection v1 triggers have the old timestamp expressions baked into
+    // Older projection triggers have timestamp/provenance expressions baked into
     // their bodies. SQLite's `CREATE TRIGGER IF NOT EXISTS` does not replace
     // them, so merely bumping the projection-state version would backfill the
     // current rows correctly but leave every later EVTX/browser insert broken.
-    // Remove the obsolete trigger set once, then install the versioned v2 set.
+    // Remove the obsolete trigger sets, then install the current versioned set.
     let trigger_sql = format!(
         "DROP TRIGGER IF EXISTS kdft_timeline_entry_insert_v1;
          DROP TRIGGER IF EXISTS kdft_timeline_entry_update_v1;
@@ -1020,7 +1024,10 @@ fn ensure_timeline_projection_schema(conn: &Connection) -> Result<()> {
          DROP TRIGGER IF EXISTS kdft_timeline_entry_insert_v2;
          DROP TRIGGER IF EXISTS kdft_timeline_entry_update_v2;
          DROP TRIGGER IF EXISTS kdft_timeline_entry_delete_v2;
-         CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_insert_v3
+         DROP TRIGGER IF EXISTS kdft_timeline_entry_insert_v3;
+         DROP TRIGGER IF EXISTS kdft_timeline_entry_update_v3;
+         DROP TRIGGER IF EXISTS kdft_timeline_entry_delete_v3;
+         CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_insert_v4
              AFTER INSERT ON filesystem_entries
              WHEN EXISTS(
                  SELECT 1 FROM timeline_projection_state
@@ -1029,7 +1036,7 @@ fn ensure_timeline_projection_schema(conn: &Connection) -> Result<()> {
          BEGIN
              {insert}
          END;
-         CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_update_v3
+         CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_update_v4
              AFTER UPDATE OF evidence_id, metadata_json ON filesystem_entries
              WHEN EXISTS(
                  SELECT 1 FROM timeline_projection_state
@@ -1039,7 +1046,7 @@ fn ensure_timeline_projection_schema(conn: &Connection) -> Result<()> {
              DELETE FROM timeline_events WHERE entry_id = NEW.id;
              {insert}
          END;
-         CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_delete_v3
+         CREATE TRIGGER IF NOT EXISTS kdft_timeline_entry_delete_v4
              AFTER DELETE ON filesystem_entries
          BEGIN
              DELETE FROM timeline_events WHERE entry_id = OLD.id;
@@ -1069,6 +1076,9 @@ fn timeline_projection_trigger_inserts() -> String {
     );
     let event = format!(
         "COALESCE(json_extract({metadata}, '$.evtx_logged_utc'), json_extract({metadata}, '$.time_created'))"
+    );
+    let event_proven = format!(
+        "{artifact_kind} NOT IN ('evtx_adapter_observation', 'evtx_external_record') OR COALESCE(json_extract({metadata}, '$.canonical_event_proven'), 0) = 1"
     );
     let registry = format!("json_extract({metadata}, '$.registry_key_last_write_utc')");
     let linux_cloud = format!("json_extract({metadata}, '$.artifact_time_utc')");
@@ -1110,7 +1120,7 @@ fn timeline_projection_trigger_inserts() -> String {
             "Parsed event-log artifact",
             &artifact_kind,
             "'Windows Event Logs'",
-            None,
+            Some(&event_proven),
         ),
         timeline_projection_trigger_insert(
             &registry,
@@ -1182,6 +1192,7 @@ fn timeline_projection_backfill_sql() -> &'static str {
                  'Parsed Linux/AWS artifact', NULL)
        ), raw_events AS (
            SELECT fe.id AS entry_id, fe.evidence_id, event_types.event_kind,
+                  COALESCE(json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.canonical_event_proven'), 0) AS canonical_event_proven,
                   CASE event_types.event_kind
                     WHEN 1 THEN COALESCE(
                         json_extract(CASE WHEN json_valid(fe.metadata_json) THEN fe.metadata_json ELSE '{}' END, '$.created_at'),
@@ -1226,7 +1237,10 @@ fn timeline_projection_backfill_sql() -> &'static str {
         WHERE timestamp_utc IS NOT NULL
           AND trim(CAST(timestamp_utc AS TEXT)) <> ''
           AND julianday(timestamp_utc) IS NOT NULL
-          AND (event_kind <> 5 OR artifact_kind = 'registry_key');"#
+          AND (event_kind <> 5 OR artifact_kind = 'registry_key')
+          AND (event_kind <> 4
+               OR artifact_kind NOT IN ('evtx_adapter_observation', 'evtx_external_record')
+               OR canonical_event_proven = 1);"#
 }
 
 /// Builds one searchable row per canonical entry. The trigram tokenizer keeps
@@ -1652,6 +1666,113 @@ mod tests {
     }
 
     #[test]
+    fn unproven_evtx_adapter_rows_do_not_enter_native_event_log_timeline() {
+        let path = timeline_test_db();
+        let conn = Connection::open(&path).unwrap();
+        let native_metadata = serde_json::json!({
+            "artifact_kind": "evtx_event_record",
+            "category_main": "Operating System",
+            "evtx_logged_utc": "2026-07-29T04:28:11.1234567Z",
+            "evtx_event_id": 9001
+        });
+        conn.execute(
+            "INSERT INTO filesystem_entries VALUES(4, 7, '/Synthetic/native.record', 'Synthetic native event', 0, ?1)",
+            [native_metadata.to_string()],
+        )
+        .unwrap();
+        for (index, kind) in [
+            "evtx_adapter_observation",
+            "evtx_external_record",
+            "evtx_adapter_observation",
+            "evtx_external_record",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut metadata = native_metadata.clone();
+            metadata["artifact_kind"] = serde_json::json!(kind);
+            if index < 2 {
+                metadata["canonical_event_proven"] = serde_json::json!(false);
+            }
+            conn.execute(
+                "INSERT INTO filesystem_entries VALUES(?1, 7, ?2, 'Unmatched synthetic adapter row', 0, ?3)",
+                rusqlite::params![5 + index as i64, format!("/Synthetic/adapter-{index}.record"), metadata.to_string()],
+            )
+            .unwrap();
+        }
+        // This is the exact read-only fallback source used before a legacy
+        // case has the current materialized projection.
+        let read_only_sql = format!(
+            "{} SELECT count(*) FROM timeline_source WHERE timestamp_type = 'Event Log'",
+            read_only_timeline_source_cte(false)
+        );
+        let read_only_count: i64 = conn
+            .query_row(&read_only_sql, [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(read_only_count, 1);
+        drop(conn);
+
+        let query = TimelineQuery {
+            case_path: path.clone(),
+            evidence_id: Some(7),
+            from_utc: None,
+            to_utc: None,
+            category_filter: Some("Windows Event Logs".to_string()),
+            timestamp_type_filter: Some("Event Log".to_string()),
+            text_filter: None,
+            page: 0,
+            page_size: 100,
+        };
+        let backfilled = NativeTimelineService::query_timeline(&query).unwrap();
+        assert_eq!(backfilled.total_matching, 1);
+        assert_eq!(backfilled.events[0].entry_id, 4);
+        assert_eq!(
+            backfilled.events[0].timestamp_utc,
+            "2026-07-29T04:28:11.1234567Z"
+        );
+
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO filesystem_entries VALUES(9, 7, '/Synthetic/live-adapter.record', 'Live unmatched adapter row', 0, ?1)",
+            [serde_json::json!({
+                "artifact_kind": "evtx_adapter_observation",
+                "evtx_logged_utc": "2026-07-29T04:28:11.999Z",
+                "canonical_event_proven": false
+            }).to_string()],
+        ).unwrap();
+        conn.execute(
+            "UPDATE filesystem_entries SET metadata_json = json_set(metadata_json, '$.evtx_logged_utc', '2026-07-29T04:28:11.500Z') WHERE id = 5",
+            [],
+        ).unwrap();
+        drop(conn);
+        let live = NativeTimelineService::query_timeline(&query).unwrap();
+        assert_eq!(live.total_matching, 1);
+        assert_eq!(live.events[0].entry_id, 4);
+
+        // Simulate an old projection containing an unproven adapter event.
+        // The version bump must rebuild it, not just fix later trigger writes.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "UPDATE timeline_projection_state SET projection_version = 3;
+             INSERT INTO timeline_events SELECT 5, evidence_id, timestamp_utc,
+                 timestamp_sort, timestamp_type, basis, event_origin,
+                 'evtx_external_record', category FROM timeline_events WHERE entry_id = 4;",
+        )
+        .unwrap();
+        assert!(!timeline_projection_is_current_ro(&conn));
+        assert_eq!(
+            conn.query_row(&read_only_sql, [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        drop(conn);
+        let rebuilt = NativeTimelineService::query_timeline(&query).unwrap();
+        assert_eq!(rebuilt.total_matching, 1);
+        assert_eq!(rebuilt.events[0].entry_id, 4);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn canonical_browser_timestamp_populates_backfill_and_live_projection() {
         let path = timeline_test_db();
         let conn = Connection::open(&path).unwrap();
@@ -1714,7 +1835,7 @@ mod tests {
     }
 
     #[test]
-    fn projection_upgrade_replaces_legacy_v1_trigger_bodies() {
+    fn projection_upgrade_replaces_legacy_trigger_bodies() {
         let path = timeline_test_db();
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
@@ -1725,6 +1846,11 @@ mod tests {
              );
              INSERT INTO timeline_projection_state VALUES(1, 1, '2026-01-01T00:00:00Z');
              CREATE TRIGGER kdft_timeline_entry_insert_v1
+                 AFTER INSERT ON filesystem_entries
+              BEGIN
+                  SELECT 1;
+              END;
+             CREATE TRIGGER kdft_timeline_entry_insert_v3
                  AFTER INSERT ON filesystem_entries
               BEGIN
                   SELECT 1;
@@ -1771,9 +1897,18 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
+        let v4_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master
+                  WHERE type = 'trigger' AND name LIKE 'kdft_timeline_entry_%_v4'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert_eq!(v1_count, 0);
         assert_eq!(v2_count, 0);
-        assert_eq!(v3_count, 3);
+        assert_eq!(v3_count, 0);
+        assert_eq!(v4_count, 3);
         drop(conn);
         std::fs::remove_file(path).unwrap();
     }

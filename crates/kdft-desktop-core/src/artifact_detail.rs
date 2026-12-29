@@ -527,6 +527,29 @@ fn project_fields(
         ("evtx_user_sid", "EVTX user SID"),
         ("evtx_system_user_id", "EVTX system user ID"),
         ("evtx_record_id", "EVTX record ID"),
+        ("evtx_xml_record_id", "EVTX XML record ID"),
+        (
+            "evtx_record_id_mismatch",
+            "EVTX XML/header record IDs disagree",
+        ),
+        (
+            "evtx_record_header_time_utc",
+            "EVTX binary header timestamp (UTC)",
+        ),
+        ("evtx_xml_time_utc_raw", "EVTX original XML timestamp"),
+        ("evtx_timestamp_source", "EVTX displayed timestamp source"),
+        ("evtx_timestamp_invalid_xml", "EVTX XML timestamp invalid"),
+        ("evtx_channel_source", "EVTX Channel source"),
+        (
+            "evtx_record_offset_diagnostic",
+            "EVTX coordinate diagnostic",
+        ),
+        ("evtx_chunk_number", "EVTX chunk number"),
+        (
+            "evtx_record_offset_exact",
+            "EVTX record offset verified exact",
+        ),
+        ("evtx_record_offset_basis", "EVTX file offset basis"),
         ("evtx_version", "EVTX version"),
         ("evtx_task", "EVTX task"),
         ("evtx_opcode", "EVTX opcode"),
@@ -1020,6 +1043,51 @@ fn project_coordinates(
 ) {
     const COORDINATES: &[CoordinateSpec] = &[
         CoordinateSpec {
+            key: "evtx_record_file_offset",
+            label: "EVTX record original-file offset",
+            namespace: "evtx_logical_file_relative",
+            basis_key: Some("evtx_record_offset_basis"),
+            scope_key: Some("source_logical_path_exact"),
+            exact_key: Some("evtx_record_offset_exact"),
+            legacy_physical_name: false,
+        },
+        CoordinateSpec {
+            key: "evtx_record_length",
+            label: "EVTX record length",
+            namespace: "evtx_logical_file_relative",
+            basis_key: Some("evtx_record_offset_basis"),
+            scope_key: Some("source_logical_path_exact"),
+            exact_key: Some("evtx_record_offset_exact"),
+            legacy_physical_name: false,
+        },
+        CoordinateSpec {
+            key: "evtx_binxml_file_offset",
+            label: "EVTX BinXML original-file offset",
+            namespace: "evtx_logical_file_relative",
+            basis_key: Some("evtx_record_offset_basis"),
+            scope_key: Some("source_logical_path_exact"),
+            exact_key: Some("evtx_record_offset_exact"),
+            legacy_physical_name: false,
+        },
+        CoordinateSpec {
+            key: "evtx_binxml_length",
+            label: "EVTX BinXML length",
+            namespace: "evtx_logical_file_relative",
+            basis_key: Some("evtx_record_offset_basis"),
+            scope_key: Some("source_logical_path_exact"),
+            exact_key: Some("evtx_record_offset_exact"),
+            legacy_physical_name: false,
+        },
+        CoordinateSpec {
+            key: "evtx_chunk_file_offset",
+            label: "EVTX chunk original-file offset",
+            namespace: "evtx_logical_file_relative",
+            basis_key: Some("evtx_record_offset_basis"),
+            scope_key: Some("source_logical_path_exact"),
+            exact_key: Some("evtx_record_offset_exact"),
+            legacy_physical_name: false,
+        },
+        CoordinateSpec {
             key: "partition_start_offset",
             label: "Partition start offset",
             namespace: "decoded_evidence_media",
@@ -1209,6 +1277,28 @@ fn project_coordinates(
             legacy_physical_name: false,
         },
     ];
+    if object.get("artifact_kind").and_then(Value::as_str) == Some("evtx_event_record")
+        && (object
+            .get("evtx_record_offset_exact")
+            .and_then(Value::as_bool)
+            != Some(true)
+            || object
+                .get("evtx_record_offset_basis")
+                .and_then(Value::as_str)
+                != Some(crate::artifacts::EVTX_RECORD_OFFSET_BASIS)
+            || object
+                .get("evtx_record_file_offset")
+                .and_then(Value::as_u64)
+                .is_none()
+            || object
+                .get("evtx_record_length")
+                .and_then(Value::as_u64)
+                .is_none_or(|length| length < 28))
+    {
+        warnings.push(
+            "No verified EVTX record byte range is recorded. Source bytes use a file-level fallback at offset 0; that position is not claimed to locate the selected event.",
+        );
+    }
     for spec in COORDINATES {
         let Some(raw) = object.get(spec.key) else {
             continue;
@@ -1554,5 +1644,71 @@ impl BoundedStrings {
 
     fn finish(self) -> (Vec<String>, usize) {
         (self.values, self.omitted)
+    }
+}
+
+#[cfg(test)]
+mod evtx_coordinate_tests {
+    use super::*;
+
+    #[test]
+    fn evtx_properties_keep_original_file_coordinates_separate_from_media() {
+        let metadata = serde_json::json!({
+            "artifact_kind": "evtx_event_record",
+            "evtx_record_file_offset": 4608,
+            "evtx_record_length": 640,
+            "evtx_binxml_file_offset": 4632,
+            "evtx_binxml_length": 612,
+            "evtx_chunk_file_offset": 4096,
+            "evtx_chunk_number": 0,
+            "evtx_record_offset_exact": true,
+            "evtx_record_offset_basis": "byte offset within original logical EVTX file; not filesystem/media/container offset",
+            "source_logical_path_exact": "/Security.evtx",
+        });
+        let object = metadata.as_object().unwrap();
+        let mut coordinates = Vec::new();
+        let mut omitted = 0;
+        let mut warnings = BoundedStrings::new(16);
+        project_coordinates(object, &mut coordinates, &mut omitted, &mut warnings);
+        assert_eq!(coordinates.len(), 5);
+        assert_eq!(omitted, 0);
+        assert!(coordinates.iter().all(|coordinate| {
+            coordinate.namespace == "evtx_logical_file_relative"
+                && coordinate.exact
+                && coordinate.availability == ArtifactValueAvailability::Recorded
+                && coordinate.scope.as_deref() == Some("/Security.evtx")
+                && coordinate
+                    .basis
+                    .as_deref()
+                    .is_some_and(|basis| basis.contains("not filesystem/media/container"))
+        }));
+        assert!(warnings.finish().0.is_empty());
+        let mut fields = Vec::new();
+        project_fields(object, &mut fields, &mut omitted);
+        assert!(fields
+            .iter()
+            .any(|field| field.name == "evtx_chunk_number" && field.value == "0"));
+        assert!(fields
+            .iter()
+            .any(|field| field.name == "evtx_record_offset_exact" && field.value == "true"));
+    }
+
+    #[test]
+    fn legacy_evtx_properties_disclose_file_level_fallback_without_inventing_zero() {
+        let metadata = serde_json::json!({"artifact_kind": "evtx_event_record"});
+        let mut coordinates = Vec::new();
+        let mut omitted = 0;
+        let mut warnings = BoundedStrings::new(16);
+        project_coordinates(
+            metadata.as_object().unwrap(),
+            &mut coordinates,
+            &mut omitted,
+            &mut warnings,
+        );
+        assert!(coordinates.is_empty());
+        let (warnings, _) = warnings.finish();
+        assert!(warnings
+            .iter()
+            .any(|warning| warning.contains("file-level fallback at offset 0")));
     }
 }
