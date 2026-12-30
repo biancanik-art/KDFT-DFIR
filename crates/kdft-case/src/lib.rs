@@ -6,6 +6,8 @@ mod browser_history;
 mod btrfs_reader;
 pub mod case_lock;
 pub mod collected_triage;
+#[cfg(test)]
+mod evtx_acceptance;
 mod evtx_records;
 mod external_tools;
 mod identity_network;
@@ -31715,6 +31717,8 @@ fn process_evtx_event_log_evidence(
         }
     }
 
+    verify_standalone_evtx_native_counts(conn, case_id, evidence.id, summary.records_indexed)?;
+
     let truncated =
         summary.limit_reached || summary.parser_error_count > 0 || summary.partial_records > 0;
     let parser_status = if summary.records_indexed == 0 && summary.parser_error_count > 0 {
@@ -31764,6 +31768,34 @@ fn process_evtx_event_log_evidence(
     )?;
 
     Ok((summary.records_indexed.saturating_add(root_rows), truncated))
+}
+
+fn verify_standalone_evtx_native_counts(
+    conn: &Connection,
+    case_id: i64,
+    evidence_id: i64,
+    expected: usize,
+) -> Result<()> {
+    let (native_rows, exact_rows, verified_ranges, unique_ranges): (i64, i64, i64, i64) = conn.query_row(
+        "WITH ranges AS (
+           SELECT json_extract(metadata_json,'$.evtx_record_offset_exact')=1 AS exact,
+                  CASE WHEN typeof(json_extract(metadata_json,'$.evtx_record_file_offset'))='integer'
+                            AND json_extract(metadata_json,'$.evtx_record_file_offset')>=0
+                       THEN json_extract(metadata_json,'$.evtx_record_file_offset') END AS position
+           FROM filesystem_entries WHERE case_id=?1 AND evidence_id=?2
+             AND json_extract(metadata_json,'$.artifact_kind')='evtx_event_record')
+         SELECT count(*),count(CASE WHEN exact THEN 1 END),
+                count(CASE WHEN exact THEN position END),
+                count(DISTINCT CASE WHEN exact THEN position END) FROM ranges",
+        params![case_id,evidence_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+    )?;
+    if usize::try_from(native_rows)? != expected
+        || exact_rows != verified_ranges
+        || verified_ranges != unique_ranges
+    {
+        bail!("native EVTX count reconciliation failed: {native_rows} persisted events, {expected} decoded events, {verified_ranges} verified ranges, {unique_ranges} unique source offsets; refusing to publish duplicate native records");
+    }
+    Ok(())
 }
 
 fn persist_unsupported_evtx_status(

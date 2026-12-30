@@ -38,8 +38,8 @@ use super::{
     EvtxParserSettings, RecoverEntryOptions, RecoverEntryResult, RecoverySafetyBounds,
 };
 
-const WINDOWS_ARTIFACT_PARSER_NAME: &str = "kdft-windows-artifacts-v3";
-const WINDOWS_ARTIFACT_TEXT_PARSER_NAME: &str = "kdft-windows-artifacts-v3";
+const WINDOWS_ARTIFACT_PARSER_NAME: &str = "kdft-windows-artifacts-v4";
+const WINDOWS_ARTIFACT_TEXT_PARSER_NAME: &str = "kdft-windows-artifacts-v4";
 const EVTXECMD_TEXT_PARSER_NAME: &str = "EvtxECmd examiner-supplied adapter";
 const EVTXECMD_JSON_FILE_NAME: &str = "kdft-evtxecmd-full.json";
 const EVTXECMD_MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
@@ -58,6 +58,22 @@ const EVTX_NATIVE_RECORD_LOOKUP_SQL: &str = "SELECT id, metadata_json
       AND CAST(json_extract(metadata_json, '$.evtx_record_id') AS INTEGER) = ?2
     ORDER BY id
     LIMIT 2";
+
+const EVTX_NATIVE_CONSISTENCY_SQL: &str = "WITH native_ranges AS (
+    SELECT json_extract(metadata_json, '$.evtx_record_offset_exact') = 1 AS exact,
+           CASE WHEN typeof(json_extract(metadata_json, '$.evtx_record_file_offset')) = 'integer'
+                     AND json_extract(metadata_json, '$.evtx_record_file_offset') >= 0
+                THEN json_extract(metadata_json, '$.evtx_record_file_offset') END AS file_offset
+      FROM filesystem_entries INDEXED BY ix_windows_stage_evtx_record_match
+     WHERE json_extract(metadata_json, '$.windows_artifact_derived') = 1
+       AND json_extract(metadata_json, '$.artifact_kind') = 'evtx_event_record'
+       AND CAST(json_extract(metadata_json, '$.windows_artifact_source_entry_id') AS INTEGER) = ?1
+)
+SELECT COUNT(*),
+       COUNT(CASE WHEN exact THEN 1 END),
+       COUNT(CASE WHEN exact THEN file_offset END),
+       COUNT(DISTINCT CASE WHEN exact THEN file_offset END)
+  FROM native_ranges";
 
 const CANDIDATE_FILTER_SQL: &str = r#"
     AND entry_kind = 'file'
@@ -152,7 +168,7 @@ const PENDING_CANDIDATE_FILTER_SQL: &str = r#"
         COALESCE(json_extract(
             metadata_json,
             '$.windows_artifact_parser_committed.parser_name'
-        ), '') = 'kdft-windows-artifacts-v3'
+        ), '') = 'kdft-windows-artifacts-v4'
         AND COALESCE(json_extract(
             metadata_json,
             '$.windows_artifact_parser_committed.status'
@@ -2561,6 +2577,8 @@ fn parse_evtx_source(
     let adapter = apply_evtxecmd_adapter(tx, candidate, staging_path, &mut diagnostics)?;
     derived_entries = derived_entries.saturating_add(adapter.derived_entries);
     text_segments = text_segments.saturating_add(adapter.text_segments);
+    let native_consistency =
+        verify_evtx_native_source_consistency(tx, candidate.entry_id, native_records_indexed)?;
     let partial = partial_records > 0 || failed_records > 0;
     Ok(SourceParseSummary {
         partial,
@@ -2571,6 +2589,7 @@ fn parse_evtx_source(
             "evtx_records_seen": records_seen,
             "evtx_records_indexed": native_records_indexed,
             "evtx_native_records_indexed": native_records_indexed,
+            "evtx_native_consistency": native_consistency,
             "evtx_adapter_observations_preserved": adapter.derived_entries,
             "evtx_canonical_count_basis": "native decoded event records only; unmatched adapter observations are retained separately",
             "evtx_recognized_records": recognized_records,
@@ -2805,6 +2824,62 @@ fn apply_evtxecmd_adapter(
         derived_entries,
         text_segments,
     })
+}
+
+#[derive(Debug, Serialize)]
+struct EvtxNativeConsistency {
+    native_rows: u64,
+    verified_range_rows: u64,
+    verified_offsets: u64,
+    distinct_verified_offsets: u64,
+    unproven_range_rows: u64,
+}
+
+fn verify_evtx_native_source_consistency(
+    conn: &Connection,
+    source_entry_id: i64,
+    native_records_indexed: u64,
+) -> Result<EvtxNativeConsistency> {
+    // This connection is the private source spool. Reuse its native-only,
+    // source-leading index for one aggregate verification after ingestion—not
+    // an all-case scan or another query for every event. DISTINCT's temporary
+    // b-tree uses the spool's FILE-backed temp_store and bounded page cache.
+    ensure_evtx_adapter_match_index(conn)?;
+    let counts = conn
+        .prepare_cached(EVTX_NATIVE_CONSISTENCY_SQL)?
+        .query_row([source_entry_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .context("verifying source-scoped native EVTX row and byte-offset consistency")?;
+    let verification = EvtxNativeConsistency {
+        native_rows: u64::try_from(counts.0)?,
+        verified_range_rows: u64::try_from(counts.1)?,
+        verified_offsets: u64::try_from(counts.2)?,
+        distinct_verified_offsets: u64::try_from(counts.3)?,
+        unproven_range_rows: u64::try_from(counts.0.saturating_sub(counts.1))?,
+    };
+    if verification.native_rows != native_records_indexed {
+        bail!(
+            "EVTX native consistency check failed for source entry {source_entry_id}: parser indexed {native_records_indexed} native record(s), but the source spool contains {}; source results were not published",
+            verification.native_rows
+        );
+    }
+    if verification.verified_range_rows != verification.verified_offsets
+        || verification.verified_offsets != verification.distinct_verified_offsets
+    {
+        bail!(
+            "EVTX native consistency check failed for source entry {source_entry_id}: {} exact-range record(s), {} valid byte offset(s), {} distinct byte offset(s); source results were not published (records with unproven ranges are retained, never silently deduplicated)",
+            verification.verified_range_rows,
+            verification.verified_offsets,
+            verification.distinct_verified_offsets
+        );
+    }
+    Ok(verification)
 }
 
 fn ensure_evtx_adapter_match_index(conn: &Connection) -> Result<()> {
@@ -4402,6 +4477,127 @@ mod tests {
             is_deleted: false,
             kind,
         }
+    }
+
+    #[test]
+    fn evtx_native_consistency_keeps_duplicate_ids_at_distinct_offsets_and_unproven_records(
+    ) -> Result<()> {
+        let conn = test_connection()?;
+        for (id, source, record_id, exact, offset) in [
+            (1, 77, 42, true, Some(4608)),
+            (2, 77, 42, true, Some(4708)), // Same record ID, different binary slot.
+            (3, 77, 43, false, None),
+            (4, 77, 43, false, Some(4608)), // Unproven ranges are retained, not deduped.
+            (5, 88, 42, true, Some(4608)),
+            (6, 88, 42, true, Some(4608)), // Another source cannot poison this check.
+        ] {
+            insert_native_consistency_test_row(&conn, id, source, record_id, exact, offset)?;
+        }
+        insert_native_consistency_test_row(&conn, 7, 77, 42, true, Some(4608))?;
+        conn.execute(
+            "UPDATE filesystem_entries SET metadata_json = json_set(metadata_json, '$.artifact_kind', 'evtx_adapter_observation') WHERE id = 7",
+            [],
+        )?;
+        let counts = verify_evtx_native_source_consistency(&conn, 77, 4)?;
+        assert_eq!(counts.native_rows, 4);
+        assert_eq!(counts.verified_range_rows, 2);
+        assert_eq!(counts.verified_offsets, 2);
+        assert_eq!(counts.distinct_verified_offsets, 2);
+        assert_eq!(counts.unproven_range_rows, 2);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM filesystem_entries", [], |row| row
+                .get::<_, i64>(0))?,
+            7,
+            "verification must never discard observations or duplicate IDs"
+        );
+        Ok(())
+    }
+
+    fn insert_native_consistency_test_row(
+        conn: &Connection,
+        id: i64,
+        source_entry_id: i64,
+        record_id: u64,
+        exact: bool,
+        offset: Option<u64>,
+    ) -> Result<()> {
+        let mut metadata = serde_json::json!({
+            "artifact_kind":"evtx_event_record", "windows_artifact_derived":true,
+            "windows_artifact_source_entry_id":source_entry_id,
+            "evtx_record_id":record_id, "evtx_record_offset_exact":exact,
+        });
+        if let Some(offset) = offset {
+            metadata["evtx_record_file_offset"] = offset.into();
+        }
+        conn.execute(
+            "INSERT INTO filesystem_entries(id, case_id, evidence_id, logical_path, name, entry_kind, metadata_json)
+             VALUES (?1, 1, 7, ?2, 'Synthetic native guard record', 'record', ?3)",
+            params![id, format!("/Synthetic/native-guard/{id}.record"), metadata.to_string()],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn evtx_native_consistency_rejects_duplicate_verified_slots_and_count_mismatches() -> Result<()>
+    {
+        let mut conn = test_connection()?;
+        {
+            let tx = conn.transaction()?;
+            insert_native_consistency_test_row(&tx, 1, 77, 42, true, Some(4608))?;
+            insert_native_consistency_test_row(&tx, 2, 77, 43, true, Some(4608))?;
+            let duplicate = verify_evtx_native_source_consistency(&tx, 77, 2).unwrap_err();
+            assert!(duplicate
+                .to_string()
+                .contains("2 valid byte offset(s), 1 distinct"));
+            let mismatched_count = verify_evtx_native_source_consistency(&tx, 77, 1).unwrap_err();
+            assert!(mismatched_count
+                .to_string()
+                .contains("parser indexed 1 native record(s)"));
+            // Source parser errors return before its transaction commits.
+        }
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM filesystem_entries", [], |row| row
+                .get::<_, i64>(0))?,
+            0
+        );
+        insert_native_consistency_test_row(&conn, 1, 77, 42, true, None)?;
+        let missing_offset = verify_evtx_native_source_consistency(&conn, 77, 1).unwrap_err();
+        assert!(missing_offset
+            .to_string()
+            .contains("1 exact-range record(s), 0 valid byte offset(s)"));
+        Ok(())
+    }
+
+    #[test]
+    fn evtx_native_consistency_aggregate_seeks_only_the_requested_source() -> Result<()> {
+        let mut conn = test_connection()?;
+        let tx = conn.transaction()?;
+        insert_native_consistency_test_row(&tx, 1, 77, 42, true, Some(4608))?;
+        for id in 2_i64..=1002 {
+            insert_native_consistency_test_row(&tx, id, 88, id as u64, true, Some(id as u64 * 64))?;
+        }
+        tx.commit()?;
+        verify_evtx_native_source_consistency(&conn, 77, 1)?;
+        let plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {EVTX_NATIVE_CONSISTENCY_SQL}"))?
+            .query_map([77_i64], |row| row.get::<_, String>(3))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert!(
+            plan.iter().any(|detail| detail.contains(
+                "SEARCH filesystem_entries USING INDEX ix_windows_stage_evtx_record_match"
+            ) && detail.contains("<expr>=?")),
+            "source guard must seek its native-only source index: {plan:?}"
+        );
+        let mut statement = conn.prepare(EVTX_NATIVE_CONSISTENCY_SQL)?;
+        assert_eq!(
+            statement.query_row([77_i64], |row| row.get::<_, i64>(0))?,
+            1
+        );
+        assert!(
+            statement.get_status(rusqlite::StatementStatus::VmStep) < 500,
+            "unrelated source rows must not increase guard work"
+        );
+        Ok(())
     }
 
     #[test]

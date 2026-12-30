@@ -657,6 +657,59 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
+    #[ignore = "requires KDFT_ACCEPTANCE_RESULT_CASE from local native EVTX acceptance"]
+    fn local_native_evtx_csv_acceptance() {
+        let case_path = std::path::PathBuf::from(
+            std::env::var_os("KDFT_ACCEPTANCE_RESULT_CASE").expect("case path environment"),
+        );
+        let destination = case_path.with_file_name(format!(
+            "normalized-evtx-{}.csv",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let result = NativeEvtxExportService::export_normalized_csv_prepared(
+            &case_path,
+            &destination,
+            &EvtxCsvExportOptions::default(),
+        )
+        .expect("export");
+        let conn = kdft_case::open_existing_case_read_only(&case_path, 2_000).unwrap();
+        let expected:i64 = conn.query_row("SELECT count(*) FROM filesystem_entries WHERE json_extract(metadata_json,'$.artifact_kind')='evtx_event_record'",[],|row|row.get(0)).unwrap();
+        assert_eq!(result.rows_exported, expected as u64);
+        let records = csv_records(&fs::read_to_string(&destination).unwrap());
+        assert_eq!(records.len(), expected as usize + 1);
+        let column = |name: &str| {
+            EVTX_CSV_HEADERS
+                .iter()
+                .position(|header| *header == name)
+                .unwrap()
+        };
+        let mut statement = conn
+            .prepare("SELECT metadata_json FROM filesystem_entries WHERE id=?1")
+            .unwrap();
+        for record in records.iter().skip(1) {
+            let id: i64 = record[column("entry_id")].parse().unwrap();
+            let metadata: String = statement.query_row([id], |row| row.get(0)).unwrap();
+            let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap();
+            for (header, key) in [
+                ("timestamp_utc", "evtx_logged_utc"),
+                ("provider", "evtx_provider"),
+                ("channel", "evtx_channel"),
+                ("computer", "evtx_computer"),
+            ] {
+                assert_eq!(
+                    record[column(header)],
+                    metadata[key].as_str().unwrap_or_default(),
+                    "CSV field mismatch: {header}"
+                );
+            }
+        }
+        println!("Native EVTX CSV acceptance: {} rows; timestamp/provider/channel/computer values match the verified native records. Outputs retained.",result.rows_exported);
+    }
+
+    #[test]
     fn exports_normalized_evtx_rows_with_manifest_and_rfc4180_quoting() {
         let temp = std::env::temp_dir().join(format!(
             "kdft-evtx-csv-{}-{}",
