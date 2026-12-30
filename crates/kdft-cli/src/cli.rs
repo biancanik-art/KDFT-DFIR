@@ -70,6 +70,11 @@ pub enum Command {
         #[command(subcommand)]
         command: EvidenceCommand,
     },
+    /// Read persisted native EVTX events or export normalized v1 CSV without modifying the case.
+    Evtx {
+        #[command(subcommand)]
+        command: EvtxCommand,
+    },
     /// Manage forensic bookmark folders, bookmarks, and items.
     Bookmark {
         #[command(subcommand)]
@@ -196,6 +201,103 @@ pub struct EvidenceVolumesArgs {
     pub evidence_id: i64,
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EvtxCommand {
+    /// Read one bounded native-event page; use next_cursor for continuation, not a deep offset.
+    List(EvtxListArgs),
+    /// Stream every matching native event to normalized v1 CSV plus a no-clobber provenance manifest.
+    Export(EvtxExportArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct EvtxScopeArgs {
+    /// Existing processed case; opened strictly read-only, with no migrations or evidence parsing.
+    #[arg(long)]
+    pub case: PathBuf,
+    /// Restrict to one attached evidence source; omitted means all evidence in this case.
+    #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+    pub evidence_id: Option<i64>,
+    /// Contains filter over display name/logical path: ASCII case-insensitive; non-ASCII case-sensitive.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Inclusive timestamp lower bound, RFC3339 with Z or an explicit timezone offset.
+    #[arg(long, value_parser = parse_evtx_timestamp)]
+    pub from_utc: Option<String>,
+    /// Inclusive timestamp upper bound, RFC3339 with Z or an explicit timezone offset.
+    #[arg(long, value_parser = parse_evtx_timestamp)]
+    pub to_utc: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct EvtxListArgs {
+    #[command(flatten)]
+    pub scope: EvtxScopeArgs,
+    /// Maximum rows in this page (1..=1000); 0/unlimited is deliberately unsupported.
+    #[arg(long, visible_alias = "page-size", default_value = "100", value_parser = parse_evtx_limit)]
+    pub limit: usize,
+    /// JSON next_cursor from the previous page. Keep the same filters; a changed case generation is rejected.
+    #[arg(long, value_parser = parse_evtx_cursor)]
+    pub cursor: Option<kdft_case::CategoryEntryCursor>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct EvtxExportArgs {
+    #[command(flatten)]
+    pub scope: EvtxScopeArgs,
+    /// New CSV path; neither it nor <filename>.manifest.json may already exist.
+    #[arg(long)]
+    pub output: PathBuf,
+    /// Include complete native rendered JSON in the existing v1 raw_rendered_json column (may be sensitive/large).
+    #[arg(long)]
+    pub include_raw_rendered_json: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+fn parse_evtx_limit(raw: &str) -> std::result::Result<usize, String> {
+    let limit = raw
+        .parse::<usize>()
+        .map_err(|_| "limit must be an integer in 1..=1000".to_string())?;
+    if !(1..=kdft_desktop_core::artifacts::MAX_ARTIFACTS_PAGE_SIZE).contains(&limit) {
+        return Err("limit must be in 1..=1000; use next_cursor for another page".to_string());
+    }
+    Ok(limit)
+}
+
+fn parse_evtx_timestamp(raw: &str) -> std::result::Result<String, String> {
+    chrono::DateTime::parse_from_rfc3339(raw.trim())
+        .map(|value| {
+            value
+                .with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+        })
+        .map_err(|_| "timestamp must be RFC3339 with Z or an explicit timezone offset".to_string())
+}
+
+fn parse_evtx_cursor(raw: &str) -> std::result::Result<kdft_case::CategoryEntryCursor, String> {
+    if raw.len() > 16 * 1024 {
+        return Err(
+            "cursor exceeds the 16 KiB bound; use next_cursor from the preceding response"
+                .to_string(),
+        );
+    }
+    let cursor: kdft_case::CategoryEntryCursor = serde_json::from_str(raw).map_err(|_| {
+        "cursor must be the JSON next_cursor object from the preceding EVTX page".to_string()
+    })?;
+    if cursor.id <= 0
+        || !cursor.logical_path.starts_with('/')
+        || cursor
+            .snapshot_generation
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+    {
+        return Err("cursor needs a positive id, absolute logical_path, and snapshot_generation from next_cursor".to_string());
+    }
+    Ok(cursor)
 }
 
 #[derive(Debug, Args)]

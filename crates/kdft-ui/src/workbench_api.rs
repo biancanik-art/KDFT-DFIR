@@ -23,12 +23,12 @@ use kdft_case::progress::{
 use kdft_case::{
     active_case_id, case_info, case_mutation_generation, deep_search_page_read_only,
     filesystem_entry_by_id, filesystem_entry_count, list_evidence, open_existing_case_read_only,
-    sha256_hex, AtomicOutput, CategoryEntryCursor, DeepSearchCursor, DeepSearchOptions,
+    sha256_file_hex, AtomicOutput, CategoryEntryCursor, DeepSearchCursor, DeepSearchOptions,
     SearchMatchMode,
 };
 use kdft_desktop_core::artifacts::{
-    ArtifactExportFilters, ArtifactPageQuery, ArtifactRow, NativeArtifactService,
-    DEFAULT_ARTIFACTS_PAGE_SIZE, MAX_ARTIFACTS_PAGE_SIZE,
+    resolve_artifact_source_reference, ArtifactExportFilters, ArtifactPageQuery, ArtifactRow,
+    NativeArtifactService, DEFAULT_ARTIFACTS_PAGE_SIZE, MAX_ARTIFACTS_PAGE_SIZE,
 };
 use kdft_desktop_core::browse::{
     NativeBrowseService, DEFAULT_DIRECTORY_PAGE_SIZE, MAX_DIRECTORY_PAGE_SIZE,
@@ -676,7 +676,6 @@ struct EnrichedArtifactRow {
     base: ArtifactRow,
     is_synthetic_record: bool,
     // Extended EVTX columns
-    evtx_record_id: Option<String>,
     evtx_task: Option<String>,
     evtx_opcode: Option<String>,
     evtx_keywords: Option<String>,
@@ -792,7 +791,21 @@ pub(crate) fn api_wb_artifacts_export_csv(
 
     let (csv_path, manifest_path, row_count, mode) = match family_lower.as_str() {
         "evtx" => {
-            let res = NativeEvtxExportService::export_normalized_csv_filtered(
+            // Validate identity without running migration-capable case_info.
+            let identity = open_existing_case_read_only(&case_path, 2_000)?;
+            let case_id = active_case_id(&identity)?;
+            if let Some(evidence_id) = req.evidence_id {
+                let exists: bool = identity.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM evidence_sources WHERE case_id = ?1 AND id = ?2)",
+                    rusqlite::params![case_id, evidence_id],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    bail!("Requested evidence source does not exist in this case");
+                }
+            }
+            drop(identity);
+            let res = NativeEvtxExportService::export_normalized_csv_prepared_filtered(
                 &case_path,
                 &destination,
                 &EvtxCsvExportOptions {
@@ -1075,9 +1088,7 @@ pub(crate) fn api_wb_artifacts_export_csv(
 
     register_approved_export(config, &csv_path);
     register_approved_export(config, &manifest_path);
-    let csv_sha256 = fs::read(&csv_path)
-        .map(|b| sha256_hex(&b))
-        .unwrap_or_default();
+    let csv_sha256 = sha256_file_hex(&csv_path)?;
 
     Ok(json!({
         "mode": mode,
@@ -1099,6 +1110,9 @@ struct WorkbenchBytesRequest {
     case_path: String,
     evidence_id: i64,
     entry_id: Option<i64>,
+    /// Original parsed finding retained when following its source link.
+    source_record_entry_id: Option<i64>,
+    expected_generation: Option<i64>,
     #[serde(default)]
     volume_index: usize,
     logical_path: Option<String>,
@@ -1110,15 +1124,13 @@ struct WorkbenchBytesRequest {
 }
 
 pub(crate) fn api_wb_bytes_read(body: &mut [u8]) -> Result<Value> {
-    let req: WorkbenchBytesRequest = super::parse_json_body(&mut body.to_vec())?;
+    let mut req: WorkbenchBytesRequest = super::parse_json_body(&mut body.to_vec())?;
     let case_path = super::request_path(&req.case_path, "case_path")?;
 
     // Check for synthetic parsed records BEFORE attempting any byte read so
     // synthetic rows never produce a red Read Error.
-    if let Some(entry_id) = req.entry_id {
-        if let Some(synthetic) = probe_synthetic_record(&case_path, entry_id)? {
-            return Ok(synthetic);
-        }
+    if let Some(synthetic) = prepare_workbench_byte_request(&case_path, &mut req)? {
+        return Ok(synthetic);
     }
 
     let length = req.length.unwrap_or(512).clamp(1, MAX_BOUNDED_BYTE_READ);
@@ -1135,13 +1147,14 @@ pub(crate) fn api_wb_bytes_read(body: &mut [u8]) -> Result<Value> {
         volume_identity: None,
         path: req.logical_path,
         entry_id: req.entry_id,
-        mapping_entry_id: None,
+        mapping_entry_id: req.entry_id,
         raw_media: req.raw_media,
         namespace,
         offset: req.offset,
         length,
     };
     let res = NativeByteService::read_bytes(&byte_req, None)?;
+    ensure_byte_request_generation(&byte_req.case_path, req.expected_generation)?;
     let hex_string: String = res.bytes.iter().map(|b| format!("{b:02x}")).collect();
     let physical_available = res.absolute_media_offset.is_some();
     let coordinate_disclosure = if physical_available {
@@ -1174,16 +1187,15 @@ pub(crate) fn api_wb_bytes_read(body: &mut [u8]) -> Result<Value> {
         "provenance": res.provenance,
         "coordinate_disclosure": coordinate_disclosure,
         "warnings": res.warnings,
+        "case_generation": req.expected_generation,
     }))
 }
 
 pub(crate) fn api_wb_bytes_text_preview(body: &mut [u8]) -> Result<Value> {
     let mut req: WorkbenchBytesRequest = super::parse_json_body(&mut body.to_vec())?;
     let case_path = super::request_path(&req.case_path, "case_path")?;
-    if let Some(entry_id) = req.entry_id {
-        if let Some(synthetic) = probe_synthetic_record(&case_path, entry_id)? {
-            return Ok(synthetic);
-        }
+    if let Some(synthetic) = prepare_workbench_byte_request(&case_path, &mut req)? {
+        return Ok(synthetic);
     }
     req.length = Some(
         req.length
@@ -1198,7 +1210,7 @@ pub(crate) fn api_wb_bytes_text_preview(body: &mut [u8]) -> Result<Value> {
         volume_identity: None,
         path: req.logical_path,
         entry_id: req.entry_id,
-        mapping_entry_id: None,
+        mapping_entry_id: req.entry_id,
         raw_media: req.raw_media,
         namespace: if req.raw_media {
             ByteSourceNamespace::AbsoluteDecodedMedia
@@ -1209,6 +1221,7 @@ pub(crate) fn api_wb_bytes_text_preview(body: &mut [u8]) -> Result<Value> {
         length: req.length.unwrap_or(16 * 1024),
     };
     let res = NativeByteService::read_bytes(&byte_req, None)?;
+    ensure_byte_request_generation(&byte_req.case_path, req.expected_generation)?;
     let (encoding, text, binary_likely) = decode_bounded_text_preview(&res.bytes);
     Ok(json!({
         "byte_stream_available": true,
@@ -1220,16 +1233,15 @@ pub(crate) fn api_wb_bytes_text_preview(body: &mut [u8]) -> Result<Value> {
         "truncated": res.total_logical_size.is_some_and(|tot| res.returned_offset.saturating_add(res.bytes.len() as u64) < tot),
         "text": text,
         "provenance": res.provenance,
+        "case_generation": req.expected_generation,
     }))
 }
 
 pub(crate) fn api_wb_bytes_strings(body: &mut [u8]) -> Result<Value> {
     let mut req: WorkbenchBytesRequest = super::parse_json_body(&mut body.to_vec())?;
     let case_path = super::request_path(&req.case_path, "case_path")?;
-    if let Some(entry_id) = req.entry_id {
-        if let Some(synthetic) = probe_synthetic_record(&case_path, entry_id)? {
-            return Ok(synthetic);
-        }
+    if let Some(synthetic) = prepare_workbench_byte_request(&case_path, &mut req)? {
+        return Ok(synthetic);
     }
     req.length = Some(
         req.length
@@ -1244,7 +1256,7 @@ pub(crate) fn api_wb_bytes_strings(body: &mut [u8]) -> Result<Value> {
         volume_identity: None,
         path: req.logical_path,
         entry_id: req.entry_id,
-        mapping_entry_id: None,
+        mapping_entry_id: req.entry_id,
         raw_media: req.raw_media,
         namespace: if req.raw_media {
             ByteSourceNamespace::AbsoluteDecodedMedia
@@ -1255,6 +1267,7 @@ pub(crate) fn api_wb_bytes_strings(body: &mut [u8]) -> Result<Value> {
         length: req.length.unwrap_or(MAX_STRINGS_SCAN_BYTES),
     };
     let res = NativeByteService::read_bytes(&byte_req, None)?;
+    ensure_byte_request_generation(&byte_req.case_path, req.expected_generation)?;
     let strings = extract_bounded_strings(&res.bytes, res.returned_offset, 4, MAX_STRINGS_RETURNED);
     Ok(json!({
         "byte_stream_available": true,
@@ -1263,13 +1276,31 @@ pub(crate) fn api_wb_bytes_strings(body: &mut [u8]) -> Result<Value> {
         "total_logical_size": res.total_logical_size,
         "strings": strings,
         "provenance": res.provenance,
+        "case_generation": req.expected_generation,
     }))
 }
 
 pub(crate) fn api_wb_entry_detail(query: &HashMap<String, String>) -> Result<Value> {
     let case_path = required_case_path(query)?;
     let entry_id = required_i64(query, "entry_id")?;
-    let expected_generation = case_mutation_generation(&case_path).unwrap_or(0);
+    let expected_generation = query
+        .get("expected_generation")
+        .map(|value| value.parse::<i64>().context("invalid expected_generation"))
+        .transpose()?
+        .unwrap_or(case_mutation_generation(&case_path)?);
+    let entry = filesystem_entry_by_id(&case_path, entry_id)?
+        .context("selected artifact is unavailable; refresh the case")?;
+    let evidence_id = query
+        .get("evidence_id")
+        .map(|value| value.parse::<i64>().context("invalid evidence_id"))
+        .transpose()?
+        .unwrap_or(entry.evidence_id);
+    let source = resolve_artifact_source_reference(
+        &case_path,
+        entry_id,
+        evidence_id,
+        Some(expected_generation),
+    )?;
     let backend = DesktopBackend::open(&case_path)?;
     match backend.dispatch(BackendCommand::ArtifactDetail {
         query: ArtifactDetailQuery {
@@ -1278,27 +1309,11 @@ pub(crate) fn api_wb_entry_detail(query: &HashMap<String, String>) -> Result<Val
         },
     }) {
         BackendResponse::ArtifactDetail { detail } => {
-            let entry = filesystem_entry_by_id(&case_path, entry_id)?;
-            let (is_synthetic, source_entry_id, source_logical_path) = match entry.as_ref() {
-                Some(e) => {
-                    let synth = is_synthetic_entry(e);
-                    let src_id = resolve_verified_source_id(&case_path, &e.metadata_json);
-                    let src_path = src_id.and_then(|sid| {
-                        filesystem_entry_by_id(&case_path, sid)
-                            .ok()
-                            .flatten()
-                            .map(|se| se.logical_path)
-                    });
-                    (synth, src_id, src_path)
-                }
-                None => (false, None, None),
-            };
-            Ok(json!({
-                "detail": detail,
-                "is_synthetic_record": is_synthetic,
-                "source_entry_id": source_entry_id,
-                "source_logical_path": source_logical_path,
-            }))
+            ensure_byte_request_generation(&case_path, Some(expected_generation))?;
+            let mut response = serde_json::to_value(source)?;
+            response["detail"] = serde_json::to_value(detail)?;
+            response["is_synthetic_record"] = json!(is_synthetic_entry(&entry));
+            Ok(response)
         }
         BackendResponse::Error { message, .. } => bail!("{message}"),
         _ => bail!("unexpected backend response for artifact detail"),
@@ -1464,9 +1479,7 @@ pub(crate) fn api_wb_timeline_export_csv(
     )?;
     register_approved_export(config, &destination);
     register_approved_export(config, &manifest);
-    let csv_sha256 = fs::read(&destination)
-        .map(|b| sha256_hex(&b))
-        .unwrap_or_default();
+    let csv_sha256 = sha256_file_hex(&destination)?;
     Ok(json!({
         "destination": exported.destination,
         "manifest_path": manifest,
@@ -1509,9 +1522,7 @@ pub(crate) fn api_wb_reports_export(
     let exported_path =
         NativeReportService::export_report(&case_path, &destination, req.examiner.as_deref())?;
     register_approved_export(config, &exported_path);
-    let sha = fs::read(&exported_path)
-        .map(|b| sha256_hex(&b))
-        .unwrap_or_default();
+    let sha = sha256_file_hex(&exported_path)?;
     Ok(json!({
         "destination": exported_path,
         "sha256": sha,
@@ -1730,54 +1741,52 @@ fn is_synthetic_entry(entry: &kdft_case::FilesystemEntry) -> bool {
             .unwrap_or(false)
 }
 
-fn resolve_verified_source_id(case_path: &Path, metadata: &Value) -> Option<i64> {
-    let candidate = [
-        "source_entry_id",
-        "derived_from_entry_id",
-        "windows_artifact_source_entry_id",
-        "windows_registry_source_entry_id",
-        "archive_derived_from_entry_id",
-        "linux_cloud_source_entry_id",
-        "evtx_source_entry_id",
-        "registry_source_entry_id",
-        "browser_source_entry_id",
-        "parent_entry_id",
-    ]
-    .iter()
-    .find_map(|key| metadata.get(*key).and_then(|v| v.as_i64()))?;
-    let conn = open_existing_case_read_only(case_path, 2_000).ok()?;
-    let exists: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM filesystem_entries WHERE id = ?1 AND entry_kind != 'record' AND logical_path NOT LIKE '/Parsed Artifacts/%' AND logical_path NOT LIKE '/Windows Artifacts/%'",
-            [candidate],
-            |r| r.get(0),
-        )
-        .ok();
-    exists
+fn ensure_byte_request_generation(case_path: &Path, expected: Option<i64>) -> Result<()> {
+    if expected
+        .is_some_and(|generation| case_mutation_generation(case_path).ok() != Some(generation))
+    {
+        bail!("Artifact selection is stale; refresh the case before opening source bytes");
+    }
+    Ok(())
 }
 
-fn probe_synthetic_record(case_path: &Path, entry_id: i64) -> Result<Option<Value>> {
-    let Some(entry) = filesystem_entry_by_id(case_path, entry_id)? else {
+fn prepare_workbench_byte_request(
+    case_path: &Path,
+    req: &mut WorkbenchBytesRequest,
+) -> Result<Option<Value>> {
+    let Some(entry_id) = req.entry_id else {
+        if req.source_record_entry_id.is_some() {
+            bail!("A parsed source reference requires an indexed source entry");
+        }
+        ensure_byte_request_generation(case_path, req.expected_generation)?;
         return Ok(None);
     };
+    let selected_id = req.source_record_entry_id.unwrap_or(entry_id);
+    let source = resolve_artifact_source_reference(
+        case_path,
+        selected_id,
+        req.evidence_id,
+        req.expected_generation,
+    )?;
+    req.expected_generation = Some(source.case_generation);
+    if req.source_record_entry_id.is_some() {
+        if req.raw_media || source.source_entry_id != Some(entry_id) {
+            bail!("Parsed source reference is unverified or no longer targets this evidence file; refresh the artifact selection");
+        }
+        req.logical_path = source.source_logical_path;
+        req.volume_index = source.source_volume_index.unwrap_or(0);
+        return Ok(None);
+    }
+    let entry = filesystem_entry_by_id(case_path, entry_id)?
+        .context("selected artifact is unavailable; refresh the case")?;
     if !is_synthetic_entry(&entry) {
         return Ok(None);
     }
-    let source_entry_id = resolve_verified_source_id(case_path, &entry.metadata_json);
-    let source_logical_path = source_entry_id.and_then(|sid| {
-        filesystem_entry_by_id(case_path, sid)
-            .ok()
-            .flatten()
-            .map(|se| se.logical_path)
-    });
-    Ok(Some(json!({
-        "byte_stream_available": false,
-        "is_synthetic_record": true,
-        "entry_id": entry_id,
-        "message": "Parsed record has no independent byte stream. Open the verified source file or source entry.",
-        "source_entry_id": source_entry_id,
-        "source_logical_path": source_logical_path,
-    })))
+    let mut response = serde_json::to_value(source)?;
+    response["byte_stream_available"] = json!(false);
+    response["is_synthetic_record"] = json!(true);
+    response["message"] = json!("Parsed record has no independent byte stream. Open its verified original logical source file; record coordinates are never media/container coordinates.");
+    Ok(Some(response))
 }
 
 fn load_page_metadata_map(case_path: &Path, rows: &[ArtifactRow]) -> Result<HashMap<i64, Value>> {
@@ -1815,7 +1824,36 @@ fn meta_str(meta: Option<&Value>, keys: &[&str]) -> Option<String> {
     None
 }
 
-fn enrich_artifact_row(row: ArtifactRow, meta: Option<&Value>) -> EnrichedArtifactRow {
+fn enrich_artifact_row(mut row: ArtifactRow, meta: Option<&Value>) -> EnrichedArtifactRow {
+    // Canonical System fields always win, including an explicit null. Legacy
+    // aliases are display compatibility only when the canonical key is absent;
+    // they never fabricate record coordinates or modify persisted metadata.
+    let legacy = |canonical: &str, aliases: &[&str]| -> Option<String> {
+        if meta.is_some_and(|metadata| metadata.get(canonical).is_none()) {
+            meta_str(meta, aliases)
+        } else {
+            None
+        }
+    };
+    row.evtx_record_id = row
+        .evtx_record_id
+        .or_else(|| legacy("evtx_record_id", &["record_id", "event_record_id"]));
+    row.evtx_provider = row
+        .evtx_provider
+        .or_else(|| legacy("evtx_provider", &["evtx_provider_name", "provider"]));
+    row.evtx_computer = row
+        .evtx_computer
+        .or_else(|| legacy("evtx_computer", &["evtx_computer_name", "computer"]));
+    row.evtx_channel = row
+        .evtx_channel
+        .or_else(|| legacy("evtx_channel", &["channel"]));
+    row.evtx_event_id = row
+        .evtx_event_id
+        .or_else(|| legacy("evtx_event_id", &["event_id"]));
+    row.evtx_level = row.evtx_level.or_else(|| legacy("evtx_level", &["level"]));
+    row.evtx_user = row
+        .evtx_user
+        .or_else(|| legacy("evtx_user", &["user", "user_sid"]));
     let is_synthetic = row.entry_kind == "record"
         || row.logical_path.starts_with("/Parsed Artifacts/")
         || row.logical_path.starts_with("/Windows Artifacts/")
@@ -1869,7 +1907,6 @@ fn enrich_artifact_row(row: ArtifactRow, meta: Option<&Value>) -> EnrichedArtifa
 
     EnrichedArtifactRow {
         is_synthetic_record: is_synthetic,
-        evtx_record_id: meta_str(meta, &["evtx_record_id", "record_id", "event_record_id"]),
         evtx_task: meta_str(meta, &["evtx_task", "task"]),
         evtx_opcode: meta_str(meta, &["evtx_opcode", "opcode"]),
         evtx_keywords: meta_str(meta, &["evtx_keywords", "keywords"]),
@@ -2082,9 +2119,7 @@ fn write_companion_manifest(
     filters: Value,
 ) -> Result<PathBuf> {
     let manifest_path = PathBuf::from(format!("{}.manifest.json", csv_path.display()));
-    let csv_sha256 = fs::read(csv_path)
-        .map(|b| sha256_hex(&b))
-        .unwrap_or_default();
+    let csv_sha256 = sha256_file_hex(csv_path)?;
     let payload = json!({
         "schema": "kdft.ui.export-manifest.v1",
         "exported_at_utc": Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),

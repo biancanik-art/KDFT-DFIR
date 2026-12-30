@@ -294,6 +294,9 @@
   async function loadCaseSummary(casePath, silent = false) {
     const summary = await apiGet("/api/workbench/case/summary", { case_path: casePath });
     const prevGen = S.caseGeneration;
+    if (S.casePath !== casePath || prevGen !== summary.case_generation) {
+      invalidateInspectorSelections();
+    }
     S.casePath = casePath;
     S.caseSummary = summary;
     S.caseGeneration = summary.case_generation;
@@ -770,6 +773,7 @@
         const st = await apiGet("/api/workbench/process/status", { job_token: S.activeJobToken });
         renderLiveJobStatus(st);
         if (st.case_generation !== null && st.case_generation !== S.caseGeneration) {
+          invalidateInspectorSelections();
           S.caseGeneration = st.case_generation;
           S.artifacts.tree = null;
           S.timeline.facetsLoadedGen = null;
@@ -1454,17 +1458,55 @@
   });
 
   // ---- Shared 4-Tab Forensic Lower Pane ----
-  function inspectTarget(target, initialOffset = 0) {
+  const EVTX_FILE_OFFSET_BASIS = "byte offset within original logical EVTX file; not filesystem/media/container offset";
+
+  function invalidateInspectorSelections() {
+    for (const insp of Object.values(S.inspectors)) {
+      insp.reqSeq++;
+      insp.target = null;
+      insp.bytesResp = insp.textResp = insp.stringsResp = insp.detailResp = null;
+      insp.selStart = insp.selEnd = null;
+      insp.sourceDisclosure = "";
+    }
+    renderLowerPane();
+  }
+
+  function verifiedSourceWindow(reference, pageLength = 512) {
+    const offset = reference.evtx_record_file_offset;
+    const length = reference.evtx_record_length;
+    const exact = reference.evtx_record_offset_exact === true
+      && reference.evtx_record_offset_basis === EVTX_FILE_OFFSET_BASIS
+      && Number.isSafeInteger(offset) && offset >= 0
+      && Number.isSafeInteger(length) && length >= 28
+      && Number.isSafeInteger(offset + length);
+    if (!exact) return {
+      offset: 0, selectionLength: 0,
+      disclosure: reference.source_diagnostic || "Verified record range unavailable; source file-level fallback at offset 0 is not the selected event location."
+    };
+    return {
+      offset, selectionLength: Math.min(length, pageLength, 512),
+      disclosure: `Selected EVTX record: original logical-file offset ${fmtHex(offset)}, ${length} bytes (bounded page highlight). Not a filesystem/media/container coordinate.`
+    };
+  }
+
+  function inspectorRequestIsCurrent(insp, seq, target, casePath, generation) {
+    return seq === insp.reqSeq && insp.target === target
+      && S.casePath === casePath && S.caseGeneration === generation;
+  }
+
+  function inspectTarget(target, initialOffset = 0, window = null) {
     const insp = currentInspector();
     if (!insp) return;
-    insp.target = target;
+    ++insp.reqSeq; // Invalidate even when the next tab already has cached data.
+    insp.target = { ...target, caseGeneration: target.caseGeneration ?? S.caseGeneration };
     insp.offset = Math.max(0, Number(initialOffset || 0));
     insp.bytesResp = null;
     insp.textResp = null;
     insp.stringsResp = null;
     insp.detailResp = null;
-    insp.selStart = null;
-    insp.selEnd = null;
+    insp.selStart = window && window.selectionLength > 0 ? insp.offset : null;
+    insp.selEnd = insp.selStart == null ? null : insp.offset + window.selectionLength - 1;
+    insp.sourceDisclosure = window ? window.disclosure : "";
     if (S.lowerCollapsed) {
       S.lowerCollapsed = false;
       $("lowerPane").classList.remove("collapsed");
@@ -1478,10 +1520,15 @@
     if (!insp || !insp.target || !S.casePath) return;
     const seq = ++insp.reqSeq;
     const t = insp.target;
+    const casePath = S.casePath;
+    const generation = t.caseGeneration;
+    const isCurrent = () => inspectorRequestIsCurrent(insp, seq, t, casePath, generation);
     const payload = {
-      case_path: S.casePath,
+      case_path: casePath,
       evidence_id: t.evidenceId,
       entry_id: t.entryId,
+      source_record_entry_id: t.sourceRecordEntryId || null,
+      expected_generation: generation,
       volume_index: t.volumeIndex || 0,
       logical_path: t.logicalPath,
       raw_media: !!t.rawMedia,
@@ -1491,52 +1538,71 @@
     try {
       if (insp.tab === "hex" && !insp.bytesResp) {
         const res = await apiPost("/api/workbench/bytes/read", payload);
-        if (seq !== insp.reqSeq) return;
+        if (!isCurrent()) return;
         insp.bytesResp = res;
+        if (insp.selStart != null && res.byte_stream_available !== false) {
+          const end = Number(res.returned_offset) + (res.bytes || []).length - 1;
+          if (end < insp.selStart) insp.selStart = insp.selEnd = null;
+          else insp.selEnd = Math.min(insp.selEnd, end);
+        }
       } else if (insp.tab === "text" && !insp.textResp) {
         const res = await apiPost("/api/workbench/bytes/text-preview", payload);
-        if (seq !== insp.reqSeq) return;
+        if (!isCurrent()) return;
         insp.textResp = res;
       } else if (insp.tab === "strings" && !insp.stringsResp) {
         const res = await apiPost("/api/workbench/bytes/strings", payload);
-        if (seq !== insp.reqSeq) return;
+        if (!isCurrent()) return;
         insp.stringsResp = res;
       } else if (insp.tab === "properties" && !insp.detailResp && t.entryId) {
         const res = await apiGet("/api/workbench/entry/detail", {
-          case_path: S.casePath,
-          entry_id: t.entryId
+          case_path: casePath,
+          entry_id: t.entryId,
+          evidence_id: t.evidenceId,
+          expected_generation: generation
         });
-        if (seq !== insp.reqSeq) return;
+        if (!isCurrent()) return;
         insp.detailResp = res;
       }
-      renderLowerPane();
+      if (currentInspector() === insp) renderLowerPane();
     } catch (e) {
-      if (seq !== insp.reqSeq) return;
+      if (!isCurrent() || currentInspector() !== insp) return;
       $("lowerPaneBody").innerHTML = `<div class="disclosure warn">${esc(e.message)}</div>`;
     }
   }
 
   function renderSyntheticDisclosure(resp, insp) {
-    const srcBtn = resp.source_entry_id
+    const selectedTarget = insp.target;
+    const selectedGeneration = S.caseGeneration;
+    const selectedCase = S.casePath;
+    const window = verifiedSourceWindow(resp, insp.length);
+    const hasSafeSourceId = Number.isSafeInteger(resp.source_entry_id) && resp.source_entry_id > 0
+      && Number.isSafeInteger(resp.entry_id) && resp.entry_id > 0;
+    const srcBtn = hasSafeSourceId
       ? `<button class="secondary sm" id="btnOpenVerifiedSource" type="button">Open Verified Source (#${resp.source_entry_id})</button>`
       : "";
     $("lowerPaneBody").innerHTML = `
       <div class="disclosure info">
         <strong>Synthetic Parsed Record:</strong> ${esc(resp.message)}
         ${resp.source_logical_path ? `<div class="mono tiny muted" style="margin-top:4px;">Verified source: ${esc(resp.source_logical_path)}</div>` : ""}
+        <div class="tiny muted">${esc(window.disclosure)}</div>
         <div style="margin-top:8px;">${srcBtn}</div>
       </div>`;
     const btn = $("btnOpenVerifiedSource");
-    if (btn && resp.source_entry_id) {
+    if (btn && hasSafeSourceId) {
       btn.addEventListener("click", () => {
+        if (insp.target !== selectedTarget || S.casePath !== selectedCase || S.caseGeneration !== selectedGeneration) {
+          return setNotice("Artifact selection is stale; refresh before opening source bytes.", "warn");
+        }
         inspectTarget({
-          evidenceId: insp.target.evidenceId,
+          evidenceId: resp.evidence_id,
           entryId: resp.source_entry_id,
-          volumeIndex: insp.target.volumeIndex || 0,
+          sourceRecordEntryId: resp.entry_id,
+          caseGeneration: resp.case_generation,
+          volumeIndex: resp.source_volume_index || 0,
           logicalPath: resp.source_logical_path || "",
           displayName: resp.source_logical_path || `Entry #${resp.source_entry_id}`,
           rawMedia: false
-        }, 0);
+        }, window.offset, window);
       });
     }
   }
@@ -1662,6 +1728,7 @@
       : `Logical offset ${fmtHex(baseOff)} | ${bytes.length} B of ${fmtBytes(r.total_logical_size)}`;
 
     body.innerHTML = `
+      ${insp.sourceDisclosure ? `<div class="tiny muted">${esc(insp.sourceDisclosure)}</div>` : ""}
       <div class="hex-toolbar">
         <span id="hexSelSummary" class="mono tiny">${esc(selSummary)}</span>
         <input id="inpHexJump" class="mono" style="width:120px" placeholder="0x0 or dec">
@@ -1734,11 +1801,13 @@
     $("btnHexPrev").addEventListener("click", () => {
       insp.offset = Math.max(0, baseOff - insp.length);
       insp.bytesResp = null;
+      insp.selStart = insp.selEnd = null;
       ensureInspectorTabLoaded(insp);
     });
     $("btnHexNext").addEventListener("click", () => {
       insp.offset = baseOff + insp.length;
       insp.bytesResp = null;
+      insp.selStart = insp.selEnd = null;
       ensureInspectorTabLoaded(insp);
     });
     $("btnCopyHex").addEventListener("click", () => {

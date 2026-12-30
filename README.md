@@ -69,6 +69,36 @@ xattr -d com.apple.quarantine kdft-ui kdft
 Reprocessing is transactional: previously committed results are preserved if a later run is
 cancelled or fails. Diagnostic messages are written to the case log directory for review.
 
+### Native EVTX from the CLI
+
+Query an already processed case without migrations, evidence parsing, or case writes:
+
+~~~powershell
+kdft evtx list --case case.kdft.sqlite --evidence-id 1 --limit 100 --json
+kdft evtx export --case case.kdft.sqlite --evidence-id 1 --output native-events.csv
+~~~
+
+`list` returns one bounded page (1–1,000 rows, default 100). Pass its JSON `next_cursor`
+back through `--cursor` with the same case, evidence scope, and filters to continue.
+Restart from the first page if processing changes the case generation. Both commands
+accept `--name` (contains over display name/logical path; ASCII case-insensitive,
+non-ASCII case-sensitive), `--from-utc`, and `--to-utc`
+(inclusive RFC3339 timestamps with `Z` or a timezone offset). Omit `--evidence-id` to
+include all evidence in the case. `--format jsonl` emits one compact page/report object.
+
+Only canonical native events are included—not unmatched adapter observations. Listing
+shows System fields, record IDs, and verified original-logical-file record offsets;
+unproven coordinates remain null, never fabricated as zero. Persisted results do not
+prove source-log or processing completeness.
+
+CSV uses the unchanged 34-column `kdft.evtx.normalized.v1` schema and a
+`<filename>.manifest.json` provenance sidecar; neither existing file is overwritten.
+Use a new filename for each export. `--include-raw-rendered-json` explicitly includes
+complete native JSON (potentially large/sensitive). Verified coordinates are shown by
+`list`, not added silently to the v1 CSV. The processing command's existing
+`--export-csv-dir` remains the collected-triage bundle route; use `evtx export` for an
+explicit normalized EVTX dataset. See `kdft evtx list --help` and `kdft evtx export --help`.
+
 ## Build from source
 
 Install the current stable Rust toolchain from [rustup.rs](https://rustup.rs/), then:
@@ -88,12 +118,19 @@ Use `kdft-ui --help` or `kdft --help` for the current options and commands.
 
 ## Development checks
 
+CLI, local web workbench, and their shared engine (Windows, Linux, and macOS):
+
 ~~~bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --all-targets --locked
-cargo doc --workspace --no-deps
+cargo clippy -p kdft-case -p kdft-desktop-core -p kdft-cli -p kdft-ui --all-targets --locked -- -D warnings
+cargo test -p kdft-case -p kdft-desktop-core -p kdft-cli -p kdft-ui --all-targets --locked
+node --test crates/kdft-ui/tests/*.test.cjs
 ~~~
+
+The native Desktop package is Windows-only. On Windows, also run the complete workspace
+checks with `cargo clippy --workspace --all-targets --locked -- -D warnings` and
+`cargo test --workspace --all-targets --locked`. Client validation runs native tests on
+Windows x64, Linux x64, macOS Apple Silicon, and macOS Intel.
 
 Production crates forbid unsafe Rust. The release workflow repeats formatting, linting,
 tests, and dependency auditing before it builds platform packages and publishes checksums.

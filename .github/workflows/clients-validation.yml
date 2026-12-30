@@ -1,0 +1,121 @@
+name: Validate CLI and web workbench
+
+# Validation only: no tag trigger, packaging, uploads, signing or publication.
+# The published Windows Desktop and its isolated release workflow are untouched.
+on:
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "crates/**"
+      - ".github/workflows/clients-validation.yml"
+      - ".github/scripts/test_clients_validation_workflow.py"
+  push:
+    branches: ["**"]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "crates/**"
+      - ".github/workflows/clients-validation.yml"
+      - ".github/scripts/test_clients_validation_workflow.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clients-validation-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_BUILD_JOBS: "2"
+  RUST_TEST_THREADS: "2"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  workflow-contract:
+    name: Check client workflow isolation
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Test validation workflow contract
+        run: python3 -B -m unittest discover -s .github/scripts -p test_clients_validation_workflow.py -v
+
+  clients:
+    name: CLI/UI - ${{ matrix.platform }}
+    needs: workflow-contract
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # Native runners execute every architecture's tests. In particular,
+        # Intel macOS is not merely cross-compiled on an Apple Silicon runner.
+        include:
+          - platform: Windows x64
+            os: windows-2022
+            target: x86_64-pc-windows-msvc
+            exe_suffix: ".exe"
+          - platform: Linux x64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            exe_suffix: ""
+          - platform: macOS Apple Silicon
+            os: macos-15
+            target: aarch64-apple-darwin
+            exe_suffix: ""
+          - platform: macOS Intel
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            exe_suffix: ""
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUST_TARGET: ${{ matrix.target }}
+      EXE_SUFFIX: ${{ matrix.exe_suffix }}
+      # Static, trusted package arguments; never the Windows-only Desktop binary.
+      CLIENT_PACKAGES: "-p bitlocker-decrypt -p kdft-case -p kdft-desktop-core -p kdft-ai-broker -p kdft-cli -p kdft-ui"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Prepare pinned Rust toolchain and native target
+        run: |
+          rustup show active-toolchain
+          rustup component add clippy rustfmt
+          rustup target add "$RUST_TARGET"
+          host=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
+          test "$host" = "$RUST_TARGET"
+          node --version
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Check CLI/UI and shared crate targets
+        run: cargo check --locked --all-targets --target "$RUST_TARGET" $CLIENT_PACKAGES
+      - name: Lint CLI/UI and shared crate targets
+        run: cargo clippy --locked --all-targets --target "$RUST_TARGET" $CLIENT_PACKAGES -- -D warnings
+      - name: Enforce panic-free client and shared production code
+        run: >-
+          cargo clippy --locked --no-deps --lib --bins --target "$RUST_TARGET" $CLIENT_PACKAGES --
+          -D warnings -D clippy::panic -D clippy::todo -D clippy::unimplemented
+          -D clippy::unreachable -D clippy::unwrap_used -D clippy::expect_used
+      - name: Test CLI/UI and shared crate targets
+        # Ignored local-corpus/device tests remain opt-in; no client files or
+        # privileged raw devices are supplied to this validation workflow.
+        run: cargo test --locked --all-targets --target "$RUST_TARGET" $CLIENT_PACKAGES
+      - name: Test web-workbench JavaScript
+        run: node --test crates/kdft-ui/tests/*.test.cjs
+      - name: Build release-profile CLI and web workbench only
+        run: cargo build --release --locked --target "$RUST_TARGET" -p kdft-cli -p kdft-ui
+      - name: Smoke-test native client entry points
+        run: |
+          "./target/$RUST_TARGET/release/kdft$EXE_SUFFIX" --help
+          "./target/$RUST_TARGET/release/kdft$EXE_SUFFIX" --version
+          "./target/$RUST_TARGET/release/kdft-ui$EXE_SUFFIX" --help
+          "./target/$RUST_TARGET/release/kdft-ui$EXE_SUFFIX" --version

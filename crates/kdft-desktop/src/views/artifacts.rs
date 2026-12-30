@@ -1046,6 +1046,8 @@ mod tests {
             cache_body_size_bytes: None,
             evtx_timestamp_utc: None,
             evtx_event_id: None,
+            evtx_record_id: None,
+            evtx_parser_status: None,
             evtx_event_title: None,
             evtx_level: None,
             evtx_provider: None,

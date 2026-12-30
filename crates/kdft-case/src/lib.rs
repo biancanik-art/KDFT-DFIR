@@ -18062,10 +18062,10 @@ fn timeline_time_range_sql_clause() -> String {
     // would misorder exact-boundary matches (e.g. "...T00:00:00+00:00"
     // sorts before "...T00:00:00Z" byte-for-byte, even though they're the
     // same instant), silently excluding entries right at a range edge.
-    // strftime('%s') normalizes timezone offsets to UTC seconds. The explicit
-    // six-digit component preserves microseconds; SQLite's datetime()
-    // formatter discards them and used to make every event in the same second
-    // compare as equal.
+    // Normalize only the whole-second component using SQLite, then append
+    // nine fractional digits. Passing the original fraction into strftime
+    // can round .9999999 into the following second; six fractional digits
+    // also merged distinct EVTX timestamps 100 ns apart.
     //
     // json_each parses each row's metadata_json ONCE and walks its top-level
     // keys; the previous per-key `datetime(json_extract(...)) OR ...` chain
@@ -18077,28 +18077,31 @@ fn timeline_time_range_sql_clause() -> String {
         .map(|key| format!("'{key}'"))
         .collect::<Vec<_>>()
         .join(", ");
-    let value_micros = timestamp_micros_sql("json_each.value");
-    let from_micros = timestamp_micros_sql(":from");
-    let to_micros = timestamp_micros_sql(":to");
+    let value_key = timestamp_sort_key_sql("json_each.value");
+    let from_key = timestamp_sort_key_sql(":from");
+    let to_key = timestamp_sort_key_sql(":to");
     format!(
         "EXISTS (SELECT 1 FROM json_each(metadata_json)
                  WHERE json_each.key IN ({key_list})
-                   AND ({value_micros}) BETWEEN ({from_micros}) AND ({to_micros}))"
+                   AND ({value_key}) BETWEEN ({from_key}) AND ({to_key}))"
     )
 }
 
-fn timestamp_micros_sql(value_sql: &str) -> String {
+fn timestamp_sort_key_sql(value_sql: &str) -> String {
     let dot = format!("instr({value_sql}, '.')");
-    let fraction = (1..=6)
+    let tail = format!("substr({value_sql}, {dot} + 1)");
+    let digit_count = format!("length({tail}) - length(ltrim({tail}, '0123456789'))");
+    let whole_second = format!(
+        "CASE WHEN {dot} > 0 THEN substr({value_sql}, 1, {dot} - 1) || substr({tail}, ({digit_count}) + 1) ELSE {value_sql} END"
+    );
+    let fraction = (1..=9)
         .map(|position| {
             let digit = format!("substr({value_sql}, {dot} + {position}, 1)");
-            format!("CASE WHEN {dot} > 0 AND {digit} GLOB '[0-9]' THEN {digit} ELSE '0' END")
+            format!("CASE WHEN {dot} > 0 AND {position} <= ({digit_count}) AND {digit} GLOB '[0-9]' THEN {digit} ELSE '0' END")
         })
         .collect::<Vec<_>>()
         .join(" || ");
-    format!(
-        "(CAST(strftime('%s', {value_sql}) AS INTEGER) * 1000000 + CAST(({fraction}) AS INTEGER))"
-    )
+    format!("(strftime('%Y-%m-%dT%H:%M:%S', ({whole_second})) || '.' || ({fraction}))")
 }
 
 /// Like `list_filesystem_entries_limited`, but for the Timeline view: when
@@ -21534,6 +21537,14 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Hash a completed local file with a fixed-size streaming buffer. Export
+/// responses must not load a multi-gigabyte CSV/report into memory for a digest.
+pub fn sha256_file_hex(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("opening completed file for SHA-256: {}", path.display()))?;
+    sha256_reader(&mut file, "completed local file").map(|(hash, _)| hash)
+}
+
 pub fn filesystem_entry_count(case_path: &Path) -> Result<i64> {
     let conn = open_existing_case_read_only(case_path, 2_000)?;
     conn.query_row("SELECT COUNT(*) FROM filesystem_entries", [], |row| {
@@ -22021,7 +22032,7 @@ pub fn list_entries_by_category_filtered(
         .to_utc
         .as_deref()
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or("9999-12-31T23:59:59.999Z");
+        .unwrap_or("9999-12-31T23:59:59.999999999Z");
     let after_path = after.map(|cursor| cursor.logical_path.as_str());
     let after_id = after.map(|cursor| cursor.id);
 
@@ -68365,6 +68376,85 @@ mod tests {
             6
         );
         cleanup_case_path(&case_path);
+        Ok(())
+    }
+
+    #[test]
+    fn timestamp_sql_keys_preserve_100ns_offsets_and_second_edges() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        let key = timestamp_sort_key_sql("?1");
+        let normalize = |value: &str| -> Result<Option<String>> {
+            Ok(conn.query_row(&format!("SELECT {key}"), [value], |row| row.get(0))?)
+        };
+        assert_eq!(
+            normalize("2026-01-02T03:04:05.9999999Z")?.as_deref(),
+            Some("2026-01-02T03:04:05.999999900")
+        );
+        assert_eq!(
+            normalize("2026-01-02T05:04:05.1234567+02:00")?,
+            normalize("2026-01-02T03:04:05.123456700Z")?
+        );
+        assert_eq!(
+            normalize("2026-01-02T05:04:05.123+02:00")?,
+            normalize("2026-01-02T03:04:05.123000000Z")?
+        );
+        assert_eq!(
+            normalize("2026-01-02T15:04:05.1234567+12:00")?,
+            normalize("2026-01-02T03:04:05.123456700Z")?
+        );
+        assert!(
+            normalize("2026-01-02T03:04:05.1234567Z")? < normalize("2026-01-02T03:04:05.1234568Z")?
+        );
+        assert_eq!(
+            normalize("1601-01-01T00:00:00.0000001Z")?.as_deref(),
+            Some("1601-01-01T00:00:00.000000100")
+        );
+        assert_eq!(
+            normalize("9999-12-31T23:59:59.9999999Z")?.as_deref(),
+            Some("9999-12-31T23:59:59.999999900")
+        );
+        assert_eq!(normalize("not a timestamp")?, None);
+
+        conn.execute_batch("CREATE TABLE events(metadata_json TEXT)")?;
+        for timestamp in [
+            "2026-01-02T03:04:05.1234567Z",
+            "2026-01-02T03:04:05.1234568Z",
+            "2026-01-02T03:04:05.9999999Z",
+            "2026-01-02T03:04:06Z",
+        ] {
+            conn.execute(
+                "INSERT INTO events VALUES (?1)",
+                [serde_json::json!({"evtx_logged_utc": timestamp}).to_string()],
+            )?;
+        }
+        let sql = format!(
+            "SELECT count(*) FROM events WHERE {}",
+            timeline_time_range_sql_clause()
+        );
+        for bound in [
+            "2026-01-02T03:04:05.1234567Z",
+            "2026-01-02T05:04:05.9999999+02:00",
+        ] {
+            let count: i64 =
+                conn.query_row(&sql, named_params! {":from":bound, ":to":bound}, |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(count, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn completed_file_sha256_is_streamed_and_missing_file_is_an_error() -> Result<()> {
+        let root = unique_temp_dir("streaming-export-digest");
+        fs::create_dir_all(&root)?;
+        let path = root.join("synthetic.csv");
+        fs::write(&path, b"synthetic exported CSV\r\n")?;
+        assert_eq!(
+            sha256_file_hex(&path)?,
+            sha256_hex(b"synthetic exported CSV\r\n")
+        );
+        assert!(sha256_file_hex(&root.join("missing.csv")).is_err());
         Ok(())
     }
 

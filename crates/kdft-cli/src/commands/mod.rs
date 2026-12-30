@@ -3,6 +3,7 @@
 pub mod bookmarks;
 pub mod case;
 pub mod evidence;
+pub mod evtx;
 pub mod misc;
 pub mod reports;
 pub mod search;
@@ -16,6 +17,7 @@ pub fn dispatch(cli: Cli) -> Result<CliExitCode> {
     match cli.command {
         Command::Case { command } => case::run(&global, command),
         Command::Evidence { command } => evidence::run(&global, command),
+        Command::Evtx { command } => evtx::run(&global, command),
         Command::Bookmark { command } => bookmarks::run(&global, command),
         Command::Options { command } => misc::run_options(&global, command),
         Command::Resources { command } => misc::run_resources(&global, command),

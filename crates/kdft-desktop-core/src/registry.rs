@@ -10,7 +10,7 @@
 
 use anyhow::{bail, Context, Result};
 use chrono::{SecondsFormat, Utc};
-use kdft_case::{active_case_id, open_existing_case, AtomicOutput};
+use kdft_case::{active_case_id, open_existing_case_read_only, AtomicOutput};
 use rusqlite::TransactionBehavior;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -101,7 +101,7 @@ impl NativeRegistryExportService {
             );
         }
 
-        let mut conn = open_existing_case(case_path).with_context(|| {
+        let mut conn = open_existing_case_read_only(case_path, 2_000).with_context(|| {
             format!(
                 "opening case {} for Windows Registry CSV export",
                 case_path.display()

@@ -1166,10 +1166,9 @@ fn acceptance_14_15_16_17_artifacts_synthetic_guard_hex_text_strings_properties(
             "synthetic record {synth_id} must not return 400 error: {resp}"
         );
         assert_eq!(resp["byte_stream_available"], false);
-        assert_eq!(
-            resp["message"].as_str(),
-            Some("Parsed record has no independent byte stream. Open the verified source file or source entry.")
-        );
+        assert!(resp["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("no independent byte stream")));
         assert_eq!(resp["source_entry_id"], source_file_id);
     }
 
@@ -2320,4 +2319,488 @@ fn generic_csv_limit_never_silently_claims_a_truncated_export_is_complete() {
     assert!(workbench_api::generic_export_limit_would_truncate(
         250_000, 100, 500, false
     ));
+}
+
+#[test]
+fn workbench_evtx_source_ranges_are_generation_and_evidence_scoped_read_only() -> Result<()> {
+    let dir = ScratchDir::new("evtx-source-scope")?;
+    let case_path = make_case(&dir, "evtx-source-scope")?;
+    let source_a = dir.join("a");
+    let source_b = dir.join("b");
+    let mut bytes = vec![0x41; 2048];
+    bytes[128..132].copy_from_slice(b"**\0\0");
+    write_rel(&source_a, "Synthetic.evtx", &bytes)?;
+    write_rel(&source_b, "Other.evtx", b"unrelated synthetic bytes")?;
+    let evidence_a = add_ev(&case_path, EvidenceKind::Folder, source_a)?;
+    let evidence_b = add_ev(&case_path, EvidenceKind::Folder, source_b)?;
+    let (source_id, other_source, record_ids) = {
+        let conn = open_existing_case(&case_path)?;
+        conn.execute(
+            "INSERT INTO filesystem_entries(case_id,evidence_id,logical_path,name,entry_kind,size_bytes,metadata_json)
+             VALUES(1,?1,'Synthetic.evtx','Synthetic.evtx','file',2048,'{}')",
+            [evidence_a],
+        )?;
+        let source_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO filesystem_entries(case_id,evidence_id,logical_path,name,entry_kind,size_bytes,metadata_json)
+             VALUES(1,?1,'Other.evtx','Other.evtx','file',25,'{}')",
+            [evidence_b],
+        )?;
+        let other_source = conn.last_insert_rowid();
+        let base = json!({
+            "artifact_kind":"evtx_event_record", "category_main":"Operating System",
+            "category_sub":"Windows EVTX records", "source_entry_id":source_id,
+            "evtx_record_file_offset":128, "evtx_record_length":640,
+            "evtx_record_offset_exact":true,
+            "evtx_record_offset_basis":"byte offset within original logical EVTX file; not filesystem/media/container offset",
+            "evtx_record_id":42, "evtx_event_id":4624,
+            "evtx_logged_utc":"2026-01-01T00:00:00.600000Z",
+            "evtx_provider":"Synthetic-Provider", "evtx_computer":"SYNTHETIC-HOST",
+            "evtx_channel":"Synthetic", "provider":"wrong-alias", "computer":"wrong-alias"
+        });
+        let variants = [
+            ("valid", None),
+            ("missing", Some(("evtx_record_offset_exact", Value::Null))),
+            ("negative", Some(("evtx_record_file_offset", json!(-1)))),
+            (
+                "overflow",
+                Some(("evtx_record_file_offset", json!(u64::MAX))),
+            ),
+            ("zero-length", Some(("evtx_record_length", json!(0)))),
+            (
+                "outside-file",
+                Some(("evtx_record_file_offset", json!(2048))),
+            ),
+            (
+                "media-basis",
+                Some(("evtx_record_offset_basis", json!("decoded media"))),
+            ),
+            (
+                "cross-evidence",
+                Some(("source_entry_id", json!(other_source))),
+            ),
+            ("missing-source", Some(("source_entry_id", json!(999_999)))),
+        ];
+        let mut ids = Vec::new();
+        for (name, change) in variants {
+            let mut metadata = base.clone();
+            if let Some((key, value)) = change {
+                metadata[key] = value;
+            }
+            conn.execute(
+                "INSERT INTO filesystem_entries(case_id,evidence_id,logical_path,name,entry_kind,metadata_json)
+                 VALUES(1,?1,?2,?3,'record',?4)",
+                params![evidence_a, format!("/Parsed Artifacts/evtx/{name}.record"), name, metadata.to_string()],
+            )?;
+            ids.push(conn.last_insert_rowid());
+        }
+        (source_id, other_source, ids)
+    };
+    let generation = kdft_case::case_mutation_generation(&case_path)?;
+    let before = fs::read(&case_path)?;
+    let server = TestServer::start(None)?;
+    let cp = case_path.to_string_lossy();
+    let (status, resolved) = server.post_json(
+        "/api/workbench/bytes/read",
+        &json!({
+            "case_path":cp, "evidence_id":evidence_a, "entry_id":record_ids[0],
+            "expected_generation":generation, "length":512
+        }),
+    )?;
+    assert_eq!(status, 200, "{resolved}");
+    assert_eq!(resolved["byte_stream_available"], false);
+    assert_eq!(resolved["source_entry_id"], source_id);
+    assert_eq!(resolved["evtx_record_file_offset"], 128);
+    assert_eq!(resolved["evtx_record_length"], 640);
+    assert_eq!(resolved["evtx_record_offset_exact"], true);
+    let read = json!({
+        "case_path":cp, "evidence_id":evidence_a, "entry_id":source_id,
+        "source_record_entry_id":record_ids[0], "expected_generation":generation,
+        "logical_path":"forged-path-is-not-trusted", "offset":128, "length":512
+    });
+    let (status, page) = server.post_json("/api/workbench/bytes/read", &read)?;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["returned_offset"], 128);
+    assert_eq!(page["byte_count"], 512);
+    assert_eq!(page["bytes"][0], 42);
+    assert_eq!(page["bytes"][2], 0);
+    assert!(page["absolute_media_offset"].is_null());
+    assert_eq!(page["namespace"], "Logical File Offset");
+    for endpoint in ["text-preview", "strings"] {
+        let (status, response) =
+            server.post_json(&format!("/api/workbench/bytes/{endpoint}"), &read)?;
+        assert_eq!(status, 200, "{endpoint}: {response}");
+        assert_eq!(response["offset"], 128);
+    }
+    for (index, record_id) in record_ids.iter().enumerate().skip(1) {
+        let (status, response) = server.post_json(
+            "/api/workbench/bytes/read",
+            &json!({
+                "case_path":cp, "evidence_id":evidence_a, "entry_id":record_id,
+                "expected_generation":generation
+            }),
+        )?;
+        assert_eq!(status, 200, "{response}");
+        assert!(response["evtx_record_file_offset"].is_null());
+        assert_eq!(response["evtx_record_offset_exact"], false);
+        if index >= 7 {
+            assert!(response["source_entry_id"].is_null());
+        } else {
+            assert_eq!(response["source_entry_id"], source_id);
+        }
+        assert!(response["source_diagnostic"].is_string());
+    }
+    for invalid in [
+        json!({"entry_id":source_id, "source_record_entry_id":record_ids[7]}),
+        json!({"entry_id":other_source, "source_record_entry_id":record_ids[0]}),
+        json!({"entry_id":record_ids[0], "evidence_id":evidence_b}),
+        json!({"entry_id":source_id, "source_record_entry_id":record_ids[0], "raw_media":true}),
+        json!({"entry_id":source_id, "source_record_entry_id":record_ids[0], "expected_generation":generation+1}),
+    ] {
+        let mut request = read.clone();
+        for (key, value) in invalid.as_object().unwrap() {
+            request[key] = value.clone();
+        }
+        let (status, response) = server.post_json("/api/workbench/bytes/read", &request)?;
+        assert_eq!(
+            status, 400,
+            "unverified source request succeeded: {response}"
+        );
+    }
+    let detail_url = format!("/api/workbench/entry/detail?case_path={}&entry_id={}&evidence_id={evidence_a}&expected_generation={generation}", url_enc(&cp), record_ids[0]);
+    let (status, detail) = server.get_json(&detail_url)?;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["evtx_record_file_offset"], 128);
+    assert!(detail["detail"]["coordinates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|coordinate| {
+            coordinate["name"] == "evtx_record_file_offset"
+                && coordinate["namespace"] == "evtx_logical_file_relative"
+        }));
+    assert_eq!(
+        fs::read(&case_path)?,
+        before,
+        "read-only source routes changed the case"
+    );
+    assert_eq!(fs::read(dir.join("a/Synthetic.evtx"))?, bytes);
+    Ok(())
+}
+
+#[test]
+fn workbench_evtx_system_columns_preserve_canonical_legacy_and_explicit_null_values() -> Result<()>
+{
+    let dir = ScratchDir::new("evtx-system-columns")?;
+    let case_path = make_case(&dir, "evtx-system-columns")?;
+    let folder = dir.join("source");
+    write_rel(&folder, "seed.txt", b"synthetic")?;
+    let evidence_id = add_ev(&case_path, EvidenceKind::Folder, folder)?;
+    {
+        let conn = open_existing_case(&case_path)?;
+        for (name, fields) in [
+            (
+                "canonical",
+                json!({"evtx_record_id":u64::MAX,"evtx_provider":"Canonical-Provider","evtx_computer":"CANONICAL-HOST","provider":"wrong","computer":"wrong"}),
+            ),
+            (
+                "legacy",
+                json!({"event_record_id":19,"evtx_provider_name":"Legacy-Provider","evtx_computer_name":"LEGACY-HOST"}),
+            ),
+            (
+                "null",
+                json!({"evtx_record_id":null,"evtx_provider":null,"evtx_computer":null,"provider":"not-authoritative","computer":"not-authoritative"}),
+            ),
+        ] {
+            let mut metadata = fields;
+            metadata["artifact_kind"] = json!("evtx_event_record");
+            metadata["category_main"] = json!("Operating System");
+            metadata["category_sub"] = json!("Windows EVTX records");
+            conn.execute("INSERT INTO filesystem_entries(case_id,evidence_id,logical_path,name,entry_kind,metadata_json) VALUES(1,?1,?2,?3,'record',?4)",
+                params![evidence_id,format!("/Parsed Artifacts/evtx/{name}.record"),name,metadata.to_string()])?;
+        }
+    }
+    let server = TestServer::start(None)?;
+    let (status, page) = server.post_json(
+        "/api/workbench/artifacts/page",
+        &json!({
+            "case_path":case_path.to_string_lossy(),"evidence_id":evidence_id,
+            "category_main":"Operating System","category_sub":"Windows EVTX records","limit":50
+        }),
+    )?;
+    assert_eq!(status, 200, "{page}");
+    let rows = page["rows"].as_array().unwrap();
+    let canonical = rows
+        .iter()
+        .find(|row| row["display_name"] == "canonical")
+        .unwrap();
+    assert_eq!(canonical["evtx_provider"], "Canonical-Provider");
+    assert_eq!(canonical["evtx_computer"], "CANONICAL-HOST");
+    assert_eq!(canonical["evtx_record_id"], u64::MAX.to_string());
+    let legacy = rows
+        .iter()
+        .find(|row| row["display_name"] == "legacy")
+        .unwrap();
+    assert_eq!(legacy["evtx_provider"], "Legacy-Provider");
+    assert_eq!(legacy["evtx_computer"], "LEGACY-HOST");
+    assert_eq!(legacy["evtx_record_id"], "19");
+    let null = rows
+        .iter()
+        .find(|row| row["display_name"] == "null")
+        .unwrap();
+    assert!(null["evtx_provider"].is_null());
+    assert!(null["evtx_computer"].is_null());
+    assert!(null["evtx_record_id"].is_null());
+    Ok(())
+}
+
+#[test]
+fn workbench_evtx_csv_matches_shared_export_without_mutating_current_or_legacy_cases() -> Result<()>
+{
+    use kdft_desktop_core::artifacts::ArtifactExportFilters;
+    use kdft_desktop_core::evtx::{EvtxCsvExportOptions, NativeEvtxExportService};
+    let dir = ScratchDir::new("evtx-csv-read-only-parity")?;
+    let current = make_case(&dir, "evtx-csv-current")?;
+    let folder = dir.join("source");
+    write_rel(&folder, "seed.txt", b"synthetic")?;
+    let evidence_id = add_ev(&current, EvidenceKind::Folder, folder)?;
+    {
+        let conn = open_existing_case(&current)?;
+        for (index, fraction) in ["100000", "600000", "900000"].into_iter().enumerate() {
+            let metadata = json!({
+                "artifact_kind":"evtx_event_record", "category_main":"Operating System",
+                "category_sub":"Windows EVTX records", "evtx_record_id":index+1,
+                "evtx_event_id":4624, "evtx_provider":"Synthetic-Provider",
+                "evtx_computer":"SYNTHETIC-HOST", "evtx_channel":"Synthetic",
+                "evtx_logged_utc":format!("2026-01-01T00:00:00.{fraction}Z"),
+                "evtx_source_log":"Synthetic.evtx", "evtx_parser_status":"parsed"
+            });
+            conn.execute("INSERT INTO filesystem_entries(case_id,evidence_id,logical_path,name,entry_kind,is_deleted,metadata_json) VALUES(1,?1,?2,?3,'record',0,?4)",
+                params![evidence_id,format!("/Parsed Artifacts/evtx/{index}.record"),format!("synthetic-event-{index}"),metadata.to_string()])?;
+        }
+        conn.execute_batch("PRAGMA journal_mode = DELETE;")?;
+    }
+    let legacy = dir.join("evtx-csv-legacy.kdft.sqlite");
+    fs::copy(&current, &legacy)?;
+    {
+        let conn = Connection::open(&legacy)?;
+        conn.execute_batch("PRAGMA application_id = 0; PRAGMA journal_mode = DELETE;")?;
+    }
+    let server = TestServer::start(None)?;
+    for (label, case_path) in [("current", &current), ("legacy", &legacy)] {
+        let baseline = fs::read(case_path)?;
+        let destination = dir.join(&format!("{label}-ui.csv"));
+        let (status, response) = server.post_json("/api/workbench/artifacts/export-csv", &json!({
+            "case_path":case_path.to_string_lossy(), "evidence_id":evidence_id, "family":"evtx",
+            "category_main":"Operating System", "category_sub":"Windows EVTX records",
+            "name_filter":"synthetic-event", "date_from_utc":"2026-01-01T00:00:00.500000Z",
+            "date_to_utc":"2026-01-01T00:00:00.800000Z", "destination":destination.to_string_lossy()
+        }))?;
+        assert_eq!(status, 200, "{label}: {response}");
+        assert_eq!(response["rows_exported"], 1);
+        let direct = dir.join(&format!("{label}-shared.csv"));
+        let filters = ArtifactExportFilters {
+            category_main: "Operating System".to_string(),
+            category_sub: Some("Windows EVTX records".to_string()),
+            name_filter: Some("synthetic-event".to_string()),
+            date_from_utc: Some("2026-01-01T00:00:00.500000Z".to_string()),
+            date_to_utc: Some("2026-01-01T00:00:00.800000Z".to_string()),
+            ..Default::default()
+        };
+        let exported = NativeEvtxExportService::export_normalized_csv_prepared_filtered(
+            case_path,
+            &direct,
+            &EvtxCsvExportOptions {
+                evidence_id: Some(evidence_id),
+                ..Default::default()
+            },
+            &filters,
+        )?;
+        assert_eq!(exported.rows_exported, 1);
+        assert_eq!(fs::read(&destination)?, fs::read(&direct)?);
+        assert_eq!(
+            fs::read(case_path)?,
+            baseline,
+            "{label}: EVTX export mutated the case"
+        );
+        for extension in ["-wal", "-shm", "-journal", ".joblock"] {
+            assert!(!PathBuf::from(format!("{}{extension}", case_path.display())).exists());
+        }
+        let (status, response) = server.post_json(
+            "/api/workbench/artifacts/export-csv",
+            &json!({
+                "case_path":case_path.to_string_lossy(), "evidence_id":999999, "family":"evtx",
+                "destination":dir.join(&format!("{label}-invalid.csv")).to_string_lossy()
+            }),
+        )?;
+        assert_eq!(
+            status, 400,
+            "invalid evidence was silently exported: {response}"
+        );
+    }
+    Ok(())
+}
+
+/// Normal tests never open examiner cases. Explicit opt-in reads the chosen
+/// result/source files only; CSV/manifest outputs remain in a new scratch dir.
+#[test]
+#[ignore = "requires an authorized local result case via KDFT_ACCEPTANCE_RESULT_CASE"]
+fn local_result_case_evtx_ui_api_matches_native_rows_and_verified_source_ranges() -> Result<()> {
+    let path = PathBuf::from(
+        std::env::var_os("KDFT_ACCEPTANCE_RESULT_CASE")
+            .context("set KDFT_ACCEPTANCE_RESULT_CASE to an authorized result case")?,
+    );
+    let conn = kdft_case::open_existing_case_read_only(&path, 2_000)?;
+    let case_id = kdft_case::active_case_id(&conn)?;
+    let generation = kdft_case::read_case_generation(&conn, Some(case_id))?;
+    let native_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM filesystem_entries WHERE case_id=?1 AND json_valid(metadata_json)=1
+         AND json_extract(metadata_json,'$.artifact_kind')='evtx_event_record'",
+        [case_id],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(native_count > 0, "no canonical native EVTX rows available");
+    let mut metadata_query =
+        conn.prepare("SELECT metadata_json FROM filesystem_entries WHERE case_id=?1 AND id=?2")?;
+    let cp = path.to_string_lossy();
+    let mut cursor = Value::Null;
+    let (mut seen, mut samples) = (0_i64, 0_usize);
+    loop {
+        let mut body =
+            serde_json::to_vec(&json!({"case_path":cp,"category_main":"Operating System",
+            "category_sub":"Windows EVTX records","limit":500,"cursor":cursor}))?;
+        let page = workbench_api::api_wb_artifacts_page(&mut body)?;
+        anyhow::ensure!(
+            page["case_generation"].as_i64() == Some(generation),
+            "case generation changed during acceptance"
+        );
+        anyhow::ensure!(
+            page["total_in_category"].as_i64() == Some(native_count),
+            "UI aggregate count differs from canonical SQL count"
+        );
+        let rows = page["rows"].as_array().context("missing UI rows array")?;
+        for row in rows {
+            let id = row["id"].as_i64().context("missing entry identity")?;
+            let raw: String = metadata_query.query_row(params![case_id, id], |row| row.get(0))?;
+            let metadata: Value = serde_json::from_str(&raw)?;
+            anyhow::ensure!(
+                metadata["artifact_kind"] == "evtx_event_record",
+                "UI dataset contains a non-native observation"
+            );
+            for (projected, persisted) in [
+                ("evtx_timestamp_utc", "evtx_logged_utc"),
+                ("evtx_record_id", "evtx_record_id"),
+                ("evtx_event_id", "evtx_event_id"),
+                ("evtx_provider", "evtx_provider"),
+                ("evtx_channel", "evtx_channel"),
+                ("evtx_computer", "evtx_computer"),
+            ] {
+                let expected = match metadata.get(persisted) {
+                    Some(Value::String(value)) => json!(value),
+                    Some(Value::Number(value)) => json!(value.to_string()),
+                    _ => Value::Null,
+                };
+                anyhow::ensure!(
+                    row.get(projected).unwrap_or(&Value::Null) == &expected,
+                    "UI System column differs from persisted canonical metadata"
+                );
+            }
+            if samples < 3 && row["evtx_record_file_offset"].is_u64() {
+                let source_id = row["source_entry_id"]
+                    .as_i64()
+                    .context("verified range has no source entry")?;
+                let offset = row["evtx_record_file_offset"]
+                    .as_u64()
+                    .context("missing verified offset")?;
+                let length = row["evtx_record_length"]
+                    .as_u64()
+                    .context("missing verified length")?;
+                let evidence_id = row["evidence_id"]
+                    .as_i64()
+                    .context("missing evidence identity")?;
+                let mut probe =
+                    serde_json::to_vec(&json!({"case_path":cp,"evidence_id":evidence_id,
+                    "entry_id":id,"expected_generation":generation}))?;
+                let reference = workbench_api::api_wb_bytes_read(&mut probe)?;
+                anyhow::ensure!(
+                    reference["evtx_record_offset_exact"] == true
+                        && reference["evtx_record_file_offset"].as_u64() == Some(offset)
+                        && reference["evtx_record_length"].as_u64() == Some(length),
+                    "source-reference API range differs from UI row"
+                );
+                let mut request = serde_json::to_vec(
+                    &json!({"case_path":cp,"evidence_id":evidence_id,"entry_id":source_id,
+                    "source_record_entry_id":id,"expected_generation":generation,"offset":offset,"length":28}),
+                )?;
+                let response = workbench_api::api_wb_bytes_read(&mut request)?;
+                let bytes: Vec<u8> = response["bytes"]
+                    .as_array()
+                    .context("source API returned no byte window")?
+                    .iter()
+                    .map(|value| {
+                        value
+                            .as_u64()
+                            .and_then(|byte| u8::try_from(byte).ok())
+                            .context("invalid source byte")
+                    })
+                    .collect::<Result<_>>()?;
+                anyhow::ensure!(
+                    bytes.len() == 28 && bytes.get(..4) == Some(b"**\0\0"),
+                    "record offset does not point to EVTX magic"
+                );
+                let size = u64::from(u32::from_le_bytes(bytes[4..8].try_into()?));
+                let record_id = u64::from_le_bytes(bytes[8..16].try_into()?);
+                let expected_id = metadata["evtx_record_id"].as_u64().or_else(|| {
+                    metadata["evtx_record_id"]
+                        .as_str()
+                        .and_then(|value| value.parse().ok())
+                });
+                anyhow::ensure!(
+                    size == length && Some(record_id) == expected_id,
+                    "source header identity/size does not match the native event"
+                );
+                samples += 1;
+            }
+            seen += 1;
+        }
+        let next = page["next_cursor"].clone();
+        if next.is_null() {
+            break;
+        }
+        anyhow::ensure!(
+            next != cursor && !rows.is_empty(),
+            "UI pagination did not advance"
+        );
+        cursor = next;
+    }
+    anyhow::ensure!(
+        seen == native_count,
+        "UI pagination omitted or duplicated native EVTX rows"
+    );
+    anyhow::ensure!(
+        samples > 0,
+        "no verified source ranges available for acceptance sampling"
+    );
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let output = std::env::temp_dir().join(format!(
+        "kdft-ui-local-case-acceptance-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir(&output)?;
+    let config = ServerConfig::new(None)?;
+    let mut body = serde_json::to_vec(
+        &json!({"case_path":cp,"family":"evtx","category_main":"Operating System",
+        "category_sub":"Windows EVTX records","destination":output.join("native-evtx.csv").to_string_lossy()}),
+    )?;
+    let export = workbench_api::api_wb_artifacts_export_csv(&mut body, &config)?;
+    anyhow::ensure!(
+        export["rows_exported"].as_i64() == Some(native_count),
+        "UI CSV count differs from canonical SQL count"
+    );
+    anyhow::ensure!(
+        kdft_case::case_mutation_generation(&path)? == generation,
+        "case generation changed during acceptance"
+    );
+    eprintln!("EVTX local acceptance: {seen} canonical rows; {samples} verified ranges; retained CSV/manifest: {}",output.display());
+    Ok(())
 }

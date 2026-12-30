@@ -66,8 +66,8 @@ pub(crate) struct CompiledArtifactExportFilters<'a> {
     name_normalized: String,
     extension: String,
     entry_type: String,
-    from_micros: Option<i64>,
-    to_micros: Option<i64>,
+    from_nanos: Option<i128>,
+    to_nanos: Option<i128>,
 }
 
 impl<'a> CompiledArtifactExportFilters<'a> {
@@ -77,34 +77,31 @@ impl<'a> CompiledArtifactExportFilters<'a> {
             .as_deref()
             .map(str::trim)
             .unwrap_or("")
-            .to_lowercase();
+            .to_ascii_lowercase();
         let extension = filters
             .extension_filter
             .as_deref()
             .map(str::trim)
             .unwrap_or("")
             .trim_start_matches('.')
-            .to_lowercase();
+            .to_ascii_lowercase();
         let entry_type = filters
             .entry_type_filter
             .as_deref()
             .map(str::trim)
             .unwrap_or("")
-            .to_lowercase();
-        let parse_bound = |label: &str, value: Option<&str>| -> Result<Option<i64>> {
+            .to_ascii_lowercase();
+        let parse_bound = |label: &str, value: Option<&str>| -> Result<Option<i128>> {
             let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
                 return Ok(None);
             };
-            forensic_timestamp_micros(value).map(Some).ok_or_else(|| {
+            forensic_timestamp_nanos(value).map(Some).ok_or_else(|| {
                 anyhow::anyhow!("invalid {label} timestamp; use RFC3339/UTC date-time")
             })
         };
-        let from_micros = parse_bound("from", filters.date_from_utc.as_deref())?;
-        let to_micros = parse_bound("to", filters.date_to_utc.as_deref())?;
-        if from_micros
-            .zip(to_micros)
-            .is_some_and(|(from, to)| from > to)
-        {
+        let from_nanos = parse_bound("from", filters.date_from_utc.as_deref())?;
+        let to_nanos = parse_bound("to", filters.date_to_utc.as_deref())?;
+        if from_nanos.zip(to_nanos).is_some_and(|(from, to)| from > to) {
             bail!("artifact export from timestamp is later than to timestamp");
         }
         Ok(Self {
@@ -113,8 +110,8 @@ impl<'a> CompiledArtifactExportFilters<'a> {
             name,
             extension,
             entry_type,
-            from_micros,
-            to_micros,
+            from_nanos,
+            to_nanos,
         })
     }
 
@@ -147,8 +144,10 @@ impl<'a> CompiledArtifactExportFilters<'a> {
         if self.filters.deleted_only && !is_deleted {
             return false;
         }
-        let lower_name = name.to_lowercase();
-        let lower_path = logical_path.to_lowercase();
+        // SQLite's built-in lower() folds ASCII only. Match that same rule
+        // here so list pages and CSV exports cannot disagree for Unicode names.
+        let lower_name = name.to_ascii_lowercase();
+        let lower_path = logical_path.to_ascii_lowercase();
         if !self.name.is_empty()
             && !lower_name.contains(&self.name)
             && !lower_name.contains(&self.name_normalized)
@@ -164,7 +163,7 @@ impl<'a> CompiledArtifactExportFilters<'a> {
                 .get("file_extension")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
-                .to_lowercase();
+                .to_ascii_lowercase();
             if !metadata_extension.contains(&self.extension)
                 && !lower_name.contains(&format!(".{}", self.extension))
             {
@@ -176,29 +175,29 @@ impl<'a> CompiledArtifactExportFilters<'a> {
                 .get("artifact_kind")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
-                .to_lowercase();
+                .to_ascii_lowercase();
             let category_detail = metadata
                 .get("category_detail")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
-                .to_lowercase();
-            if !entry_kind.to_lowercase().contains(&self.entry_type)
+                .to_ascii_lowercase();
+            if !entry_kind.to_ascii_lowercase().contains(&self.entry_type)
                 && !artifact_kind.contains(&self.entry_type)
                 && !category_detail.contains(&self.entry_type)
             {
                 return false;
             }
         }
-        if self.from_micros.is_some() || self.to_micros.is_some() {
+        if self.from_nanos.is_some() || self.to_nanos.is_some() {
             let matches_time = ARTIFACT_TIME_FIELD_KEYS.iter().any(|key| {
                 let Some(raw) = metadata.get(*key).and_then(serde_json::Value::as_str) else {
                     return false;
                 };
-                let Some(value) = forensic_timestamp_micros(raw) else {
+                let Some(value) = forensic_timestamp_nanos(raw) else {
                     return false;
                 };
-                self.from_micros.is_none_or(|from| value >= from)
-                    && self.to_micros.is_none_or(|to| value <= to)
+                self.from_nanos.is_none_or(|from| value >= from)
+                    && self.to_nanos.is_none_or(|to| value <= to)
             });
             if !matches_time {
                 return false;
@@ -208,22 +207,26 @@ impl<'a> CompiledArtifactExportFilters<'a> {
     }
 }
 
-fn forensic_timestamp_micros(raw: &str) -> Option<i64> {
+fn forensic_timestamp_nanos(raw: &str) -> Option<i128> {
+    // i64 nanoseconds exclude valid EVTX/FILETIME dates before 1677 or after
+    // 2262. Split seconds/fraction into i128 to preserve the entire date range
+    // and 100 ns evidence precision without rounding either bound.
+    let exact = |value: DateTime<Utc>| {
+        i128::from(value.timestamp()) * 1_000_000_000 + i128::from(value.timestamp_subsec_nanos())
+    };
     DateTime::parse_from_rfc3339(raw)
         .ok()
-        .map(|value| value.timestamp_micros())
+        .map(|value| exact(value.with_timezone(&Utc)))
         .or_else(|| {
             NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.f")
                 .ok()
-                .map(|value| value.and_utc().timestamp_micros())
+                .map(|value| exact(value.and_utc()))
         })
         .or_else(|| {
             NaiveDate::parse_from_str(raw, "%Y-%m-%d")
                 .ok()
                 .and_then(|value| value.and_hms_micro_opt(0, 0, 0, 0))
-                .map(|value| {
-                    DateTime::<Utc>::from_naive_utc_and_offset(value, Utc).timestamp_micros()
-                })
+                .map(|value| exact(DateTime::<Utc>::from_naive_utc_and_offset(value, Utc)))
         })
 }
 
@@ -339,6 +342,10 @@ pub struct ArtifactRow {
     #[serde(default)]
     pub evtx_event_id: Option<String>,
     #[serde(default)]
+    pub evtx_record_id: Option<String>,
+    #[serde(default)]
+    pub evtx_parser_status: Option<String>,
+    #[serde(default)]
     pub evtx_event_title: Option<String>,
     #[serde(default)]
     pub evtx_level: Option<String>,
@@ -409,6 +416,85 @@ pub struct ArtifactsPage {
 
 pub struct NativeArtifactService;
 
+/// A read-only, generation-scoped link from a parsed finding to its original
+/// logical file. Missing or invalid record ranges never become offset zero.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactSourceReference {
+    pub case_generation: i64,
+    pub entry_id: i64,
+    pub evidence_id: i64,
+    pub source_entry_id: Option<i64>,
+    pub source_logical_path: Option<String>,
+    pub source_volume_index: Option<usize>,
+    pub evtx_record_file_offset: Option<u64>,
+    pub evtx_record_length: Option<u64>,
+    pub evtx_record_offset_exact: bool,
+    pub evtx_record_offset_basis: Option<String>,
+    pub source_diagnostic: Option<String>,
+}
+
+/// Resolves source identity and EVTX record coordinates in one read snapshot.
+/// Callers must retain the selected finding ID and generation when opening its
+/// source so an old UI response cannot silently select a replacement record.
+pub fn resolve_artifact_source_reference(
+    case_path: &Path,
+    entry_id: i64,
+    evidence_id: i64,
+    expected_generation: Option<i64>,
+) -> Result<ArtifactSourceReference> {
+    let conn = open_existing_case_read_only(case_path, 2_000)?;
+    let tx = conn.unchecked_transaction()?;
+    let case_id = active_case_id(&tx)?;
+    let generation = read_case_generation(&tx, Some(case_id))?;
+    if expected_generation.is_some_and(|expected| expected != generation) {
+        bail!("Artifact selection is stale; refresh the case before opening source bytes");
+    }
+    let (selected_evidence, raw): (i64, String) = tx
+        .query_row(
+            "SELECT evidence_id, metadata_json FROM filesystem_entries WHERE case_id = ?1 AND id = ?2",
+            rusqlite::params![case_id, entry_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .with_context(|| format!("selected artifact entry {entry_id} is unavailable in this case"))?;
+    if selected_evidence != evidence_id {
+        bail!("Artifact entry {entry_id} does not belong to the requested evidence source");
+    }
+    let metadata: serde_json::Value =
+        serde_json::from_str(&raw).context("reading selected artifact source metadata")?;
+    let candidate = candidate_source_entry_id(&metadata);
+    let ids = candidate.into_iter().collect();
+    let sources = verified_source_entries_in_connection(&tx, case_id, &ids)?;
+    let source = candidate
+        .and_then(|id| sources.get(&id).map(|row| (id, row)))
+        .filter(|(_, row)| row.evidence_id == evidence_id);
+    let range = verified_evtx_record_range(&metadata, source.map(|(_, row)| row));
+    let is_evtx = metadata
+        .get("artifact_kind")
+        .and_then(serde_json::Value::as_str)
+        == Some("evtx_event_record");
+    let source_diagnostic = if candidate.is_some() && source.is_none() {
+        Some("Persisted source reference is missing, synthetic, or outside this case/evidence; no source byte target was exposed".to_string())
+    } else if is_evtx && range.is_none() {
+        Some("Verified EVTX record range is unavailable or invalid; opening source uses file-level offset 0, not the selected event location".to_string())
+    } else {
+        None
+    };
+    Ok(ArtifactSourceReference {
+        case_generation: generation,
+        entry_id,
+        evidence_id,
+        source_entry_id: source.map(|(id, _)| id),
+        source_logical_path: source.map(|(_, row)| row.logical_path.clone()),
+        source_volume_index: source.and_then(|(_, row)| row.volume_index),
+        evtx_record_file_offset: range.map(|(offset, _)| offset),
+        evtx_record_length: range.map(|(_, length)| length),
+        evtx_record_offset_exact: range.is_some(),
+        evtx_record_offset_basis: range.map(|_| EVTX_RECORD_OFFSET_BASIS.to_string()),
+        source_diagnostic,
+    })
+}
+
 #[derive(Debug, Clone)]
 struct VerifiedSourceEntry {
     evidence_id: i64,
@@ -461,6 +547,10 @@ fn candidate_source_entry_id(metadata: &serde_json::Value) -> Option<i64> {
         "windows_artifact_source_entry_id",
         "windows_registry_source_entry_id",
         "archive_derived_from_entry_id",
+        "linux_cloud_source_entry_id",
+        "evtx_source_entry_id",
+        "registry_source_entry_id",
+        "browser_source_entry_id",
     ]
     .iter()
     .find_map(|key| metadata.get(*key).and_then(json_i64))
@@ -476,6 +566,14 @@ fn verified_source_entries(
 
     let conn = open_existing_case_read_only(case_path, 2_000)?;
     let case_id = active_case_id(&conn)?;
+    verified_source_entries_in_connection(&conn, case_id, candidate_ids)
+}
+
+fn verified_source_entries_in_connection(
+    conn: &rusqlite::Connection,
+    case_id: i64,
+    candidate_ids: &HashSet<i64>,
+) -> Result<HashMap<i64, VerifiedSourceEntry>> {
     let mut statement = conn.prepare(
         "SELECT evidence_id, logical_path, entry_kind, metadata_json, size_bytes
            FROM filesystem_entries
@@ -796,11 +894,37 @@ impl NativeArtifactService {
                         .or_else(|| e.metadata_json.get("filesystem_parser"))
                         .and_then(|v| v.as_str())
                         .map(String::from);
+                    let evtx_parser_status = e
+                        .metadata_json
+                        .get("evtx_parser_status")
+                        .and_then(serde_json::Value::as_str)
+                        .map(String::from);
+                    let native_evtx_incomplete = artifact_kind.as_deref()
+                        == Some("evtx_event_record")
+                        && (evtx_parser_status.as_deref() != Some("parsed")
+                            || e.metadata_json
+                                .get("supported_scope_complete")
+                                .and_then(serde_json::Value::as_bool)
+                                == Some(false)
+                            || [
+                                "evtx_event_id",
+                                "evtx_provider",
+                                "evtx_channel",
+                                "evtx_computer",
+                            ]
+                            .iter()
+                            .any(|key| {
+                                e.metadata_json
+                                    .get(*key)
+                                    .and_then(json_scalar_text)
+                                    .is_none_or(|value| value.trim().is_empty())
+                            }));
                     let has_warnings = e
                         .metadata_json
                         .get("warnings")
                         .and_then(|v| v.as_array())
-                        .is_some_and(|a| !a.is_empty());
+                        .is_some_and(|a| !a.is_empty())
+                        || native_evtx_incomplete;
 
                     let created_at = e
                         .metadata_json
@@ -963,6 +1087,10 @@ impl NativeArtifactService {
                         .metadata_json
                         .get("evtx_event_id")
                         .and_then(json_scalar_text);
+                    let evtx_record_id = e
+                        .metadata_json
+                        .get("evtx_record_id")
+                        .and_then(json_scalar_text);
                     let evtx_event_title = e
                         .metadata_json
                         .get("evtx_event_title")
@@ -1073,6 +1201,8 @@ impl NativeArtifactService {
                         cache_body_size_bytes,
                         evtx_timestamp_utc,
                         evtx_event_id,
+                        evtx_record_id,
+                        evtx_parser_status,
                         evtx_event_title,
                         evtx_level,
                         evtx_provider,
@@ -2943,5 +3073,89 @@ mod tests {
 
         drop(conn);
         let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod precise_export_time_tests {
+    use super::*;
+
+    #[test]
+    fn csv_name_casefold_matches_sqlite_pages_without_restricting_unicode() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for (needle, name) in [
+            ("ALPHA", "Alpha"),
+            ("älpha", "Älpha"),
+            ("ÄLPHA", "Älpha"),
+            ("日本語", "日本語"),
+        ] {
+            let filters = ArtifactExportFilters {
+                name_filter: Some(needle.into()),
+                ..ArtifactExportFilters::default()
+            };
+            let compiled = CompiledArtifactExportFilters::new(&filters).unwrap();
+            let csv = compiled.matches(name, "/synthetic", "record", false, &serde_json::json!({}));
+            let sql: bool = conn
+                .query_row(
+                    "SELECT instr(lower(?1), lower(?2)) > 0",
+                    rusqlite::params![name, needle],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(csv, sql);
+        }
+    }
+
+    #[test]
+    fn export_time_filters_preserve_100ns_and_timezone_equivalence() {
+        for value in [
+            "2026-01-02T03:04:05.1234567Z",
+            "2026-01-02T05:04:05.123456700+02:00",
+        ] {
+            let filters = ArtifactExportFilters {
+                date_from_utc: Some("2026-01-02T03:04:05.1234567Z".into()),
+                date_to_utc: Some("2026-01-02T03:04:05.123456799Z".into()),
+                ..ArtifactExportFilters::default()
+            };
+            let compiled = CompiledArtifactExportFilters::new(&filters).unwrap();
+            let matches = |timestamp| {
+                compiled.matches(
+                    "Synthetic",
+                    "/Synthetic",
+                    "record",
+                    false,
+                    &serde_json::json!({"evtx_logged_utc": timestamp}),
+                )
+            };
+            assert!(matches(value));
+            assert!(!matches("2026-01-02T03:04:05.1234568Z"));
+            assert!(!matches("2026-01-02T03:04:05.1234566Z"));
+        }
+    }
+
+    #[test]
+    fn export_time_filters_keep_full_date_range_and_reject_reversed_submicro_bounds() {
+        for year in ["1601", "9999"] {
+            let timestamp = format!("{year}-01-01T00:00:00.9999999Z");
+            let filters = ArtifactExportFilters {
+                date_from_utc: Some(timestamp.clone()),
+                date_to_utc: Some(timestamp.clone()),
+                ..ArtifactExportFilters::default()
+            };
+            let compiled = CompiledArtifactExportFilters::new(&filters).unwrap();
+            assert!(compiled.matches(
+                "Synthetic",
+                "/Synthetic",
+                "record",
+                false,
+                &serde_json::json!({"evtx_logged_utc": timestamp})
+            ));
+        }
+        let reversed = ArtifactExportFilters {
+            date_from_utc: Some("2026-01-02T03:04:05.1234568Z".into()),
+            date_to_utc: Some("2026-01-02T03:04:05.1234567Z".into()),
+            ..ArtifactExportFilters::default()
+        };
+        assert!(CompiledArtifactExportFilters::new(&reversed).is_err());
     }
 }
