@@ -1,0 +1,118 @@
+name: Update Desktop release
+
+on:
+  push:
+    branches: ["feature/kdft-cli-performance"]
+    paths: [".github/desktop-release.json"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-refs/tags/v1.0.3
+  cancel-in-progress: false
+
+env:
+  CARGO_BUILD_JOBS: "2"
+  RUST_TEST_THREADS: "2"
+
+jobs:
+  verify-and-build:
+    name: Verify source and build Windows Desktop
+    runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.request.outputs.tag }}
+      expected_tag_sha: ${{ steps.request.outputs.expected_tag_sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Validate release request
+        id: request
+        shell: python
+        run: |
+          import json, os, re
+          request = json.load(open('.github/desktop-release.json', encoding='utf-8'))
+          assert request['tag'] == 'v1.0.3', 'Only the existing release is authorized'
+          assert re.fullmatch(r'[0-9a-f]{40}', request['expected_tag_sha'])
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f"tag={request['tag']}\nexpected_tag_sha={request['expected_tag_sha']}\n")
+      - name: Install Rust quality components
+        run: rustup component add clippy rustfmt
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Test release packaging isolation
+        run: python -m unittest discover -s .github/scripts -p test_prepare_desktop_update.py
+      - name: Lint every target
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Enforce panic-free production code
+        run: >-
+          cargo clippy --locked --no-deps --lib --bins
+          -p bitlocker-decrypt -p kdft-case -p kdft-cli -p kdft-ai-broker
+          -p kdft-desktop -p kdft-desktop-core -p kdft-ui --
+          -D warnings -D clippy::panic -D clippy::todo -D clippy::unimplemented
+          -D clippy::unreachable -D clippy::unwrap_used -D clippy::expect_used
+      - name: Test complete workspace
+        run: cargo test --workspace --all-targets --locked
+      - name: Test browser search continuation and cancellation
+        run: node --test crates/kdft-ui/tests/search_batches.test.cjs
+      - name: Audit Rust dependencies
+        run: |
+          cargo install cargo-audit --version 0.22.2 --locked
+          cargo audit
+      - name: Build Windows Desktop only
+        run: cargo build --release --locked -p kdft-desktop
+      - name: Upload verified Desktop executable
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: verified-windows-desktop
+          path: target/release/kdft-desktop.exe
+          if-no-files-found: error
+
+  publish:
+    name: Update existing Desktop assets only
+    needs: verify-and-build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ needs.verify-and-build.outputs.tag }}
+      EXPECTED_TAG_SHA: ${{ needs.verify-and-build.outputs.expected_tag_sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Download verified Desktop build
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: verified-windows-desktop
+          path: desktop-build
+      - name: Verify current release and prepare isolated update
+        shell: bash
+        run: |
+          set -euo pipefail
+          current=$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG" | cut -f1)
+          test "$current" = "$EXPECTED_TAG_SHA"
+          gh release view "$RELEASE_TAG" >/dev/null
+          gh release download "$RELEASE_TAG" --dir previous-release
+          python3 .github/scripts/prepare_desktop_update.py \
+            --previous-dir previous-release \
+            --desktop desktop-build/kdft-desktop.exe \
+            --output-dir desktop-update --tag "$RELEASE_TAG"
+      - name: Advance existing tag with exact lease
+        shell: bash
+        run: |
+          set -euo pipefail
+          git update-ref "refs/tags/$RELEASE_TAG" "$GITHUB_SHA"
+          git -c maintenance.auto=false -c gc.auto=0 push \
+            --force-with-lease="refs/tags/$RELEASE_TAG:$EXPECTED_TAG_SHA" \
+            origin "refs/tags/$RELEASE_TAG"
+      - name: Publish Desktop, bundle and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" \
+            "desktop-update/kdft-desktop-$RELEASE_TAG-windows-x64.exe" \
+            "desktop-update/kdft-$RELEASE_TAG-windows-x64.zip" \
+            desktop-update/SHA256SUMS.txt --clobber
+          gh release edit "$RELEASE_TAG" --title "KDFT $RELEASE_TAG" \
+            --notes "Updated Windows Desktop build. CLI and local web-workbench downloads are unchanged from the previous build. Verify downloads against SHA256SUMS.txt."
