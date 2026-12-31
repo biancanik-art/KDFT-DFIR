@@ -39,16 +39,16 @@ pub mod ooxml;
 pub mod prefetch;
 pub mod progress;
 pub mod pst;
+pub mod report;
 pub mod rfc822;
 pub mod scheduled_task;
 pub mod shimcache;
 pub mod usn;
 pub mod windows_artifacts;
-pub mod windows_registry_artifacts;
-pub mod windows_timeline;
-pub mod windows_srum;
 pub mod windows_recycle_bin;
-pub mod report;
+pub mod windows_registry_artifacts;
+pub mod windows_srum;
+pub mod windows_timeline;
 pub use report::*;
 pub mod search;
 pub use search::*;
@@ -95,8 +95,6 @@ const CHROME_CACHE_PARSER_NAME: &str = "chrome-cache-parser 0.2.5";
 const CHROME_CACHE_HEADER_PARSE_BYTES: usize = 64 * 1024;
 const CHROME_CACHE_PARSER_ERROR_LIMIT: usize = 16;
 const NTFS_UNALLOCATED_METADATA_EXTENTS_LIMIT: usize = 128;
-
-
 
 thread_local! {
     /// Active profile for the processing run on THIS thread. Processing is
@@ -5228,7 +5226,6 @@ fn insert_opt_str(
     }
 }
 
-
 pub fn list_filesystem_entries(
     case_path: &Path,
     evidence_id: Option<i64>,
@@ -5869,7 +5866,6 @@ pub fn filesystem_entry_by_id(case_path: &Path, entry_id: i64) -> Result<Option<
         .context("looking up filesystem entry by id")?;
     raw.map(filesystem_entry_from_raw).transpose()
 }
-
 
 /// For a browser-history "record" entry, resolves and reads real bytes from
 /// the actual source database file on disk (rather than the record's own
@@ -7710,7 +7706,6 @@ fn read_evidence_for_processing(
     .with_context(|| format!("evidence source does not exist in active case: {evidence_id}"))
 }
 
-
 #[derive(Clone, Copy)]
 struct EntryCategory {
     main: &'static str,
@@ -8996,7 +8991,9 @@ fn precise_forensic_artifact_category(
         ));
     }
 
-    if filename == "activitiescache.db" && normalized_full_path.contains("/connecteddevicesplatform/") {
+    if filename == "activitiescache.db"
+        && normalized_full_path.contains("/connecteddevicesplatform/")
+    {
         return Some(category(
             "User Activity",
             "Windows Timeline sources",
@@ -14617,6 +14614,524 @@ pub fn list_image_volumes(image_path: &Path) -> Result<Vec<LiveVolume>> {
     Ok(volumes)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PartitionEncryptionInspection {
+    pub scope: &'static str,
+    pub technology: &'static str,
+    pub decryption_status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_protector_info: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UnallocatedDiskRegion {
+    pub start_offset_bytes: u64,
+    pub size_bytes: u64,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiskPartitionInspection {
+    pub partition_number: Option<usize>,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_guid_or_id: Option<String>,
+    pub start_offset_bytes: u64,
+    pub size_bytes: u64,
+    pub filesystem_type: String,
+    pub is_hidden: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hidden_reason: Option<String>,
+    pub is_boot_or_recovery: bool,
+    pub logical_volume_scheme: &'static str,
+    pub encryption: PartitionEncryptionInspection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bitlocker: Option<LiveBitLockerInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiskInspectionReport {
+    pub image_format: String,
+    pub total_size_bytes: u64,
+    pub sector_size_bytes: u32,
+    pub partition_table_type: String,
+    pub partitions: Vec<DiskPartitionInspection>,
+    pub unallocated_regions: Vec<UnallocatedDiskRegion>,
+    pub any_encryption_detected: bool,
+    pub locked_volumes: Vec<String>,
+}
+
+fn classify_partition_flags(
+    label: Option<&str>,
+    type_guid_or_id: Option<&str>,
+) -> (bool, Option<String>, bool) {
+    let type_upper = type_guid_or_id.unwrap_or("").to_ascii_uppercase();
+    let type_lower = type_guid_or_id.unwrap_or("").to_ascii_lowercase();
+    let label_lower = label.unwrap_or("").to_ascii_lowercase();
+
+    let is_esp = type_upper.contains("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
+        || type_lower.contains("efi system");
+    let is_msr = type_upper.contains("E3C9E316-0B5C-4DB8-817D-F92DF00215AE")
+        || type_lower.contains("microsoft reserved")
+        || type_lower == "msr";
+    let is_win_recovery = type_upper.contains("DE94BBA4-06D1-4D40-A16A-BFD50179D6AC")
+        || type_lower.contains("winre")
+        || type_lower.contains("windows recovery")
+        || type_lower.contains("recovery");
+    let is_hidden_mbr = matches!(
+        type_upper.trim(),
+        "0X11"
+            | "0X14"
+            | "0X16"
+            | "0X17"
+            | "0X1B"
+            | "0X1C"
+            | "0X1E"
+            | "0X27"
+            | "11"
+            | "14"
+            | "16"
+            | "17"
+            | "1B"
+            | "1C"
+            | "1E"
+            | "27"
+    ) || type_lower.contains("hidden");
+
+    let (is_hidden, hidden_reason) = if is_msr {
+        (
+            true,
+            Some("GPT Microsoft Reserved (MSR) hidden partition".to_string()),
+        )
+    } else if is_win_recovery {
+        (
+            true,
+            Some("Windows Recovery / WinRE hidden partition".to_string()),
+        )
+    } else if is_hidden_mbr {
+        (
+            true,
+            Some(format!(
+                "Hidden partition type ({})",
+                type_guid_or_id.unwrap_or("unknown")
+            )),
+        )
+    } else if label_lower.contains("reserved")
+        || label_lower.contains("recovery")
+        || label_lower.contains("hidden")
+    {
+        (
+            true,
+            Some("Label indicates reserved/recovery/hidden partition".to_string()),
+        )
+    } else {
+        (false, None)
+    };
+
+    let is_boot_or_recovery = is_esp
+        || is_win_recovery
+        || label_lower.contains("efi")
+        || label_lower.contains("boot")
+        || label_lower.contains("recovery")
+        || type_lower.contains("boot");
+
+    (is_hidden, hidden_reason, is_boot_or_recovery)
+}
+
+fn normalize_scheme_name(raw_scheme: &str) -> String {
+    let lower = raw_scheme.to_ascii_lowercase();
+    if lower.contains("gpt") && lower.contains("mbr") {
+        "hybrid_gpt_mbr".to_string()
+    } else if lower.contains("gpt") {
+        "gpt".to_string()
+    } else if lower.contains("mbr") || lower.contains("dos") {
+        "mbr".to_string()
+    } else if lower.contains("apm") || lower.contains("apple") {
+        "apm".to_string()
+    } else {
+        "unknown".to_string()
+    }
+}
+
+fn inspect_volume_header_at(
+    reader: &mut dyn disk_forensic::container::ReadSeek,
+    start_offset: u64,
+    size_bytes: u64,
+    whole_image: bool,
+) -> Result<(
+    String,
+    &'static str,
+    PartitionEncryptionInspection,
+    Option<LiveBitLockerInfo>,
+)> {
+    let mut header = [0_u8; 2048];
+    reader
+        .seek(SeekFrom::Start(start_offset))
+        .with_context(|| format!("seeking volume header at {start_offset}"))?;
+    let bytes_read = reader
+        .read(&mut header)
+        .with_context(|| format!("reading volume header at {start_offset}"))?;
+
+    let scope_if_encrypted = if whole_image {
+        "full_disk"
+    } else {
+        "partial_volume"
+    };
+
+    // LUKS1 / LUKS2 header magic: "LUKS\xba\xbe" + big-endian u16 version
+    if bytes_read >= 8 && &header[0..6] == b"LUKS\xba\xbe" {
+        let ver = u16::from_be_bytes([header[6], header[7]]);
+        let (fs_label, tech) = match ver {
+            1 => ("LUKS1 (locked)", "luks1"),
+            2 => ("LUKS2 (locked)", "luks2"),
+            _ => ("LUKS (locked)", "luks2"),
+        };
+        return Ok((
+            fs_label.to_string(),
+            "none",
+            PartitionEncryptionInspection {
+                scope: scope_if_encrypted,
+                technology: tech,
+                decryption_status: "locked_requires_hitl",
+                key_protector_info: Some(format!("LUKS version {ver} header detected")),
+            },
+            None,
+        ));
+    }
+
+    // LVM2 physical volume label: "LABELONE" at byte 512, "LVM2 001" at byte 536
+    if bytes_read >= 544 && &header[512..520] == b"LABELONE" && &header[536..544] == b"LVM2 001" {
+        return Ok((
+            "LVM2_PV".to_string(),
+            "lvm2",
+            PartitionEncryptionInspection {
+                scope: "none",
+                technology: "none",
+                decryption_status: "not_encrypted",
+                key_protector_info: None,
+            },
+            None,
+        ));
+    }
+
+    // APFS container superblock magic: "NXSB" at byte 32
+    if bytes_read >= 36 && &header[32..36] == b"NXSB" {
+        return Ok((
+            "APFS".to_string(),
+            "apfs_container",
+            PartitionEncryptionInspection {
+                scope: "none",
+                technology: "none",
+                decryption_status: "not_encrypted",
+                key_protector_info: None,
+            },
+            None,
+        ));
+    }
+
+    // XFS superblock magic: "XFSB" at byte 0
+    if bytes_read >= 4 && &header[0..4] == b"XFSB" {
+        return Ok((
+            "XFS".to_string(),
+            "none",
+            PartitionEncryptionInspection {
+                scope: "none",
+                technology: "none",
+                decryption_status: "not_encrypted",
+                key_protector_info: None,
+            },
+            None,
+        ));
+    }
+
+    // Reuse existing BitLocker / NTFS / FAT / EXT / Btrfs detection
+    let mut filesystem = live_volume_filesystem(reader, start_offset)?;
+    let mut lvm_scheme = "none";
+    if filesystem == "BTRFS" {
+        filesystem = "Btrfs".to_string();
+        lvm_scheme = "btrfs_subvolume";
+    }
+    if filesystem == BITLOCKER_LOCKED_FILESYSTEM {
+        let info = bitlocker_inspection_at(reader, start_offset, Some(size_bytes))?
+            .as_ref()
+            .map(live_bitlocker_info);
+        let key_info = info.as_ref().map(|b| {
+            format!(
+                "BitLocker {} (recovery_key={}, password={}, tpm_only={})",
+                b.variant, b.can_unlock_with_recovery_key, b.can_unlock_with_password, b.tpm_only
+            )
+        });
+        return Ok((
+            filesystem,
+            lvm_scheme,
+            PartitionEncryptionInspection {
+                scope: scope_if_encrypted,
+                technology: "bitlocker",
+                decryption_status: "locked_requires_hitl",
+                key_protector_info: key_info,
+            },
+            info,
+        ));
+    }
+
+    Ok((
+        filesystem,
+        lvm_scheme,
+        PartitionEncryptionInspection {
+            scope: "none",
+            technology: "none",
+            decryption_status: "not_encrypted",
+            key_protector_info: None,
+        },
+        None,
+    ))
+}
+
+fn compute_unallocated_regions(
+    partitions: &[DiskPartitionInspection],
+    total_size_bytes: u64,
+) -> Vec<UnallocatedDiskRegion> {
+    const MIN_INTER_GAP: u64 = 1024 * 1024;
+    const MIN_TRAILING_GAP: u64 = 4096;
+
+    if partitions.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted: Vec<(u64, u64)> = partitions
+        .iter()
+        .map(|p| {
+            (
+                p.start_offset_bytes,
+                p.start_offset_bytes.saturating_add(p.size_bytes),
+            )
+        })
+        .collect();
+    sorted.sort_unstable_by_key(|(start, _)| *start);
+
+    let mut regions = Vec::new();
+    let mut cursor = sorted[0].1;
+    for (start, end) in sorted.into_iter().skip(1) {
+        if start > cursor {
+            let gap = start - cursor;
+            if gap >= MIN_INTER_GAP {
+                regions.push(UnallocatedDiskRegion {
+                    start_offset_bytes: cursor,
+                    size_bytes: gap,
+                    notes: format!("Inter-partition unallocated gap ({gap} bytes)"),
+                });
+            }
+        }
+        if end > cursor {
+            cursor = end;
+        }
+    }
+    if total_size_bytes > cursor {
+        let trailing = total_size_bytes - cursor;
+        if trailing >= MIN_TRAILING_GAP {
+            regions.push(UnallocatedDiskRegion {
+                start_offset_bytes: cursor,
+                size_bytes: trailing,
+                notes: format!("Trailing unallocated space ({trailing} bytes)"),
+            });
+        }
+    }
+    regions
+}
+
+/// Inspects a disk image (E01/RAW/VHD/VHDX/VMDK/VDI) read-only for partition
+/// layout, hidden/boot/recovery flags, logical volume schemes (LVM2, APFS,
+/// Btrfs), encryption headers (BitLocker, LUKS1/2), and unallocated gaps.
+pub fn inspect_image_disk(image_path: &Path) -> Result<DiskInspectionReport> {
+    let mut opened = open_disk_image(image_path)?;
+    let total_size_bytes = opened.decoded_size;
+    let image_format = opened.format.clone();
+    let mut sector_size_bytes: u32 = 512;
+    let mut partition_table_type = "unknown".to_string();
+    let mut partitions = Vec::new();
+    let mut locked_volumes = Vec::new();
+
+    if let Ok(report) = disk_forensic::analyse_disk(&mut opened.reader, total_size_bytes) {
+        partition_table_type = normalize_scheme_name(&format!("{:?}", report.scheme()));
+        let layout = disk_forensic::layout::from_report(&report, "image", total_size_bytes);
+        if layout.logical_sector_size > 0 {
+            sector_size_bytes = layout.logical_sector_size;
+        }
+        for partition in &layout.partitions {
+            let (fs_type, lvm_scheme, encryption, bitlocker) = inspect_volume_header_at(
+                &mut *opened.reader,
+                partition.start_offset,
+                partition.size_bytes,
+                false,
+            )?;
+            let label = partition
+                .label
+                .as_deref()
+                .filter(|v| !v.trim().is_empty())
+                .map(str::to_string);
+            let display_label = label.as_deref().unwrap_or(&partition.name);
+            let part_num = partitions.len() + 1;
+            let name = format!("{part_num:03}-{}", sanitize_logical_segment(display_label));
+            if encryption.decryption_status == "locked_requires_hitl" {
+                locked_volumes.push(format!(
+                    "Partition {part_num} ({name}): {}",
+                    encryption.technology
+                ));
+            }
+            let (is_hidden, hidden_reason, is_boot_or_recovery) =
+                classify_partition_flags(label.as_deref(), partition.partition_type.as_deref());
+            partitions.push(DiskPartitionInspection {
+                partition_number: Some(part_num),
+                name,
+                label,
+                type_guid_or_id: partition.partition_type.clone(),
+                start_offset_bytes: partition.start_offset,
+                size_bytes: partition.size_bytes,
+                filesystem_type: fs_type,
+                is_hidden,
+                hidden_reason,
+                is_boot_or_recovery,
+                logical_volume_scheme: lvm_scheme,
+                encryption,
+                bitlocker,
+            });
+        }
+    }
+
+    if partitions.is_empty() {
+        let (fs_type, lvm_scheme, encryption, bitlocker) =
+            inspect_volume_header_at(&mut *opened.reader, 0, total_size_bytes, true)?;
+        if fs_type != "unknown" {
+            partition_table_type = "whole_image_filesystem".to_string();
+            if encryption.decryption_status == "locked_requires_hitl" {
+                locked_volumes.push(format!("Whole Image: {}", encryption.technology));
+            }
+            partitions.push(DiskPartitionInspection {
+                partition_number: None,
+                name: "whole-image".to_string(),
+                label: None,
+                type_guid_or_id: None,
+                start_offset_bytes: 0,
+                size_bytes: total_size_bytes,
+                filesystem_type: fs_type,
+                is_hidden: false,
+                hidden_reason: None,
+                is_boot_or_recovery: false,
+                logical_volume_scheme: lvm_scheme,
+                encryption,
+                bitlocker,
+            });
+        }
+    }
+
+    let unallocated_regions = compute_unallocated_regions(&partitions, total_size_bytes);
+    let any_encryption_detected = partitions.iter().any(|p| p.encryption.scope != "none");
+
+    Ok(DiskInspectionReport {
+        image_format,
+        total_size_bytes,
+        sector_size_bytes,
+        partition_table_type,
+        partitions,
+        unallocated_regions,
+        any_encryption_detected,
+        locked_volumes,
+    })
+}
+
+#[cfg(test)]
+mod disk_inspect_tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempRawFile(std::path::PathBuf);
+
+    impl TempRawFile {
+        fn write_bytes(label: &str, bytes: &[u8]) -> Self {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "kdft_inspect_{label}_{}_{seq}.raw",
+                std::process::id()
+            ));
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(bytes).unwrap();
+            file.flush().unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempRawFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn detects_luks2_whole_image_encryption() {
+        let mut img = vec![0_u8; 65536];
+        img[0..6].copy_from_slice(b"LUKS\xba\xbe");
+        img[6..8].copy_from_slice(&2_u16.to_be_bytes());
+        let tmp = TempRawFile::write_bytes("luks2", &img);
+
+        let report = inspect_image_disk(tmp.path()).unwrap();
+        assert_eq!(report.partition_table_type, "whole_image_filesystem");
+        assert!(report.any_encryption_detected);
+        assert_eq!(report.locked_volumes.len(), 1);
+        assert_eq!(report.partitions[0].filesystem_type, "LUKS2 (locked)");
+        assert_eq!(report.partitions[0].encryption.technology, "luks2");
+        assert_eq!(report.partitions[0].encryption.scope, "full_disk");
+    }
+
+    #[test]
+    fn detects_lvm2_physical_volume() {
+        let mut img = vec![0_u8; 65536];
+        img[512..520].copy_from_slice(b"LABELONE");
+        img[536..544].copy_from_slice(b"LVM2 001");
+        let tmp = TempRawFile::write_bytes("lvm2", &img);
+
+        let report = inspect_image_disk(tmp.path()).unwrap();
+        assert_eq!(report.partitions.len(), 1);
+        assert_eq!(report.partitions[0].filesystem_type, "LVM2_PV");
+        assert_eq!(report.partitions[0].logical_volume_scheme, "lvm2");
+        assert!(!report.any_encryption_detected);
+    }
+
+    #[test]
+    fn detects_mbr_hidden_partition_and_trailing_unallocated_space() {
+        let total = 4 * 1024 * 1024_usize;
+        let mut img = vec![0_u8; total];
+        // MBR signature
+        img[510] = 0x55;
+        img[511] = 0xAA;
+        // Partition 1: type 0x07 (NTFS), start LBA 2048 (1 MiB), length 2048 sectors (1 MiB)
+        let p1 = 446;
+        img[p1 + 4] = 0x07;
+        img[p1 + 8..p1 + 12].copy_from_slice(&2048_u32.to_le_bytes());
+        img[p1 + 12..p1 + 16].copy_from_slice(&2048_u32.to_le_bytes());
+        // Partition 2: type 0x27 (Hidden Windows Recovery), start LBA 4096 (2 MiB), length 2048 sectors (1 MiB)
+        let p2 = 462;
+        img[p2 + 4] = 0x27;
+        img[p2 + 8..p2 + 12].copy_from_slice(&4096_u32.to_le_bytes());
+        img[p2 + 12..p2 + 16].copy_from_slice(&2048_u32.to_le_bytes());
+        let tmp = TempRawFile::write_bytes("mbr", &img);
+
+        let report = inspect_image_disk(tmp.path()).unwrap();
+        assert_eq!(report.partition_table_type, "mbr");
+        assert_eq!(report.partitions.len(), 2);
+        assert!(report.partitions[1].is_hidden);
+        assert!(!report.unallocated_regions.is_empty());
+        assert_eq!(report.unallocated_regions[0].size_bytes, 1024 * 1024);
+    }
+}
+
 fn live_volume_filesystem(
     reader: &mut dyn disk_forensic::container::ReadSeek,
     start_offset: u64,
@@ -15104,7 +15619,10 @@ fn image_evidence_path(case_path: &Path, evidence_id: i64) -> Result<PathBuf> {
     Ok(PathBuf::from(source_path))
 }
 
-pub(crate) fn read_local_live_evidence(case_path: &Path, evidence_id: i64) -> Result<LocalLiveEvidence> {
+pub(crate) fn read_local_live_evidence(
+    case_path: &Path,
+    evidence_id: i64,
+) -> Result<LocalLiveEvidence> {
     let conn = open_existing_case(case_path)?;
     let case_id = active_case_id(&conn)?;
     let source = conn
@@ -16674,13 +17192,19 @@ pub(crate) fn ext4_resolve_inode(
 }
 
 /// Lists one directory's children by absolute ext path.
-pub(crate) fn ext4_list_dir(fs: &ext4::SuperBlock<Ext4ImageReader>, ext_path: &str) -> Result<Vec<ExtChild>> {
+pub(crate) fn ext4_list_dir(
+    fs: &ext4::SuperBlock<Ext4ImageReader>,
+    ext_path: &str,
+) -> Result<Vec<ExtChild>> {
     let dir_inode = ext4_resolve_inode(fs, ext_path)?;
     ext4_children_of_inode(fs, &dir_inode, ext_path)
 }
 
 /// Reads the full contents of a regular file by absolute ext path.
-pub(crate) fn ext4_read_file_bytes(fs: &ext4::SuperBlock<Ext4ImageReader>, ext_path: &str) -> Result<Vec<u8>> {
+pub(crate) fn ext4_read_file_bytes(
+    fs: &ext4::SuperBlock<Ext4ImageReader>,
+    ext_path: &str,
+) -> Result<Vec<u8>> {
     let entry = fs
         .resolve_path(ext_path)
         .map_err(|err| anyhow!("resolving ext path {ext_path}: {err}"))?;
@@ -16709,7 +17233,6 @@ pub(crate) fn ext4_read_file_bytes(fs: &ext4::SuperBlock<Ext4ImageReader>, ext_p
         .map_err(|err| anyhow!("reading ext file {ext_path}: {err}"))?;
     Ok(data)
 }
-
 
 /// Indexes an ext2/3/4 volume via the read-only ext4-view crate. Opens its own
 /// image handle (the crate needs an owned reader) and walks the directory tree
@@ -22253,7 +22776,11 @@ pub(crate) struct PartitionSlice<'a> {
 }
 
 impl<'a> PartitionSlice<'a> {
-    pub(crate) fn new(inner: &'a mut dyn disk_forensic::container::ReadSeek, start: u64, len: u64) -> Self {
+    pub(crate) fn new(
+        inner: &'a mut dyn disk_forensic::container::ReadSeek,
+        start: u64,
+        len: u64,
+    ) -> Self {
         Self {
             inner,
             start,
@@ -23498,7 +24025,11 @@ fn ensure_bookmark_item_order_available(
     Ok(())
 }
 
-pub(crate) fn ensure_evidence_source(conn: &Connection, case_id: i64, evidence_id: i64) -> Result<()> {
+pub(crate) fn ensure_evidence_source(
+    conn: &Connection,
+    case_id: i64,
+    evidence_id: i64,
+) -> Result<()> {
     let exists = conn
         .query_row(
             "SELECT 1 FROM evidence_sources WHERE id = ?1 AND case_id = ?2",
@@ -23536,7 +24067,11 @@ fn ensure_evidence_path_available(
 /// `bookmark_items.entry_id` through the `ON DELETE SET NULL` foreign key. Restore each item's
 /// entry link by matching its stored `logical_path` against the fresh index so existing bookmarks
 /// survive a reprocess. Items whose logical path no longer exists stay unlinked.
-pub(crate) fn relink_bookmark_items_tx(conn: &Connection, case_id: i64, evidence_id: i64) -> Result<usize> {
+pub(crate) fn relink_bookmark_items_tx(
+    conn: &Connection,
+    case_id: i64,
+    evidence_id: i64,
+) -> Result<usize> {
     let relinked = conn.execute(
         "UPDATE bookmark_items
          SET entry_id = (
@@ -23952,7 +24487,6 @@ pub(crate) fn stable_path_string(path: &Path) -> String {
         .into_owned()
 }
 
-
 pub(crate) fn source_artifact_metadata(path: &Path, artifact: &str) -> serde_json::Value {
     let mut metadata = serde_json::json!({
         "source_artifact": artifact,
@@ -24089,11 +24623,9 @@ fn unique_internal_child_path(
     candidate
 }
 
-
 fn option_path_to_string(path: Option<&Path>) -> Option<String> {
     path.map(|value| value.to_string_lossy().into_owned())
 }
-
 
 #[cfg(test)]
 mod tests;

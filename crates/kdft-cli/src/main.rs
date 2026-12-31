@@ -114,6 +114,13 @@ enum EvidenceCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect disk geometry, hidden/recovery partitions, LVM/APFS/Btrfs, encryption headers, and unallocated gaps.
+    Inspect {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     Add(AddEvidenceArgs),
     Process(ProcessEvidenceArgs),
     SignatureAnalysis(SignatureAnalysisArgs),
@@ -585,6 +592,10 @@ fn main() -> Result<()> {
                     "No readable volume layout found. Verify the image and segment set."
                 );
                 print_json_or_debug(json, &volumes)?;
+            }
+            EvidenceCommand::Inspect { path, json } => {
+                let report = kdft_case::inspect_image_disk(&path)?;
+                print_json_or_debug(json, &report)?;
             }
             EvidenceCommand::Add(args) => {
                 let evidence_path = args.path.clone();
