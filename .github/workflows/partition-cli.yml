@@ -1,0 +1,29 @@
+name: Partition CLI checks
+on:
+  push:
+    branches: [bianka-partitions]
+  pull_request:
+    paths: ['crates/kdft-cli/**']
+permissions:
+  contents: read
+jobs:
+  cli:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: cargo fmt -p kdft-cli -- --check
+      - run: cargo test --locked -p kdft-cli
+      - run: cargo build --locked -p kdft-cli
+      - name: Inspect a synthetic MBR
+        run: |
+          python3 - <<'PY'
+          import json, struct, subprocess
+          image = bytearray(8 * 1024 * 1024)
+          image[450] = 0x07
+          struct.pack_into('<II', image, 454, 2048, 8192)
+          image[510:512] = bytes([85,170])
+          with open('fixture.raw','wb') as f:
+              f.write(image)
+          rows = json.loads(subprocess.check_output(['target/debug/kdft','evidence','partitions','--path','fixture.raw','--json']))
+          assert rows[0]['start_offset'] == 1048576 and rows[0]['size_bytes'] == 4194304, rows
+          PY

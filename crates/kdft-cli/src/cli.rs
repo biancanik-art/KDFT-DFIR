@@ -174,8 +174,23 @@ pub enum EvidenceCommand {
     /// List discovered physical partitions, LVM2 PV containers, and LVM logical
     /// volumes for attached evidence (strictly read-only).
     Volumes(EvidenceVolumesArgs),
+    /// Inspect live partition offsets and volume types of a disk image without
+    /// creating a case (strictly read-only).
+    Partitions(EvidencePathArgs),
+    /// Inspect disk geometry, hidden/recovery partitions, LVM/APFS/Btrfs,
+    /// encryption headers, and unallocated gaps without creating a case
+    /// (strictly read-only).
+    Inspect(EvidencePathArgs),
     /// Inspect or export persisted per-stage processing performance metrics in JSON/CSV (strictly read-only).
     PerfSummary(EvidencePerfSummaryArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct EvidencePathArgs {
+    #[arg(long)]
+    pub path: PathBuf,
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

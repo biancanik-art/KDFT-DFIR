@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use crate::cli::{
-    resolve_processor_selection, AddEvidenceArgs, EvidenceCommand, EvidenceVolumesArgs,
-    GlobalOptionsArgs, ProcessEvidenceArgs,
+    resolve_processor_selection, AddEvidenceArgs, EvidenceCommand, EvidencePathArgs,
+    EvidenceVolumesArgs, GlobalOptionsArgs, ProcessEvidenceArgs,
 };
 use crate::output::exit_codes::{CliCommandError, CliExitCode};
 use crate::output::format::{bound_diagnostic_text, OutputContext};
@@ -116,6 +116,18 @@ pub fn volume_role_human_label(role: VolumeRole) -> &'static str {
         VolumeRole::LvmPhysicalVolume => "LVM2 physical-volume container",
         VolumeRole::LvmLogicalVolume => "LVM logical volume",
     }
+}
+
+/// Read-only partition discovery for a raw image or container on disk. No case
+/// is opened, created, or modified, and the source is never written to.
+pub fn execute_evidence_partitions(args: &EvidencePathArgs) -> Result<Vec<kdft_case::LiveVolume>> {
+    let volumes = kdft_case::list_image_volumes(&args.path)?;
+    anyhow::ensure!(
+        !volumes.is_empty(),
+        "No readable volume layout found in {}. Verify the image and segment set.",
+        args.path.display()
+    );
+    Ok(volumes)
 }
 
 pub fn execute_evidence_volumes(args: &EvidenceVolumesArgs) -> Result<EvidenceVolumesReport> {
@@ -568,6 +580,18 @@ pub fn run(global: &GlobalOptionsArgs, command: EvidenceCommand) -> Result<CliEx
             let out = OutputContext::resolve(global, args.json);
             let report = execute_evidence_volumes(&args)?;
             out.emit_human_or_structured(&report, || format_evidence_volumes_human(&report))?;
+            Ok(CliExitCode::Success)
+        }
+        EvidenceCommand::Partitions(args) => {
+            let out = OutputContext::resolve(global, args.json);
+            let volumes = execute_evidence_partitions(&args)?;
+            out.emit_value(&volumes)?;
+            Ok(CliExitCode::Success)
+        }
+        EvidenceCommand::Inspect(args) => {
+            let out = OutputContext::resolve(global, args.json);
+            let report = kdft_case::inspect_image_disk(&args.path)?;
+            out.emit_value(&report)?;
             Ok(CliExitCode::Success)
         }
         EvidenceCommand::PerfSummary(args) => {

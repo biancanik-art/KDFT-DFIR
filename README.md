@@ -156,3 +156,22 @@ recovered files, local notes, and build output.
 
 KDFT-DFIR is licensed under the [Apache License 2.0](LICENSE). Vendored components retain
 their original licenses and notices; see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
+
+### Inspect a disk without a case database
+
+Run `kdft evidence partitions --path disk.E01 --json` on the first segment
+or a supported disk image. This uses the workbench's live volume reader.
+Offsets and sizes are in bytes. Partition numbers follow KDFT's displayed
+ordering. A null partition number denotes a whole-image filesystem, which
+does not establish the presence of a partition table. An empty result fails
+with a diagnostic. Volume discovery does not verify acquisition integrity.
+
+Run `kdft evidence inspect --path disk.E01 --json` for a geometry-focused
+report: partition table scheme, hidden/recovery partitions, LVM2 physical
+volumes and logical volumes, APFS/Btrfs containers, BitLocker/LUKS
+encryption headers, and unallocated gaps. Both commands are strictly
+read-only: no case is created, nothing is written to the source, and JSON
+goes to stdout while diagnostics go to stderr. Plain ZIP archives (such as
+Binalyze `.ppc` triage containers) are reported as archives rather than
+disk images; collect the triage folder itself with
+`kdft evidence add --kind collected-triage` to index its contents.

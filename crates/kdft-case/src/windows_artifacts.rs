@@ -93,6 +93,7 @@ const CANDIDATE_FILTER_SQL: &str = r#"
         OR lower(name) LIKE '%.evtx'
         OR lower(name) LIKE '%.automaticdestinations-ms'
         OR lower(name) LIKE '%.customdestinations-ms'
+        OR lower(name) = 'activitiescache.db'
         OR lower(name) = '$usnjrnl:$j'
         OR (
             lower(COALESCE(json_extract(metadata_json, '$.ntfs_base_name'), '')) = '$usnjrnl'
@@ -155,6 +156,35 @@ const CANDIDATE_FILTER_SQL: &str = r#"
             logical_path
         ), '\', '/')) LIKE '%/windows/system32/tasks/%'
         OR json_extract(metadata_json, '$.triage_parser_family') = 'scheduled_task'
+        OR lower('/' || replace(COALESCE(
+            NULLIF(json_extract(metadata_json, '$.source_path_exact'), ''),
+            NULLIF(json_extract(metadata_json, '$.ntfs_path'), ''),
+            NULLIF(json_extract(metadata_json, '$.fat_path'), ''),
+            NULLIF(json_extract(metadata_json, '$.ext_path'), ''),
+            NULLIF(json_extract(metadata_json, '$.local_relative_path'), ''),
+            logical_path
+        ), '\', '/')) LIKE '%/activitiescache.db'
+        OR (
+            lower(name) LIKE '$i%'
+            AND (
+                lower('/' || replace(COALESCE(
+                    NULLIF(json_extract(metadata_json, '$.source_path_exact'), ''),
+                    NULLIF(json_extract(metadata_json, '$.ntfs_path'), ''),
+                    NULLIF(json_extract(metadata_json, '$.fat_path'), ''),
+                    NULLIF(json_extract(metadata_json, '$.ext_path'), ''),
+                    NULLIF(json_extract(metadata_json, '$.local_relative_path'), ''),
+                    logical_path
+                ), '\', '/')) LIKE '%/$recycle.bin/%'
+                OR lower('/' || replace(COALESCE(
+                    NULLIF(json_extract(metadata_json, '$.source_path_exact'), ''),
+                    NULLIF(json_extract(metadata_json, '$.ntfs_path'), ''),
+                    NULLIF(json_extract(metadata_json, '$.fat_path'), ''),
+                    NULLIF(json_extract(metadata_json, '$.ext_path'), ''),
+                    NULLIF(json_extract(metadata_json, '$.local_relative_path'), ''),
+                    logical_path
+                ), '\', '/')) LIKE '%/recycle.bin/%'
+            )
+        )
     )
 "#;
 
@@ -186,6 +216,8 @@ pub enum WindowsArtifactKind {
     CustomJumpList,
     UsnJournal,
     ScheduledTask,
+    ActivitiesCache,
+    RecycleBin,
 }
 
 impl WindowsArtifactKind {
@@ -198,6 +230,8 @@ impl WindowsArtifactKind {
             Self::CustomJumpList => "custom_jumplist",
             Self::UsnJournal => "usn",
             Self::ScheduledTask => "scheduled_task",
+            Self::ActivitiesCache => "activities_cache",
+            Self::RecycleBin => "recycle_bin",
         }
     }
 
@@ -210,6 +244,8 @@ impl WindowsArtifactKind {
             Self::CustomJumpList => "customDestinations-ms",
             Self::UsnJournal => "usn-journal",
             Self::ScheduledTask => "task.xml",
+            Self::ActivitiesCache => "ActivitiesCache.db",
+            Self::RecycleBin => "recycle.bin",
         }
     }
 }
@@ -242,7 +278,12 @@ impl WindowsArtifactFilter {
             WindowsArtifactKind::Prefetch => self.prefetch,
             WindowsArtifactKind::Evtx => self.windows_event_logs,
             WindowsArtifactKind::ScheduledTask => self.scheduled_tasks,
-            WindowsArtifactKind::UsnJournal => true,
+            // Timeline and Recycle Bin sources have no dedicated processor
+            // group in the shared catalog; like the USN journal they run
+            // whenever the Windows artifact pass is enabled.
+            WindowsArtifactKind::UsnJournal
+            | WindowsArtifactKind::ActivitiesCache
+            | WindowsArtifactKind::RecycleBin => true,
         }
     }
 }
@@ -277,6 +318,9 @@ fn candidate_filter_sql(filter: Option<WindowsArtifactFilter>) -> String {
     clauses.push("lower(name) = '$usnjrnl:$j'");
     clauses.push("(lower(COALESCE(json_extract(metadata_json, '$.ntfs_base_name'), '')) = '$usnjrnl' AND lower(COALESCE(json_extract(metadata_json, '$.ntfs_data_stream_name'), '')) = '$j')");
     clauses.push("lower(replace(COALESCE(NULLIF(json_extract(metadata_json, '$.source_path_exact'), ''), NULLIF(json_extract(metadata_json, '$.ntfs_path'), ''), NULLIF(json_extract(metadata_json, '$.fat_path'), ''), NULLIF(json_extract(metadata_json, '$.ext_path'), ''), NULLIF(json_extract(metadata_json, '$.local_relative_path'), ''), logical_path), '\\', '/')) LIKE '%/$usnjrnl:$j'");
+    // Timeline and Recycle Bin sources are always-on (see `WindowsArtifactFilter::matches`).
+    clauses.push("lower('/' || replace(COALESCE(NULLIF(json_extract(metadata_json, '$.source_path_exact'), ''), NULLIF(json_extract(metadata_json, '$.ntfs_path'), ''), NULLIF(json_extract(metadata_json, '$.fat_path'), ''), NULLIF(json_extract(metadata_json, '$.ext_path'), ''), NULLIF(json_extract(metadata_json, '$.local_relative_path'), ''), logical_path), '\\', '/')) LIKE '%/activitiescache.db'");
+    clauses.push("(lower(name) LIKE '$i%' AND (lower('/' || replace(COALESCE(NULLIF(json_extract(metadata_json, '$.source_path_exact'), ''), NULLIF(json_extract(metadata_json, '$.ntfs_path'), ''), NULLIF(json_extract(metadata_json, '$.fat_path'), ''), NULLIF(json_extract(metadata_json, '$.ext_path'), ''), NULLIF(json_extract(metadata_json, '$.local_relative_path'), ''), logical_path), '\\', '/')) LIKE '%/$recycle.bin/%' OR lower('/' || replace(COALESCE(NULLIF(json_extract(metadata_json, '$.source_path_exact'), ''), NULLIF(json_extract(metadata_json, '$.ntfs_path'), ''), NULLIF(json_extract(metadata_json, '$.fat_path'), ''), NULLIF(json_extract(metadata_json, '$.ext_path'), ''), NULLIF(json_extract(metadata_json, '$.local_relative_path'), ''), logical_path), '\\', '/')) LIKE '%/recycle.bin/%'))");
 
     let kinds_filter = format!("({})", clauses.join(" OR "));
     format!(
@@ -425,7 +469,15 @@ fn recovery_safety_bounds_for_kind(kind: WindowsArtifactKind) -> RecoverySafetyB
             deadline: Some(std::time::Instant::now() + Duration::from_secs(60)),
         },
         WindowsArtifactKind::ScheduledTask => RecoverySafetyBounds {
-            max_bytes: Some(16 * 1024 * 1024),
+            max_bytes: Some(super::scheduled_task::MAX_SCHEDULED_TASK_SOURCE_BYTES as u64),
+            deadline: Some(std::time::Instant::now() + Duration::from_secs(30)),
+        },
+        WindowsArtifactKind::ActivitiesCache => RecoverySafetyBounds {
+            max_bytes: Some(super::windows_timeline::MAX_TIMELINE_SOURCE_BYTES),
+            deadline: Some(std::time::Instant::now() + Duration::from_secs(30)),
+        },
+        WindowsArtifactKind::RecycleBin => RecoverySafetyBounds {
+            max_bytes: Some(super::windows_recycle_bin::MAX_RECYCLE_BIN_SOURCE_BYTES),
             deadline: Some(std::time::Instant::now() + Duration::from_secs(30)),
         },
     }
@@ -1677,6 +1729,10 @@ fn classify_windows_source(
         || (base_name == "$usnjrnl" && stream_name == "$j")
     {
         Some(WindowsArtifactKind::UsnJournal)
+    } else if name == "activitiescache.db" || path.ends_with("/activitiescache.db") {
+        Some(WindowsArtifactKind::ActivitiesCache)
+    } else if is_recycle_bin_i_file(&name, &path) {
+        Some(WindowsArtifactKind::RecycleBin)
     } else {
         None
     }
@@ -1688,6 +1744,15 @@ fn normalize_windows_path_for_matching(path: &str) -> String {
         normalized.insert(0, '/');
     }
     normalized
+}
+
+fn is_recycle_bin_i_file(name: &str, path: &str) -> bool {
+    let normalized = normalize_windows_path_for_matching(path);
+    if !normalized.contains("/$recycle.bin/") && !normalized.contains("/recycle.bin/") {
+        return false;
+    }
+    let filename = normalized.split('/').last().unwrap_or(name);
+    filename.starts_with("$i")
 }
 
 fn is_scheduled_task_path(path: &str) -> bool {
@@ -1730,6 +1795,8 @@ fn pass_safety_bounds() -> serde_json::Value {
         "jumplist_diagnostic_sample_limit": jump.diagnostic_sample_limit,
         "jumplist_embedded_lnk_spooling": "one embedded LNK temporary file at a time",
         "scheduled_task_max_source_bytes": super::scheduled_task::MAX_SCHEDULED_TASK_SOURCE_BYTES,
+        "activities_cache_max_source_bytes": super::windows_timeline::MAX_TIMELINE_SOURCE_BYTES,
+        "recycle_bin_max_source_bytes": super::windows_recycle_bin::MAX_RECYCLE_BIN_SOURCE_BYTES,
         "pass_diagnostic_sample_limit": DIAGNOSTIC_SAMPLE_LIMIT,
     })
 }
@@ -1756,6 +1823,12 @@ fn source_supported_scope(kind: WindowsArtifactKind) -> &'static str {
         }
         WindowsArtifactKind::ScheduledTask => {
             "One indexed, recoverable Windows Task Scheduler XML definition; registration, principals, settings, triggers, and actions are decoded without executing the task"
+        }
+        WindowsArtifactKind::ActivitiesCache => {
+            "One indexed, recoverable Windows Timeline ActivitiesCache.db SQLite database; user engagements, app launches, active focus durations, and clipboard events are decoded into structured records"
+        }
+        WindowsArtifactKind::RecycleBin => {
+            "One indexed, recoverable Windows Recycle Bin $I deletion metadata index file; original file path, file size, deletion timestamp, and associated user SID are decoded into structured records"
         }
     }
 }
@@ -1876,6 +1949,12 @@ fn parse_source_to_staging_database(
         WindowsArtifactKind::UsnJournal => parse_usn_source(&tx, candidate, recovered_source)?,
         WindowsArtifactKind::ScheduledTask => {
             parse_scheduled_task_source(&tx, candidate, recovered_source)?
+        }
+        WindowsArtifactKind::ActivitiesCache => {
+            parse_activities_cache_source(&tx, candidate, recovered_source)?
+        }
+        WindowsArtifactKind::RecycleBin => {
+            parse_recycle_bin_source(&tx, candidate, recovered_source)?
         }
     };
     tx.commit()
@@ -2223,6 +2302,167 @@ fn parse_scheduled_task_source(
             "task_xml_source_encoding": parsed.source_encoding,
             "task_xml_source_had_byte_order_mark": parsed.source_had_byte_order_mark,
             "task_default_coverage_cap": null,
+        }),
+    })
+}
+
+fn parse_activities_cache_source(
+    tx: &Transaction<'_>,
+    candidate: &WindowsArtifactCandidate,
+    staging_path: &Path,
+) -> Result<SourceParseSummary> {
+    let parsed = super::windows_timeline::parse_timeline_database(staging_path)
+        .with_context(|| format!("parsing ActivitiesCache.db {}", candidate.source_path_exact))?;
+
+    let mut diagnostics = DiagnosticAccumulator::default();
+    for err in &parsed.parse_errors {
+        diagnostics.push(source_diagnostic(
+            candidate.entry_id,
+            candidate.kind,
+            &candidate.source_path_exact,
+            err.clone(),
+        ));
+    }
+
+    let mut derived_entries = 0_u64;
+    let mut text_segments = 0_u64;
+
+    for (index, record) in parsed.records.iter().enumerate() {
+        let ordinal = (index as u64).saturating_add(1);
+        let display_name = record
+            .display_text
+            .clone()
+            .or_else(|| record.app_display_name.clone())
+            .or_else(|| record.application.clone())
+            .unwrap_or_else(|| format!("{}-{}", record.activity_type_name, record.activity_id));
+        let logical_path = derived_logical_path(candidate, "timeline", ordinal, &display_name);
+
+        let metadata = serde_json::json!({
+            "artifact_kind": "windows_timeline_record",
+            "parser": WINDOWS_ARTIFACT_PARSER_NAME,
+            "supported_scope": source_supported_scope(candidate.kind),
+            "activity_id": record.activity_id,
+            "application": record.application,
+            "app_platform": record.app_platform,
+            "app_activity_id": record.app_activity_id,
+            "activity_type": record.activity_type,
+            "activity_type_name": record.activity_type_name,
+            "activity_status": record.activity_status,
+            "parent_activity_id": record.parent_activity_id,
+            "tag": record.tag,
+            "group": record.group,
+            "match_id": record.match_id,
+            "start_time_utc": record.start_time_utc,
+            "end_time_utc": record.end_time_utc,
+            "last_modified_utc": record.last_modified_utc,
+            "expiration_time_utc": record.expiration_time_utc,
+            "artifact_time_utc": record.start_time_utc.as_ref().or(record.end_time_utc.as_ref()),
+            "display_text": record.display_text,
+            "app_display_name": record.app_display_name,
+            "description": record.description,
+            "activation_uri": record.activation_uri,
+            "content_url": record.content_url,
+            "active_duration_seconds": record.active_duration_seconds,
+            "user_timezone": record.user_timezone,
+            "reporting_app": record.reporting_app,
+            "clipboard_text": record.clipboard_text,
+            "payload": record.payload_json,
+            "package_name": record.package_name,
+        });
+
+        let search_text =
+            serde_json::to_string(&metadata).context("serializing timeline searchable metadata")?;
+
+        insert_derived_entry(
+            tx,
+            candidate,
+            &logical_path,
+            &display_name,
+            "record",
+            metadata,
+            &search_text,
+        )?;
+
+        derived_entries = derived_entries.saturating_add(1);
+        text_segments = text_segments.saturating_add(1);
+    }
+
+    Ok(SourceParseSummary {
+        partial: !parsed.parse_errors.is_empty(),
+        derived_entries,
+        text_segments,
+        diagnostics,
+        details: serde_json::json!({
+            "timeline_activities_total": parsed.total_activities,
+            "timeline_type_counts": parsed.type_counts,
+            "timeline_parse_errors": parsed.parse_errors,
+        }),
+    })
+}
+
+fn parse_recycle_bin_source(
+    tx: &Transaction<'_>,
+    candidate: &WindowsArtifactCandidate,
+    staging_path: &Path,
+) -> Result<SourceParseSummary> {
+    let record = super::windows_recycle_bin::parse_recycle_bin_file(
+        staging_path,
+        &candidate.name,
+        &candidate.source_path_exact,
+    )
+    .with_context(|| {
+        format!(
+            "parsing Recycle Bin $I file {}",
+            candidate.source_path_exact
+        )
+    })?;
+
+    let diagnostics = DiagnosticAccumulator::default();
+
+    let display_name = format!("{} ({})", record.original_filename, candidate.name);
+    let logical_path = derived_logical_path(candidate, "recycle_bin", 1, &record.original_filename);
+
+    let metadata = serde_json::json!({
+        "artifact_kind": "windows_recycle_bin_record",
+        "parser": WINDOWS_ARTIFACT_PARSER_NAME,
+        "supported_scope": source_supported_scope(candidate.kind),
+        "format_version": record.format_version,
+        "original_file_size": record.original_file_size,
+        "deletion_timestamp_filetime": record.deletion_timestamp_filetime,
+        "deletion_timestamp_utc": record.deletion_timestamp_utc,
+        "artifact_time_utc": record.deletion_timestamp_utc,
+        "original_path": record.original_path,
+        "original_filename": record.original_filename,
+        "original_extension": record.original_extension,
+        "data_file_name": record.data_file_name,
+        "user_sid": record.user_sid,
+    });
+
+    let search_text =
+        serde_json::to_string(&metadata).context("serializing Recycle Bin searchable metadata")?;
+
+    insert_derived_entry(
+        tx,
+        candidate,
+        &logical_path,
+        &display_name,
+        "record",
+        metadata,
+        &search_text,
+    )?;
+
+    Ok(SourceParseSummary {
+        partial: false,
+        derived_entries: 1,
+        text_segments: 1,
+        diagnostics,
+        details: serde_json::json!({
+            "format_version": record.format_version,
+            "original_file_size": record.original_file_size,
+            "deletion_timestamp_utc": record.deletion_timestamp_utc,
+            "original_path": record.original_path,
+            "data_file_name": record.data_file_name,
+            "user_sid": record.user_sid,
         }),
     })
 }
@@ -5236,6 +5476,34 @@ mod tests {
                 &empty,
             ),
             Some(WindowsArtifactKind::ScheduledTask)
+        );
+        assert_eq!(
+            classify_windows_source(
+                "ActivitiesCache.db",
+                "Users\\Alice\\AppData\\Local\\ConnectedDevicesPlatform\\L.Alice\\ActivitiesCache.db",
+                &empty,
+            ),
+            Some(WindowsArtifactKind::ActivitiesCache)
+        );
+        assert_eq!(
+            classify_windows_source(
+                "$IGCCV6M.xlsx",
+                "C:\\$Recycle.Bin\\S-1-5-21-1234567890-123456789-123456789-1001\\$IGCCV6M.xlsx",
+                &empty,
+            ),
+            Some(WindowsArtifactKind::RecycleBin)
+        );
+        assert_eq!(
+            classify_windows_source("$i123456.txt", "recycle.bin/s-1-5-18/$i123456.txt", &empty,),
+            Some(WindowsArtifactKind::RecycleBin)
+        );
+        assert_eq!(
+            classify_windows_source(
+                "$RGCCV6M.xlsx",
+                "C:\\$Recycle.Bin\\S-1-5-21-1234567890-123456789-123456789-1001\\$RGCCV6M.xlsx",
+                &empty,
+            ),
+            None
         );
         assert_eq!(
             classify_windows_source(
