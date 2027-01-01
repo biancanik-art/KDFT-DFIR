@@ -56,6 +56,12 @@ pub fn emit_rerun_directives() {
     println!("cargo:rerun-if-env-changed={PUBLISHER_ENV}");
 }
 
+/// Product name embedded in every KDFT executable (matches the `NOTICE`
+/// heading).
+pub fn product_name() -> &'static str {
+    PRODUCT_NAME
+}
+
 /// Embeds the `VERSIONINFO` resource for the package currently being built.
 /// Does nothing on non-Windows hosts. On failure the error describes what
 /// could not be compiled so `build.rs` can fail the build with a diagnostic.
@@ -76,7 +82,7 @@ fn embed_windows(metadata: &ExecutableMetadata) -> std::io::Result<()> {
     let package_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
     let mut resource = winresource::WindowsResource::new();
     resource
-        .set("ProductName", PRODUCT_NAME)
+        .set("ProductName", product_name())
         .set("FileDescription", metadata.file_description)
         .set("CompanyName", &company_name())
         .set("InternalName", metadata.internal_name)
