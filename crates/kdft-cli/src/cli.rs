@@ -633,6 +633,21 @@ pub struct DeepSearchArgs {
     /// syntax prefixes in query (exact:, word:) also select match mode.
     #[arg(long, value_enum)]
     pub match_mode: Option<CliSearchMatchMode>,
+    /// Restrict hits to entries with any stored evidence timestamp at or after
+    /// this instant (RFC3339, e.g. 2026-01-31T00:00:00Z; offsets are converted
+    /// to UTC). Open-ended when omitted. Hits without any timestamp are kept
+    /// and counted unless --exclude-undated is given.
+    #[arg(long)]
+    pub from_utc: Option<String>,
+    /// Restrict hits to entries with any stored evidence timestamp at or before
+    /// this instant (RFC3339). Open-ended when omitted.
+    #[arg(long)]
+    pub to_utc: Option<String>,
+    /// Drop hits that carry no evidence timestamp while a timeframe is active.
+    /// By default such hits are returned so nothing is silently lost; the JSON
+    /// summary reports how many undated hits were returned.
+    #[arg(long)]
+    pub exclude_undated: bool,
     #[arg(long)]
     pub json: bool,
 }

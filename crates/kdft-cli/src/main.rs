@@ -342,6 +342,9 @@ mod tests {
             category: None,
             file_types: None,
             match_mode: None,
+            from_utc: None,
+            to_utc: None,
+            exclude_undated: false,
             json: false,
         };
         let mut names = Vec::new();
@@ -361,6 +364,203 @@ mod tests {
         assert_eq!(limited.results_returned, 2);
         assert_eq!(limited.stop_reason, Some("examiner_result_limit"));
         assert!(limited.continuation.is_some());
+
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// `kdft search deep --from-utc ... --to-utc ... --json`: dated hits are
+    /// filtered by instant, undated hits are returned and counted unless the
+    /// examiner opts out, and the summary carries the timeframe accounting.
+    #[test]
+    fn deep_search_cli_timeframe_filters_dated_hits_and_preserves_undated_hits() -> Result<()> {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "kdft-cli-timeframe-{}-{unique}",
+            std::process::id()
+        ));
+        let evidence = root.join("evidence");
+        fs::create_dir_all(&evidence)?;
+        fs::write(evidence.join("needle-in-window.txt"), b"data")?;
+        fs::write(evidence.join("needle-out-of-window.txt"), b"data")?;
+        let set_modified = |path: &std::path::Path, iso: &str| -> Result<()> {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)?
+                .set_modified(chrono::DateTime::parse_from_rfc3339(iso)?.into())?;
+            Ok(())
+        };
+        set_modified(
+            &evidence.join("needle-in-window.txt"),
+            "2026-03-15T12:00:00Z",
+        )?;
+        set_modified(
+            &evidence.join("needle-out-of-window.txt"),
+            "2025-03-15T12:00:00Z",
+        )?;
+        let case = root.join("case.kdft.sqlite");
+        create_case(
+            &case,
+            CreateCaseOptions {
+                name: "CLI timeframe search".to_string(),
+                examiner_name: None,
+                case_number: None,
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )?;
+        let evidence_id = add_evidence(
+            &case,
+            AddEvidenceOptions {
+                path: evidence,
+                kind: EvidenceKind::Folder,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )?;
+        kdft_case::process_evidence(
+            &case,
+            kdft_case::ProcessEvidenceOptions {
+                evidence_id,
+                max_entries: 100,
+            },
+        )?;
+        // An artifact record without any evidence timestamp.
+        let conn = kdft_case::open_existing_case(&case)?;
+        conn.execute(
+            "INSERT INTO filesystem_entries(
+                 case_id, evidence_id, logical_path, name, entry_kind, metadata_json)
+             VALUES (?1, ?2, '/Records/needle-undated-record', 'needle-undated-record', 'record', ?3)",
+            rusqlite::params![
+                kdft_case::active_case_id(&conn)?,
+                evidence_id,
+                serde_json::json!({ "artifact_kind": "test_record", "note": "undated" }).to_string()
+            ],
+        )?;
+        drop(conn);
+
+        let evidence_id_text = evidence_id.to_string();
+        let parse = |extra: &[&str]| -> DeepSearchArgs {
+            let mut argv = vec![
+                "kdft",
+                "search",
+                "deep",
+                "--case",
+                case.to_str().unwrap(),
+                "--query",
+                "needle",
+                "--evidence-id",
+                evidence_id_text.as_str(),
+                "--json",
+            ];
+            argv.extend_from_slice(extra);
+            let cli = Cli::try_parse_from(argv).expect("search arguments should parse");
+            match cli.command {
+                Command::Search {
+                    command: SearchCommand::Deep(args),
+                } => args,
+                _ => panic!("expected search deep command"),
+            }
+        };
+        let run = |args: &DeepSearchArgs| -> Result<(Vec<String>, serde_json::Value)> {
+            let mut names = Vec::new();
+            let summary = run_deep_search_pages(args, |result| {
+                names.push(result.display_name.clone());
+                Ok(())
+            })?;
+            names.sort();
+            Ok((names, serde_json::to_value(&summary)?))
+        };
+
+        // Default: undated hits are kept and counted, out-of-window hits are dropped.
+        let (names, summary) = run(&parse(&[
+            "--from-utc",
+            "2026-03-01T00:00:00Z",
+            "--to-utc",
+            "2026-03-31T23:59:59Z",
+        ]))?;
+        assert!(
+            names.contains(&"needle-in-window.txt".to_string()),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&"needle-undated-record".to_string()),
+            "{names:?}"
+        );
+        assert!(
+            !names.contains(&"needle-out-of-window.txt".to_string()),
+            "{names:?}"
+        );
+        assert_eq!(names.len(), 2);
+        let frame = &summary["timeframe"];
+        assert_eq!(frame["from_utc"], "2026-03-01T00:00:00.000000000");
+        assert_eq!(frame["to_utc"], "2026-03-31T23:59:59.000000000");
+        assert_eq!(frame["exclude_undated"], false);
+        assert_eq!(frame["undated_results_returned"], 1);
+        assert_eq!(frame["dated_results_returned"], 1);
+        assert_eq!(summary["results_returned"], 2);
+        assert_eq!(summary["complete"], true);
+
+        // Explicit opt-out drops only the undated hit.
+        let (names, summary) = run(&parse(&[
+            "--from-utc",
+            "2026-03-01T00:00:00Z",
+            "--to-utc",
+            "2026-03-31T23:59:59Z",
+            "--exclude-undated",
+        ]))?;
+        assert_eq!(names, vec!["needle-in-window.txt".to_string()]);
+        assert_eq!(summary["timeframe"]["exclude_undated"], true);
+        assert_eq!(summary["timeframe"]["undated_results_returned"], 0);
+
+        // A non-UTC offset is converted before filtering.
+        let (names, summary) = run(&parse(&[
+            "--from-utc",
+            "2026-03-01T02:00:00+02:00",
+            "--to-utc",
+            "2026-03-31T23:59:59Z",
+            "--exclude-undated",
+        ]))?;
+        assert_eq!(names, vec!["needle-in-window.txt".to_string()]);
+        assert_eq!(
+            summary["timeframe"]["from_utc"],
+            "2026-03-01T00:00:00.000000000"
+        );
+
+        // Open-ended window: everything on or before the bound. (A lower bound
+        // alone would also match the files' creation time, which is today.)
+        let (names, summary) = run(&parse(&["--to-utc", "2025-12-31T23:59:59Z"]))?;
+        assert_eq!(
+            names,
+            vec![
+                "needle-out-of-window.txt".to_string(),
+                "needle-undated-record".to_string()
+            ]
+        );
+        assert_eq!(summary["timeframe"]["from_utc"], serde_json::Value::Null);
+        assert_eq!(summary["timeframe"]["undated_results_returned"], 1);
+
+        // No timeframe: no `timeframe` block and nothing is filtered.
+        let (names, summary) = run(&parse(&[]))?;
+        assert_eq!(names.len(), 3);
+        assert!(summary["timeframe"].is_null());
+
+        // Invalid usage fails before any output with a clear diagnosis.
+        let error = run(&parse(&["--exclude-undated"])).expect_err("opt-out without a window");
+        assert!(format!("{error:#}").contains("requires a timeframe"));
+        let error = run(&parse(&["--from-utc", "March 2026"])).expect_err("malformed bound");
+        assert!(format!("{error:#}").contains("RFC3339"));
+        let error = run(&parse(&[
+            "--from-utc",
+            "2026-04-01T00:00:00Z",
+            "--to-utc",
+            "2026-03-01T00:00:00Z",
+        ]))
+        .expect_err("inverted window");
+        assert!(format!("{error:#}").contains("later than"));
 
         let _ = fs::remove_dir_all(root);
         Ok(())

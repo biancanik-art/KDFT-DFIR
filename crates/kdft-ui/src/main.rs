@@ -5310,6 +5310,9 @@ fn api_deep_search(body: &mut [u8]) -> Result<kdft_case::DeepSearchPage> {
                 })
                 .filter(|list| !list.is_empty()),
             match_mode: request.match_mode,
+            from_utc: None,
+            to_utc: None,
+            exclude_undated: false,
         },
         request.cursor,
         page_size,

@@ -1362,6 +1362,9 @@ pub(crate) fn api_wb_search_deep(body: &mut [u8]) -> Result<Value> {
                 })
                 .filter(|v| !v.is_empty()),
             match_mode: req.match_mode,
+            from_utc: None,
+            to_utc: None,
+            exclude_undated: false,
         },
         req.cursor,
         page_size,

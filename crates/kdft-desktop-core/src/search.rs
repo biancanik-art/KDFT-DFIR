@@ -132,6 +132,9 @@ impl NativeSearchService {
             category: query.category.clone(),
             file_types: query.file_types.clone(),
             match_mode: Some(query.match_mode.into()),
+            from_utc: None,
+            to_utc: None,
+            exclude_undated: false,
         };
 
         let mut results = Vec::new();

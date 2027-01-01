@@ -1151,6 +1151,17 @@ pub struct DeepSearchOptions {
     pub file_types: Option<Vec<String>>,
     /// Matching rule for names and paths: contains (substring), exact, or whole-word.
     pub match_mode: Option<SearchMatchMode>,
+    /// Restrict hits to entries with at least one stored evidence timestamp
+    /// (any [`TIMELINE_TIME_FIELD_KEYS`] field) at or after this instant.
+    /// RFC3339; non-UTC offsets are converted. Open-ended when omitted.
+    pub from_utc: Option<String>,
+    /// Restrict hits to entries with at least one stored evidence timestamp at
+    /// or before this instant. RFC3339; non-UTC offsets are converted.
+    pub to_utc: Option<String>,
+    /// Drop entries that carry no parseable evidence timestamp while a
+    /// timeframe is set. By default undated hits are returned - never
+    /// silently discarded - and counted in [`DeepSearchPage::undated_results`].
+    pub exclude_undated: bool,
 }
 
 impl Default for DeepSearchOptions {
@@ -1164,7 +1175,75 @@ impl Default for DeepSearchOptions {
             category: None,
             file_types: None,
             match_mode: None,
+            from_utc: None,
+            to_utc: None,
+            exclude_undated: false,
         }
+    }
+}
+
+/// A validated, UTC-normalised inclusive timeframe for Deep Search. Bounds
+/// use the same canonical `YYYY-MM-DDTHH:MM:SS.fffffffff` key as the stored
+/// timestamps, so offset styles (`Z` vs `+00:00`) compare by instant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeepSearchTimeframe {
+    pub from_utc: Option<String>,
+    pub to_utc: Option<String>,
+    pub exclude_undated: bool,
+}
+
+impl DeepSearchTimeframe {
+    /// Validates the examiner-supplied RFC3339 bounds, converts them to UTC
+    /// and rejects an inverted window or `exclude_undated` without a window.
+    pub fn parse(
+        from_utc: Option<&str>,
+        to_utc: Option<&str>,
+        exclude_undated: bool,
+    ) -> Result<Option<Self>> {
+        let from = Self::normalize(from_utc, "start")?;
+        let to = Self::normalize(to_utc, "end")?;
+        if from.is_none() && to.is_none() {
+            if exclude_undated {
+                bail!("excluding undated entries requires a timeframe (from_utc or to_utc)");
+            }
+            return Ok(None);
+        }
+        if let (Some(from), Some(to)) = (from.as_deref(), to.as_deref()) {
+            if from > to {
+                bail!("timeframe start {from} is later than timeframe end {to}");
+            }
+        }
+        Ok(Some(Self {
+            from_utc: from,
+            to_utc: to,
+            exclude_undated,
+        }))
+    }
+
+    fn normalize(value: Option<&str>, bound: &str) -> Result<Option<String>> {
+        let Some(raw) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(None);
+        };
+        let parsed = DateTime::parse_from_rfc3339(raw).with_context(|| {
+            format!("timeframe {bound} must be an RFC3339 timestamp, for example 2026-01-31T23:59:59Z (got {raw:?})")
+        })?;
+        Ok(Some(
+            parsed
+                .with_timezone(&Utc)
+                .format("%Y-%m-%dT%H:%M:%S.%9f")
+                .to_string(),
+        ))
+    }
+}
+
+impl DeepSearchOptions {
+    /// Validates any timeframe supplied on these options.
+    pub fn timeframe(&self) -> Result<Option<DeepSearchTimeframe>> {
+        DeepSearchTimeframe::parse(
+            self.from_utc.as_deref(),
+            self.to_utc.as_deref(),
+            self.exclude_undated,
+        )
     }
 }
 
@@ -1243,6 +1322,11 @@ pub struct DeepSearchPage {
     /// at the first result not present in this response.
     pub page_size: usize,
     pub coverage: DeepSearchCoverage,
+    /// Number of results in this page that carry no evidence timestamp. Such
+    /// hits are returned by default while a timeframe filter is active so no
+    /// record is silently lost; always 0 without a timeframe (or when
+    /// `exclude_undated` is set, because none are returned).
+    pub undated_results: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -15146,6 +15230,9 @@ fn deep_search_record_context_json(metadata_json: &str) -> Option<DeepSearchReco
 }
 
 fn deep_search_scope_token(options: &DeepSearchOptions, max_file_bytes: u64) -> Result<String> {
+    // Serialize the validated, UTC-normalised timeframe so two spellings of
+    // the same instant share one continuation scope.
+    let timeframe = options.timeframe()?;
     serde_json::to_string(&(
         "rowid-scan-v2",
         options.query.trim(),
@@ -15155,6 +15242,7 @@ fn deep_search_scope_token(options: &DeepSearchOptions, max_file_bytes: u64) -> 
         options.category.as_deref(),
         options.file_types.as_deref(),
         options.match_mode,
+        timeframe.as_ref(),
     ))
     .context("serializing Deep Search continuation scope")
 }
@@ -15263,7 +15351,38 @@ pub fn deep_search_page_with_cancel(
     )
 }
 
+/// Validates the timeframe, runs the paged scan, then reports how many of the
+/// returned hits are undated (see [`DeepSearchPage::undated_results`]).
 fn deep_search_page_impl(
+    case_path: &Path,
+    options: DeepSearchOptions,
+    cursor: Option<DeepSearchCursor>,
+    page_size: usize,
+    is_cancelled: &dyn Fn() -> bool,
+    allow_projection_backfill: bool,
+    busy_timeout_ms: u64,
+) -> Result<DeepSearchPage> {
+    // Fail on an invalid or inverted timeframe before any database work.
+    let timeframe = options.timeframe()?;
+    let mut page = deep_search_page_scan_impl(
+        case_path,
+        options,
+        cursor,
+        page_size,
+        is_cancelled,
+        allow_projection_backfill,
+        busy_timeout_ms,
+    )?;
+    if timeframe.is_some_and(|timeframe| !timeframe.exclude_undated) {
+        let conn = open_existing_case_read_only(case_path, busy_timeout_ms)?;
+        let case_id = active_case_id(&conn)?;
+        let entry_ids: Vec<i64> = page.results.iter().map(|result| result.entry_id).collect();
+        page.undated_results = deep_search_undated_entry_count(&conn, &entry_ids, case_id)?;
+    }
+    Ok(page)
+}
+
+fn deep_search_page_scan_impl(
     case_path: &Path,
     options: DeepSearchOptions,
     cursor: Option<DeepSearchCursor>,
@@ -15273,6 +15392,7 @@ fn deep_search_page_impl(
     busy_timeout_ms: u64,
 ) -> Result<DeepSearchPage> {
     check_deep_search_cancellation(is_cancelled)?;
+    let timeframe = options.timeframe()?;
     let (resolved_query, match_mode) =
         resolve_search_query_and_match_mode(&options.query, options.match_mode);
     let query = resolved_query.trim();
@@ -15334,7 +15454,8 @@ fn deep_search_page_impl(
     if let Some(evidence_id) = options.evidence_id {
         ensure_evidence_source(&conn, case_id, evidence_id)?;
     }
-    let scope = SearchScope::new(options.category.as_deref(), options.file_types.as_deref())?;
+    let scope = SearchScope::new(options.category.as_deref(), options.file_types.as_deref())?
+        .with_timeframe(timeframe.as_ref());
     let query_lower = query.to_ascii_lowercase();
     let mut results = Vec::new();
     let mut scan_windows = 0_usize;
@@ -15349,6 +15470,7 @@ fn deep_search_page_impl(
                 complete: false,
                 page_size,
                 coverage: deep_search_coverage(),
+                undated_results: 0,
             });
         }
         let phase_limit = remaining
@@ -15448,6 +15570,7 @@ fn deep_search_page_impl(
                 complete: false,
                 page_size,
                 coverage: deep_search_coverage(),
+                undated_results: 0,
             });
         }
         results.extend(batch.results);
@@ -15468,6 +15591,7 @@ fn deep_search_page_impl(
                         complete: false,
                         page_size,
                         coverage: deep_search_coverage(),
+                        undated_results: 0,
                     });
                 }
                 continue;
@@ -15480,6 +15604,7 @@ fn deep_search_page_impl(
                 complete: true,
                 page_size,
                 coverage: deep_search_coverage(),
+                undated_results: 0,
             });
         };
         phase = next_phase;
@@ -15503,6 +15628,7 @@ fn deep_search_page_impl(
                     complete: true,
                     page_size,
                     coverage: deep_search_coverage(),
+                    undated_results: 0,
                 });
             }
             return Ok(DeepSearchPage {
@@ -15511,8 +15637,430 @@ fn deep_search_page_impl(
                 complete: false,
                 page_size,
                 coverage: deep_search_coverage(),
+                undated_results: 0,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod deep_search_timeframe_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempCase {
+        root: PathBuf,
+        case_path: PathBuf,
+        evidence_id: i64,
+    }
+
+    impl TempCase {
+        /// A processed folder-evidence case seeded with dated and undated
+        /// `needle*` records that all match a path search for `needle`.
+        fn build(label: &str) -> Result<Self> {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "kdft-timeframe-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let evidence = root.join("evidence");
+            fs::create_dir_all(&evidence)?;
+            let case_path = root.join("case.kdft.sqlite");
+            create_case(
+                &case_path,
+                CreateCaseOptions {
+                    name: format!("Timeframe {label}"),
+                    examiner_name: None,
+                    case_number: None,
+                    case_type: None,
+                    description: None,
+                    default_export_folder: None,
+                    temporary_folder: None,
+                    index_folder: None,
+                },
+            )?;
+            let evidence_id = add_evidence(
+                &case_path,
+                AddEvidenceOptions {
+                    path: evidence,
+                    kind: EvidenceKind::Folder,
+                    read_file_system_requested: true,
+                    notes: None,
+                },
+            )?;
+            process_evidence(
+                &case_path,
+                ProcessEvidenceOptions {
+                    evidence_id,
+                    max_entries: 100,
+                },
+            )?;
+
+            let conn = open_existing_case(&case_path)?;
+            let case_id = active_case_id(&conn)?;
+            let mut insert = conn.prepare(
+                "INSERT INTO filesystem_entries(
+                     case_id, evidence_id, logical_path, name, entry_kind, metadata_json)
+                 VALUES (?1, ?2, ?3, ?4, 'record', ?5)",
+            )?;
+            for (slug, metadata) in [
+                (
+                    "dated-in-window",
+                    serde_json::json!({ "artifact_kind": "test_record",
+                        "artifact_time_utc": "2026-03-10T08:00:00Z" }),
+                ),
+                (
+                    "dated-before-window",
+                    serde_json::json!({ "artifact_kind": "test_record",
+                        "artifact_time_utc": "2026-01-05T08:00:00Z" }),
+                ),
+                (
+                    "dated-after-window",
+                    serde_json::json!({ "artifact_kind": "test_record",
+                        "modified_utc": "2026-06-01T00:00:00Z" }),
+                ),
+                (
+                    "offset-normalised-in-window",
+                    serde_json::json!({ "artifact_kind": "test_record",
+                        "visit_time_utc": "2026-03-20T10:00:00+02:00" }),
+                ),
+                (
+                    "boundary-start",
+                    serde_json::json!({ "artifact_kind": "test_record",
+                        "artifact_time_utc": "2026-03-01T00:00:00Z" }),
+                ),
+                (
+                    "boundary-end",
+                    serde_json::json!({ "artifact_kind": "test_record",
+                        "artifact_time_utc": "2026-03-31T23:59:59Z" }),
+                ),
+                (
+                    "undated",
+                    serde_json::json!({ "artifact_kind": "test_record",
+                        "note": "no evidence timestamp on this record" }),
+                ),
+            ] {
+                insert.execute(params![
+                    case_id,
+                    evidence_id,
+                    format!("/Timeframe/needle-{slug}"),
+                    format!("needle-{slug}"),
+                    metadata.to_string(),
+                ])?;
+            }
+            drop(insert);
+            drop(conn);
+            Ok(Self {
+                root,
+                case_path,
+                evidence_id,
+            })
+        }
+
+        fn options(
+            &self,
+            from: Option<&str>,
+            to: Option<&str>,
+            exclude_undated: bool,
+        ) -> DeepSearchOptions {
+            DeepSearchOptions {
+                query: "needle".to_string(),
+                evidence_id: Some(self.evidence_id),
+                include_content: false,
+                max_results: 100,
+                max_file_bytes: 4096,
+                category: None,
+                file_types: None,
+                match_mode: None,
+                from_utc: from.map(str::to_string),
+                to_utc: to.map(str::to_string),
+                exclude_undated,
+            }
+        }
+
+        /// Display names of every hit for the given options.
+        fn search(&self, options: DeepSearchOptions) -> Result<(Vec<String>, usize)> {
+            let mut names = Vec::new();
+            let mut undated = 0;
+            let mut cursor = None;
+            loop {
+                let page = deep_search_page(&self.case_path, options.clone(), cursor, 50)?;
+                undated += page.undated_results;
+                names.extend(
+                    page.results
+                        .iter()
+                        .map(|result| result.display_name.clone()),
+                );
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => {
+                        names.sort();
+                        return Ok((names, undated));
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for TempCase {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    const FROM: &str = "2026-03-01T00:00:00Z";
+    const TO: &str = "2026-03-31T23:59:59Z";
+
+    #[test]
+    fn timeframe_bounds_are_validated_and_normalised_to_utc() -> Result<()> {
+        assert_eq!(DeepSearchTimeframe::parse(None, None, false)?, None);
+        assert!(DeepSearchTimeframe::parse(None, None, true).is_err());
+        assert!(DeepSearchTimeframe::parse(Some("yesterday"), None, false).is_err());
+        assert!(DeepSearchTimeframe::parse(Some("2026-13-01T00:00:00Z"), None, false).is_err());
+        let inverted = DeepSearchTimeframe::parse(
+            Some("2026-02-01T00:00:00Z"),
+            Some("2026-01-01T00:00:00Z"),
+            false,
+        )
+        .expect_err("inverted window");
+        assert!(inverted.to_string().contains("later than"));
+
+        let frame = DeepSearchTimeframe::parse(
+            Some("2026-01-01T02:00:00+02:00"),
+            Some(" 2026-01-01T00:00:00.5Z "),
+            false,
+        )?
+        .expect("window");
+        assert_eq!(
+            frame.from_utc.as_deref(),
+            Some("2026-01-01T00:00:00.000000000")
+        );
+        assert_eq!(
+            frame.to_utc.as_deref(),
+            Some("2026-01-01T00:00:00.500000000")
+        );
+
+        let open_start = DeepSearchTimeframe::parse(None, Some(TO), false)?.expect("window");
+        assert_eq!(open_start.from_utc, None);
+        Ok(())
+    }
+
+    #[test]
+    fn timeframe_keeps_in_window_and_undated_hits_and_drops_out_of_window_hits() -> Result<()> {
+        let case = TempCase::build("window")?;
+        let (everything, undated_without_frame) = case.search(case.options(None, None, false))?;
+        assert_eq!(
+            undated_without_frame, 0,
+            "undated is only tallied with a timeframe"
+        );
+        for slug in [
+            "needle-dated-in-window",
+            "needle-dated-before-window",
+            "needle-dated-after-window",
+            "needle-offset-normalised-in-window",
+            "needle-boundary-start",
+            "needle-boundary-end",
+            "needle-undated",
+        ] {
+            assert!(
+                everything.iter().any(|name| name == slug),
+                "{slug} missing without a timeframe"
+            );
+        }
+
+        let (names, undated) = case.search(case.options(Some(FROM), Some(TO), false))?;
+        for slug in [
+            "needle-dated-in-window",
+            "needle-offset-normalised-in-window",
+            "needle-boundary-start",
+            "needle-boundary-end",
+            "needle-undated",
+        ] {
+            assert!(
+                names.iter().any(|name| name == slug),
+                "{slug} should match {FROM}..{TO}"
+            );
+        }
+        for slug in ["needle-dated-before-window", "needle-dated-after-window"] {
+            assert!(
+                !names.iter().any(|name| name == slug),
+                "{slug} is outside the window"
+            );
+        }
+        assert_eq!(undated, 1, "the undated hit is returned and counted");
+        assert_eq!(names.len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn timeframe_exclude_undated_drops_only_undated_hits() -> Result<()> {
+        let case = TempCase::build("exclude")?;
+        let (names, undated) = case.search(case.options(Some(FROM), Some(TO), true))?;
+        assert!(!names.iter().any(|name| name == "needle-undated"));
+        assert_eq!(undated, 0);
+        assert_eq!(names.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn open_ended_timeframes_bound_one_side_only() -> Result<()> {
+        let case = TempCase::build("open")?;
+        let (names, undated) =
+            case.search(case.options(Some("2026-06-01T00:00:00Z"), None, false))?;
+        assert!(names.iter().any(|name| name == "needle-dated-after-window"));
+        assert!(!names.iter().any(|name| name == "needle-dated-in-window"));
+        assert!(names.iter().any(|name| name == "needle-undated"));
+        assert_eq!(undated, 1);
+
+        let (names, _) = case.search(case.options(None, Some("2026-01-31T23:59:59Z"), true))?;
+        assert_eq!(names, vec!["needle-dated-before-window".to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_timeframe_fails_before_searching() -> Result<()> {
+        let case = TempCase::build("invalid")?;
+        let error = deep_search_page(
+            &case.case_path,
+            case.options(Some("not-a-date"), None, false),
+            None,
+            10,
+        )
+        .expect_err("malformed bound");
+        assert!(error.to_string().contains("RFC3339"));
+        let error = deep_search_page(
+            &case.case_path,
+            case.options(Some(TO), Some(FROM), false),
+            None,
+            10,
+        )
+        .expect_err("inverted window");
+        assert!(error.to_string().contains("later than"));
+        let error = deep_search_page(&case.case_path, case.options(None, None, true), None, 10)
+            .expect_err("exclude without a window");
+        assert!(error.to_string().contains("requires a timeframe"));
+        Ok(())
+    }
+
+    #[test]
+    fn continuation_is_bound_to_the_timeframe() -> Result<()> {
+        let case = TempCase::build("cursor")?;
+        // Force a small page so a continuation exists.
+        let first = deep_search_page(
+            &case.case_path,
+            case.options(Some(FROM), Some(TO), false),
+            None,
+            1,
+        )?;
+        let Some(cursor) = first.next_cursor else {
+            return Ok(());
+        };
+        let error = deep_search_page(
+            &case.case_path,
+            case.options(None, None, false),
+            Some(cursor.clone()),
+            10,
+        )
+        .expect_err("cursor from a timeframe search cannot resume an unfiltered search");
+        assert!(error
+            .to_string()
+            .contains("does not match this query or scope"));
+        // The same instant spelled with an offset shares the continuation scope.
+        let resumed = deep_search_page(
+            &case.case_path,
+            case.options(Some("2026-03-01T02:00:00+02:00"), Some(TO), false),
+            Some(cursor),
+            10,
+        )?;
+        assert!(resumed.results.len() + first.results.len() >= 4);
+        Ok(())
+    }
+
+    #[test]
+    fn real_filesystem_entries_are_filtered_by_their_recorded_timestamps() -> Result<()> {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("kdft-timeframe-real-{}-{seq}", std::process::id()));
+        let evidence = root.join("evidence");
+        fs::create_dir_all(&evidence)?;
+        let inside = evidence.join("needle-inside.txt");
+        let outside = evidence.join("needle-outside.txt");
+        fs::write(&inside, b"inside")?;
+        fs::write(&outside, b"outside")?;
+        let set_modified = |path: &Path, iso: &str| -> Result<()> {
+            let file = fs::OpenOptions::new().write(true).open(path)?;
+            file.set_modified(DateTime::parse_from_rfc3339(iso)?.into())?;
+            Ok(())
+        };
+        set_modified(&inside, "2026-03-15T12:00:00Z")?;
+        set_modified(&outside, "2025-03-15T12:00:00Z")?;
+        let case_path = root.join("case.kdft.sqlite");
+        create_case(
+            &case_path,
+            CreateCaseOptions {
+                name: "Timeframe real files".to_string(),
+                examiner_name: None,
+                case_number: None,
+                case_type: None,
+                description: None,
+                default_export_folder: None,
+                temporary_folder: None,
+                index_folder: None,
+            },
+        )?;
+        let evidence_id = add_evidence(
+            &case_path,
+            AddEvidenceOptions {
+                path: evidence.clone(),
+                kind: EvidenceKind::Folder,
+                read_file_system_requested: true,
+                notes: None,
+            },
+        )?;
+        process_evidence(
+            &case_path,
+            ProcessEvidenceOptions {
+                evidence_id,
+                max_entries: 100,
+            },
+        )?;
+
+        let mut options = DeepSearchOptions {
+            query: "needle".to_string(),
+            evidence_id: Some(evidence_id),
+            include_content: false,
+            max_results: 100,
+            max_file_bytes: 4096,
+            category: None,
+            file_types: None,
+            match_mode: None,
+            from_utc: Some(FROM.to_string()),
+            to_utc: Some(TO.to_string()),
+            exclude_undated: true,
+        };
+        let page = deep_search_page(&case_path, options.clone(), None, 100)?;
+        let names: Vec<&str> = page
+            .results
+            .iter()
+            .map(|result| result.display_name.as_str())
+            .collect();
+        assert!(names.contains(&"needle-inside.txt"), "{names:?}");
+        assert!(!names.contains(&"needle-outside.txt"), "{names:?}");
+
+        options.from_utc = Some("2025-01-01T00:00:00Z".to_string());
+        options.to_utc = Some("2025-12-31T23:59:59Z".to_string());
+        let page = deep_search_page(&case_path, options, None, 100)?;
+        let names: Vec<&str> = page
+            .results
+            .iter()
+            .map(|result| result.display_name.as_str())
+            .collect();
+        assert!(names.contains(&"needle-outside.txt"), "{names:?}");
+        assert!(!names.contains(&"needle-inside.txt"), "{names:?}");
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 }
 
@@ -16769,6 +17317,15 @@ impl SearchScope {
             }
         }
         Ok(Self { sql_clause })
+    }
+
+    /// Applies a validated UTC timeframe; without one the scope is unchanged.
+    fn with_timeframe(mut self, timeframe: Option<&DeepSearchTimeframe>) -> Self {
+        if let Some(timeframe) = timeframe {
+            self.sql_clause
+                .push_str(&deep_search_timeframe_sql_clause(timeframe));
+        }
+        self
     }
 }
 
@@ -18059,35 +18616,100 @@ const TIMELINE_EXCLUDED_ARTIFACT_KINDS_SQL: &str =
                  'disk_partition_report', 'partition_report', 'unallocated_space',
                  'evtx_adapter_observation', 'evtx_external_record')";
 
+// Stored timestamps mix RFC3339 offset styles ("+00:00" from chrono's
+// default formatting vs "Z" from some parsers) - a raw string BETWEEN
+// would misorder exact-boundary matches (e.g. "...T00:00:00+00:00"
+// sorts before "...T00:00:00Z" byte-for-byte, even though they're the
+// same instant), silently excluding entries right at a range edge.
+// Normalize only the whole-second component using SQLite, then append
+// nine fractional digits. Passing the original fraction into strftime
+// can round .9999999 into the following second; six fractional digits
+// also merged distinct EVTX timestamps 100 ns apart.
+//
+// json_each parses each row's metadata_json ONCE and walks its top-level
+// keys; the previous per-key `datetime(json_extract(...)) OR ...` chain
+// re-parsed the JSON once per key per row (~48 parses/row = ~11s on a
+// 119k-entry case). Top-level-only iteration matches the old
+// json_extract('$.<key>') semantics exactly.
 fn timeline_time_range_sql_clause() -> String {
-    // Stored timestamps mix RFC3339 offset styles ("+00:00" from chrono's
-    // default formatting vs "Z" from some parsers) - a raw string BETWEEN
-    // would misorder exact-boundary matches (e.g. "...T00:00:00+00:00"
-    // sorts before "...T00:00:00Z" byte-for-byte, even though they're the
-    // same instant), silently excluding entries right at a range edge.
-    // Normalize only the whole-second component using SQLite, then append
-    // nine fractional digits. Passing the original fraction into strftime
-    // can round .9999999 into the following second; six fractional digits
-    // also merged distinct EVTX timestamps 100 ns apart.
-    //
-    // json_each parses each row's metadata_json ONCE and walks its top-level
-    // keys; the previous per-key `datetime(json_extract(...)) OR ...` chain
-    // re-parsed the JSON once per key per row (~48 parses/row = ~11s on a
-    // 119k-entry case). Top-level-only iteration matches the old
-    // json_extract('$.<key>') semantics exactly.
-    let key_list = TIMELINE_TIME_FIELD_KEYS
-        .iter()
-        .map(|key| format!("'{key}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
     let value_key = timestamp_sort_key_sql("json_each.value");
     let from_key = timestamp_sort_key_sql(":from");
     let to_key = timestamp_sort_key_sql(":to");
     format!(
         "EXISTS (SELECT 1 FROM json_each(metadata_json)
-                 WHERE json_each.key IN ({key_list})
-                   AND ({value_key}) BETWEEN ({from_key}) AND ({to_key}))"
+                 WHERE json_each.key IN ({}) AND ({value_key}) BETWEEN ({from_key}) AND ({to_key}))",
+        timeline_time_key_list_sql()
     )
+}
+
+/// Comma-separated SQL list of the quoted [`TIMELINE_TIME_FIELD_KEYS`].
+fn timeline_time_key_list_sql() -> String {
+    TIMELINE_TIME_FIELD_KEYS
+        .iter()
+        .map(|key| format!("'{key}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `EXISTS (...)` predicate (against the `fe` alias) that is true when the
+/// entry stores at least one parseable evidence timestamp.
+fn deep_search_has_timestamp_sql() -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM json_each(fe.metadata_json)
+                 WHERE json_each.key IN ({}) AND ({}) IS NOT NULL)",
+        timeline_time_key_list_sql(),
+        timestamp_sort_key_sql("json_each.value")
+    )
+}
+
+/// Deep Search timeframe predicate. Dated entries match when any stored
+/// evidence timestamp falls inside the inclusive window (bounds are already
+/// validated UTC keys). Undated entries are kept unless the examiner opted
+/// out, so a timeframe never silently discards records without timestamps.
+/// The fragment is appended to the shared search scope, so every search phase
+/// (path, parsed text, content, hex) applies the same rule.
+fn deep_search_timeframe_sql_clause(timeframe: &DeepSearchTimeframe) -> String {
+    let value_key = timestamp_sort_key_sql("json_each.value");
+    let mut bounds = Vec::new();
+    if let Some(from) = timeframe.from_utc.as_deref() {
+        bounds.push(format!("({value_key}) >= '{from}'"));
+    }
+    if let Some(to) = timeframe.to_utc.as_deref() {
+        bounds.push(format!("({value_key}) <= '{to}'"));
+    }
+    let within = format!(
+        "EXISTS (SELECT 1 FROM json_each(fe.metadata_json)
+                 WHERE json_each.key IN ({}) AND {})",
+        timeline_time_key_list_sql(),
+        bounds.join(" AND ")
+    );
+    if timeframe.exclude_undated {
+        format!(" AND {within}")
+    } else {
+        format!(" AND ({within} OR NOT {})", deep_search_has_timestamp_sql())
+    }
+}
+
+/// Number of the given entries that carry no parseable evidence timestamp,
+/// using the same key list as the Deep Search timeframe filter.
+fn deep_search_undated_entry_count(
+    conn: &Connection,
+    entry_ids: &[i64],
+    case_id: i64,
+) -> Result<usize> {
+    if entry_ids.is_empty() {
+        return Ok(0);
+    }
+    let placeholders = vec!["?"; entry_ids.len()].join(", ");
+    let sql = format!(
+        "SELECT COUNT(*) FROM filesystem_entries fe
+          WHERE fe.case_id = ?1 AND fe.id IN ({placeholders}) AND NOT {}",
+        deep_search_has_timestamp_sql()
+    );
+    let bound = std::iter::once(rusqlite::types::Value::from(case_id))
+        .chain(entry_ids.iter().copied().map(rusqlite::types::Value::from));
+    let count: i64 = conn.query_row(&sql, rusqlite::params_from_iter(bound), |row| row.get(0))?;
+    usize::try_from(count).context("undated entry count overflow")
 }
 
 fn timestamp_sort_key_sql(value_sql: &str) -> String {
@@ -62269,6 +62891,9 @@ mod tests {
                 category: None,
                 file_types: None,
                 match_mode: None,
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         assert!(doc_hits.iter().any(|hit| {
@@ -62287,6 +62912,9 @@ mod tests {
                 category: None,
                 file_types: None,
                 match_mode: None,
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         assert!(archive_hits.iter().any(|hit| {
@@ -62442,6 +63070,9 @@ mod tests {
                 category: None,
                 file_types: None,
                 match_mode: None,
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         let hit = hits
@@ -62599,6 +63230,9 @@ mod tests {
                 category: None,
                 file_types: None,
                 match_mode: None,
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         let hit = hits
@@ -63507,6 +64141,9 @@ mod tests {
                 category: None,
                 file_types: None,
                 match_mode: None,
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
             None,
             10,
@@ -65642,6 +66279,9 @@ mod tests {
             max_results: 10,
             max_file_bytes: 64 * 1024,
             match_mode: None,
+            from_utc: None,
+            to_utc: None,
+            exclude_undated: false,
         };
         let mut cursor = None;
         let mut collected_hits = Vec::new();
@@ -65676,6 +66316,9 @@ mod tests {
             max_results: 3,
             max_file_bytes: 64 * 1024,
             match_mode: None,
+            from_utc: None,
+            to_utc: None,
+            exclude_undated: false,
         };
         let bounded_hits = deep_search(&case_path, bounded_opts)?;
         assert_eq!(bounded_hits.len(), 3);
@@ -65784,6 +66427,9 @@ mod tests {
             max_results: 10,
             max_file_bytes: 64 * 1024,
             match_mode: None,
+            from_utc: None,
+            to_utc: None,
+            exclude_undated: false,
         };
         for _ in 0..15 {
             let page = deep_search_page(&case_path, options.clone(), None, 5);
@@ -66369,6 +67015,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64 * 1024,
                 match_mode: Some(SearchMatchMode::Contains),
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         assert_eq!(contains_hits.len(), 2);
@@ -66385,6 +67034,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64 * 1024,
                 match_mode: Some(SearchMatchMode::Exact),
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         assert_eq!(exact_hits.len(), 1);
@@ -66402,6 +67054,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64 * 1024,
                 match_mode: Some(SearchMatchMode::WholeWord),
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         assert_eq!(word_hits.len(), 1);
@@ -66419,6 +67074,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64 * 1024,
                 match_mode: None,
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         assert_eq!(prefix_exact.len(), 1);
@@ -66436,6 +67094,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64 * 1024,
                 match_mode: None,
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         assert_eq!(prefix_word.len(), 1);
@@ -66861,6 +67522,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64 * 1024,
                 match_mode: Some(SearchMatchMode::WholeWord),
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         let hit_names = word_hits
@@ -66899,6 +67563,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64 * 1024,
                 match_mode: Some(SearchMatchMode::Exact),
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         let exact_hit_names = exact_hits
@@ -66924,6 +67591,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64 * 1024,
                 match_mode: Some(SearchMatchMode::Contains),
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         assert_eq!(contains_hits.len(), 4);
@@ -66977,6 +67647,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64 * 1024,
                 match_mode: Some(SearchMatchMode::Contains),
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         assert_eq!(slash_hits.len(), 1);
@@ -66994,6 +67667,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64 * 1024,
                 match_mode: Some(SearchMatchMode::Contains),
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         assert_eq!(backslash_hits.len(), 1);
@@ -67009,6 +67685,9 @@ mod tests {
             max_results: 10,
             max_file_bytes: 64 * 1024,
             match_mode: Some(SearchMatchMode::Contains),
+            from_utc: None,
+            to_utc: None,
+            exclude_undated: false,
         };
         let mut cursor = None;
         let mut paged_hits = Vec::new();
@@ -67042,6 +67721,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64 * 1024,
                 match_mode: Some(SearchMatchMode::WholeWord),
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         let word_names = word_hits
@@ -67323,6 +68005,9 @@ mod tests {
             max_results: (total_candidates + 100) as usize,
             max_file_bytes: 64 * 1024,
             match_mode: None,
+            from_utc: None,
+            to_utc: None,
+            exclude_undated: false,
         };
 
         let mut cursor = None;
@@ -71257,6 +71942,9 @@ mod tests {
             max_results: 50,
             max_file_bytes: 65_536,
             match_mode: None,
+            from_utc: None,
+            to_utc: None,
+            exclude_undated: false,
         };
         let hex_hits = deep_search(
             &case_path,
@@ -72166,6 +72854,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64,
                 match_mode: None,
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         assert_eq!(nitroba_hits.len(), 2);
@@ -72318,6 +73009,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64,
                 match_mode: None,
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         let content_hit = content_hits
@@ -78431,6 +79125,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64 * 1024,
                 match_mode: None,
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         assert!(path_hits.iter().any(|hit| hit.match_kind == "path"));
@@ -78446,6 +79143,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64 * 1024,
                 match_mode: None,
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         let content_hit = content_hits
@@ -78511,6 +79211,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64 * 1024,
                 match_mode: None,
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         let hit = hits
@@ -78587,6 +79290,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64 * 1024,
                 match_mode: None,
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         let large_hit = large_hits
@@ -78608,6 +79314,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64 * 1024,
                 match_mode: None,
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         let utf16_hit = utf16_hits
@@ -78631,6 +79340,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64 * 1024,
                 match_mode: None,
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         let odd_hit = odd_hits
@@ -78654,6 +79366,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64 * 1024,
                 match_mode: None,
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         let hex_hit = hex_hits
@@ -78715,6 +79430,9 @@ mod tests {
                 max_results: 50,
                 max_file_bytes: 1024,
                 match_mode: None,
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         let target_hit = hits
@@ -79116,6 +79834,9 @@ mod tests {
                 max_results: 100,
                 max_file_bytes: 4096,
                 match_mode: Some(SearchMatchMode::Contains),
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
             None,
             100,
@@ -79169,6 +79890,9 @@ mod tests {
             max_results: 2,
             max_file_bytes: 4096,
             match_mode: None,
+            from_utc: None,
+            to_utc: None,
+            exclude_undated: false,
         };
         let mut cursor = None;
         let mut paths = Vec::new();
@@ -79267,6 +79991,9 @@ mod tests {
             category: None,
             file_types: None,
             match_mode: None,
+            from_utc: None,
+            to_utc: None,
+            exclude_undated: false,
         };
         let mut cursor = None;
         let mut hits = Vec::new();
@@ -79304,6 +80031,9 @@ mod tests {
                 category: None,
                 file_types: None,
                 match_mode: None,
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
             None,
             10,
@@ -80533,6 +81263,9 @@ mod tests {
                 max_results: 10,
                 max_file_bytes: 64 * 1024,
                 match_mode: None,
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         assert!(hits.iter().any(|hit| hit.entry_id == target.id));
@@ -81268,6 +82001,9 @@ mod tests {
                 category: None,
                 file_types: None,
                 match_mode: Some(SearchMatchMode::Contains),
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
         )?;
         assert!(
@@ -85484,6 +86220,9 @@ mod tests {
                 category: None,
                 file_types: None,
                 match_mode: None,
+                from_utc: None,
+                to_utc: None,
+                exclude_undated: false,
             },
             None,
             SEARCH_RESPONSE_PAGE_MAX + 1,
@@ -89867,6 +90606,9 @@ mod tests {
                     max_results: 10,
                     max_file_bytes: 4096,
                     match_mode: Some(SearchMatchMode::Contains),
+                    from_utc: None,
+                    to_utc: None,
+                    exclude_undated: false,
                 },
                 None,
                 10,
@@ -89893,6 +90635,9 @@ mod tests {
                     max_results: 10,
                     max_file_bytes: 4096,
                     match_mode: Some(SearchMatchMode::Contains),
+                    from_utc: None,
+                    to_utc: None,
+                    exclude_undated: false,
                 },
                 None,
                 10,
@@ -89918,6 +90663,9 @@ mod tests {
                     max_results: 10,
                     max_file_bytes: 4096,
                     match_mode: Some(SearchMatchMode::Contains),
+                    from_utc: None,
+                    to_utc: None,
+                    exclude_undated: false,
                 },
                 None,
                 10,
