@@ -2209,18 +2209,24 @@ mod tests {
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let barrier_clone = barrier.clone();
         let writer_handle = std::thread::spawn(move || {
-            let conn2 = rusqlite::Connection::open(&path_clone).unwrap();
+            let mut conn2 = rusqlite::Connection::open(&path_clone).unwrap();
             barrier_clone.wait();
-            conn2.execute(
+            // The writer's file row and its audit event must commit together.
+            // Otherwise a consistent snapshot taken between the two commits
+            // would legitimately see two records at the old generation, which
+            // is not the inconsistency this test is looking for.
+            let tx = conn2.transaction().unwrap();
+            tx.execute(
                 "INSERT INTO filesystem_entries(case_id, evidence_id, parent_id, logical_path, name, entry_kind, metadata_json)
                  VALUES (1, 1, NULL, '/file2.txt', 'file2.txt', 'file', '{\"category_main\":\"Documents\",\"category_sub\":\"Text\"}')",
                 [],
             ).unwrap();
-            conn2.execute(
+            tx.execute(
                 "INSERT INTO audit_events(case_id, event_type, actor, object_type, object_id, details_json)
                  VALUES (1, 'artifact.insert', 'test', 'file', 2, '{}')",
                 [],
             ).unwrap();
+            tx.commit().unwrap();
         });
 
         barrier.wait();
