@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-refs/tags/v1.0.3
+  group: release-refs/tags/v1.0.4
   cancel-in-progress: false
 
 env:
@@ -32,7 +32,7 @@ jobs:
         run: |
           import json, os, re
           request = json.load(open('.github/desktop-release.json', encoding='utf-8'))
-          assert request['tag'] == 'v1.0.3', 'Only the existing release is authorized'
+          assert request['tag'] == 'v1.0.4', 'Only the existing release is authorized'
           assert re.fullmatch(r'[0-9a-f]{40}', request['expected_tag_sha'])
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               output.write(f"tag={request['tag']}\nexpected_tag_sha={request['expected_tag_sha']}\n")
