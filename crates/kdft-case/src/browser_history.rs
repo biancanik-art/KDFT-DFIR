@@ -92,8 +92,14 @@ pub fn chromium_originator_sync_guid_note() -> &'static str {
 /// Returns a profile label only for Chromium's conventional on-disk profile
 /// directory names. Examiner collection folders must never be attributed to
 /// the subject as a browser profile.
+///
+/// Evidence acquired on Windows keeps `\` separators no matter which platform
+/// the examiner uses, so the parent directory is found by splitting on both
+/// separators instead of through host-dependent `Path` components (which
+/// would see an entire Windows path as one component on Linux and macOS).
 pub fn chromium_profile_label(history_path: &Path) -> Option<String> {
-    let label = history_path.parent()?.file_name()?.to_str()?.trim();
+    let text = history_path.to_string_lossy();
+    let label = parent_directory_name(&text)?.trim();
     let lower = label.to_ascii_lowercase();
     let conventional = matches!(
         lower.as_str(),
@@ -102,6 +108,17 @@ pub fn chromium_profile_label(history_path: &Path) -> Option<String> {
         !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
     });
     conventional.then(|| label.to_string())
+}
+
+/// Name of the directory that contains `path`, treating `/` and `\` alike
+/// and ignoring trailing separators.
+fn parent_directory_name(path: &str) -> Option<&str> {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    let parent_end = trimmed.rfind(['/', '\\'])?;
+    let parent = trimmed[..parent_end].trim_end_matches(['/', '\\']);
+    let start = parent.rfind(['/', '\\']).map_or(0, |index| index + 1);
+    let name = &parent[start..];
+    (!name.is_empty()).then_some(name)
 }
 
 pub fn chromium_transition_type(transition: i64) -> &'static str {
@@ -336,5 +353,45 @@ mod tests {
             chromium_profile_label(Path::new("C:/Cases/Triage/History")),
             None
         );
+    }
+
+    /// Windows-acquired evidence keeps `\` separators when it is examined on
+    /// Linux or macOS, where `Path` would treat the whole path as one
+    /// component. The profile must be recognised on every host.
+    #[test]
+    fn profile_label_recognises_windows_paths_on_every_platform() {
+        assert_eq!(
+            chromium_profile_label(Path::new(
+                r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\History"
+            ))
+            .as_deref(),
+            Some("Default")
+        );
+        assert_eq!(
+            chromium_profile_label(Path::new(r"D:\triage\Edge\User Data\Profile 7\Cache"))
+                .as_deref(),
+            Some("Profile 7")
+        );
+        assert_eq!(
+            chromium_profile_label(Path::new(
+                "/mnt/evidence/Chrome/User Data\\Guest Profile/History"
+            ))
+            .as_deref(),
+            Some("Guest Profile")
+        );
+        // Trailing separators do not change the parent directory.
+        assert_eq!(
+            chromium_profile_label(Path::new("/data/Chrome/User Data/Default/History/")).as_deref(),
+            Some("Default")
+        );
+        // Non-conventional parents are still never attributed to the subject.
+        assert_eq!(
+            chromium_profile_label(Path::new(r"C:\Cases\Triage\History")).as_deref(),
+            None
+        );
+        assert_eq!(chromium_profile_label(Path::new("Default")), None);
+        assert_eq!(parent_directory_name("Default/"), None);
+        assert_eq!(parent_directory_name("/Default/History"), Some("Default"));
+        assert_eq!(parent_directory_name("C:\\Default\\"), Some("C:"));
     }
 }
