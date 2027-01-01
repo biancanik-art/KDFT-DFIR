@@ -58,6 +58,7 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use zip::ZipArchive;
 
 /// A same-directory temporary output that becomes visible at `destination`
 /// only after every byte has been flushed and synced. Publication uses a hard
@@ -37291,6 +37292,16 @@ fn is_false(value: &bool) -> bool {
 /// the partition table and volume boot sectors, so it is fast even for huge
 /// disks. This is the entry point for live browsing.
 pub fn list_image_volumes(image_path: &Path) -> Result<Vec<LiveVolume>> {
+    // A plain ZIP (for example a Binalyze .ppc triage package) is not a disk
+    // image; say so instead of letting the decoder report it as undecodable AFF4.
+    if classify_zip_container(image_path)? == ZipContainerKind::Zip {
+        bail!(
+            "{} is a ZIP archive, not a disk image, so it has no partition layout. Run \
+             `kdft evidence inspect --path <file>` for its contents, or add the extracted \
+             folder as evidence.",
+            image_path.display()
+        );
+    }
     let mut opened = open_disk_image(image_path)?;
     let mut volumes = Vec::new();
     let mut lvm_logical_volumes = Vec::new();
@@ -37487,6 +37498,15 @@ pub struct DiskPartitionInspection {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DiskInspectionReport {
+    /// `disk_image` when the file decoded as a disk image or container.
+    /// Otherwise the archive classification: `zip_archive` for a standard ZIP
+    /// or `binalyze_ppc_zip` for a Binalyze ACE triage package.
+    pub format: String,
+    /// False when the inspected file is an archive/triage package rather than
+    /// a disk image. Partition fields are then empty by definition.
+    pub is_disk_image: bool,
+    /// Container format reported by the disk-image decoder (`Raw`, `Ewf`,
+    /// `Vdi`, `SplitRaw(n)`...), or the archive classification for archives.
     pub image_format: String,
     pub total_size_bytes: u64,
     pub sector_size_bytes: u32,
@@ -37495,6 +37515,197 @@ pub struct DiskInspectionReport {
     pub unallocated_regions: Vec<UnallocatedDiskRegion>,
     pub any_encryption_detected: bool,
     pub locked_volumes: Vec<String>,
+    /// Present only when `is_disk_image` is false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive: Option<ZipContainerInspection>,
+}
+
+/// Bounded listing of the members of a ZIP container that is not a disk image.
+#[derive(Debug, Clone, Serialize)]
+pub struct ZipContainerInspection {
+    pub entry_count: usize,
+    /// Member names in central-directory order (directories end with `/`),
+    /// limited to [`ZIP_INSPECTION_ENTRY_SAMPLE_LIMIT`] entries.
+    pub entries: Vec<String>,
+    pub entries_truncated: bool,
+    pub uncompressed_size_bytes: u64,
+    /// AFF4 metadata members found in the archive (empty for a plain ZIP).
+    pub aff4_metadata_entries: Vec<String>,
+    /// Examiner-facing explanation of what the file is and how to proceed.
+    pub diagnostic_note: String,
+}
+
+/// Maximum ZIP member names listed in an inspection report.
+pub const ZIP_INSPECTION_ENTRY_SAMPLE_LIMIT: usize = 64;
+
+/// AFF4 stores its container metadata as ZIP members with these names; a ZIP
+/// that carries none of them is an ordinary archive, not an AFF4 container.
+pub const AFF4_METADATA_ENTRY_NAMES: [&str; 2] = ["information.turtle", "container.description"];
+
+/// ZIP signatures that can start a file: local file header, empty-archive
+/// end-of-central-directory, and the spanned-archive marker.
+const ZIP_LEADING_SIGNATURES: [&[u8]; 3] = [b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZipContainerKind {
+    /// The file does not start with a ZIP signature.
+    NotZip,
+    /// A ZIP carrying AFF4 metadata: a genuine AFF4 container.
+    Aff4,
+    /// A readable ZIP without AFF4 metadata (ordinary archive or triage package).
+    Zip,
+}
+
+/// Classifies a file by its leading ZIP signature and member structure.
+///
+/// `disk-forensic` 0.8 treats every `PK\x03\x04` file as an AFF4 container, so
+/// a Binalyze `.ppc` triage package or any other ZIP is misreported as an
+/// undecodable AFF4 image. KDFT inspects the archive itself instead: only a
+/// ZIP that actually carries AFF4 metadata members is an AFF4 container.
+///
+/// A file with a ZIP signature that the ZIP reader cannot parse is reported as
+/// an error rather than silently falling through to the disk-image decoder.
+pub fn classify_zip_container(path: &Path) -> Result<ZipContainerKind> {
+    let mut file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut header = [0_u8; 4];
+    let read = file
+        .read(&mut header)
+        .with_context(|| format!("reading header of {}", path.display()))?;
+    if !ZIP_LEADING_SIGNATURES
+        .iter()
+        .any(|signature| signature.len() <= read && &header[..signature.len()] == *signature)
+    {
+        return Ok(ZipContainerKind::NotZip);
+    }
+    let metadata_entries = aff4_metadata_entries(path)?;
+    Ok(if metadata_entries.is_empty() {
+        ZipContainerKind::Zip
+    } else {
+        ZipContainerKind::Aff4
+    })
+}
+
+fn aff4_metadata_entries(path: &Path) -> Result<Vec<String>> {
+    let file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let archive = ZipArchive::new(file).map_err(|error| {
+        anyhow!(
+            "{} starts with a ZIP signature but could not be read as a ZIP archive: {error}",
+            path.display()
+        )
+    })?;
+    let mut found = Vec::new();
+    for index in 0..archive.len() {
+        let Some(name) = archive
+            .name_for_index(index)
+            .and_then(Result::ok)
+            .map(|name| name.into_owned())
+        else {
+            continue;
+        };
+        if is_aff4_metadata_entry_name(&name) {
+            found.push(name);
+        }
+    }
+    Ok(found)
+}
+
+fn is_aff4_metadata_entry_name(name: &str) -> bool {
+    let trimmed = name.trim_start_matches('/');
+    AFF4_METADATA_ENTRY_NAMES
+        .iter()
+        .any(|candidate| trimmed == *candidate || trimmed.ends_with(&format!("/{candidate}")))
+}
+
+/// Builds the non-disk-image report for a ZIP that carries no AFF4 metadata.
+fn zip_container_report(
+    path: &Path,
+    metadata_entries: Vec<String>,
+) -> Result<DiskInspectionReport> {
+    let file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let total_size_bytes = file
+        .metadata()
+        .with_context(|| format!("reading metadata for {}", path.display()))?
+        .len();
+    let mut archive = ZipArchive::new(file).map_err(|error| {
+        anyhow!(
+            "{} starts with a ZIP signature but could not be read as a ZIP archive: {error}",
+            path.display()
+        )
+    })?;
+    let entry_count = archive.len();
+    let mut entries = Vec::new();
+    let mut uncompressed_size_bytes = 0_u64;
+    for index in 0..entry_count {
+        let name = archive
+            .name_for_index(index)
+            .and_then(Result::ok)
+            .map(|name| name.into_owned())
+            .unwrap_or_default();
+        if let Ok(member) = archive.by_index_raw(index) {
+            uncompressed_size_bytes = uncompressed_size_bytes.saturating_add(member.size());
+        }
+        if entries.len() < ZIP_INSPECTION_ENTRY_SAMPLE_LIMIT {
+            entries.push(name);
+        }
+    }
+    let entries_truncated = entry_count > entries.len();
+
+    let is_binalyze = is_binalyze_ppc(path, &entries);
+    let format = if is_binalyze {
+        "binalyze_ppc_zip"
+    } else {
+        "zip_archive"
+    };
+    let diagnostic_note = if is_binalyze {
+        "This file is a Binalyze ACE triage package (a standard ZIP container), not a disk \
+         image and not an AFF4 container. To examine it, inspect the extracted contents - \
+         collected files and triage data live under the Content/ directory of full packages \
+         alongside Case.db and Hashes.csv - or add the extracted triage folder with \
+         `kdft evidence add --kind collected-triage` to index it as evidence."
+    } else {
+        "This file is a standard ZIP archive without AFF4 metadata: it is neither a disk \
+         image nor an AFF4 container, so there is no partition layout to inspect. Extract \
+         it and inspect the contents, or add the extracted folder as evidence."
+    };
+
+    Ok(DiskInspectionReport {
+        format: format.to_string(),
+        is_disk_image: false,
+        image_format: format.to_string(),
+        total_size_bytes,
+        sector_size_bytes: 0,
+        partition_table_type: "none".to_string(),
+        partitions: Vec::new(),
+        unallocated_regions: Vec::new(),
+        any_encryption_detected: false,
+        locked_volumes: Vec::new(),
+        archive: Some(ZipContainerInspection {
+            entry_count,
+            entries,
+            entries_truncated,
+            uncompressed_size_bytes,
+            aff4_metadata_entries: metadata_entries,
+            diagnostic_note: diagnostic_note.to_string(),
+        }),
+    })
+}
+
+/// Binalyze ACE exports its case package with a `.ppc` extension; the archive
+/// carries `Case.db` and `Hashes.csv` at its root. Either signal is sufficient
+/// so a renamed package is still recognised, but a `.ppc` that is an AFF4
+/// container never reaches this check.
+fn is_binalyze_ppc(path: &Path, entries: &[String]) -> bool {
+    let extension_is_ppc = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case("ppc"));
+    let has_case_db = entries
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case("Case.db"));
+    let has_hashes_csv = entries
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case("Hashes.csv"));
+    extension_is_ppc || (has_case_db && has_hashes_csv)
 }
 
 fn classify_partition_flags(
@@ -37778,7 +37989,28 @@ fn compute_unallocated_regions(
 /// layout, hidden/boot/recovery flags, logical volume schemes (LVM2, APFS,
 /// Btrfs), encryption headers (BitLocker, LUKS1/2), and unallocated gaps.
 pub fn inspect_image_disk(image_path: &Path) -> Result<DiskInspectionReport> {
-    let mut opened = open_disk_image(image_path)?;
+    // ZIP-based files (Binalyze .ppc triage packages, ordinary archives, and
+    // genuine AFF4 containers) are classified from their own member structure
+    // before the disk-image decoder sees them, because that decoder treats
+    // every ZIP signature as an undecodable AFF4 image.
+    let aff4_metadata_entries = match classify_zip_container(image_path)? {
+        ZipContainerKind::NotZip => None,
+        ZipContainerKind::Zip => {
+            return zip_container_report(image_path, Vec::new());
+        }
+        ZipContainerKind::Aff4 => Some(aff4_metadata_entries(image_path)?),
+    };
+    let mut opened = open_disk_image(image_path).map_err(|error| {
+        let metadata = aff4_metadata_entries
+            .as_deref()
+            .map(|entries| entries.join(", "))
+            .unwrap_or_default();
+        anyhow!(
+            "{} is an AFF4 container (ZIP members: {metadata}). AFF4 container decoding is \
+             not yet supported - decode it to a raw image first. Underlying decoder: {error:#}",
+            image_path.display()
+        )
+    })?;
     let total_size_bytes = opened.decoded_size;
     let image_format = opened.format.clone();
     let mut sector_size_bytes: u32 = 512;
@@ -37863,6 +38095,8 @@ pub fn inspect_image_disk(image_path: &Path) -> Result<DiskInspectionReport> {
     let any_encryption_detected = partitions.iter().any(|p| p.encryption.scope != "none");
 
     Ok(DiskInspectionReport {
+        format: "disk_image".to_string(),
+        is_disk_image: true,
         image_format,
         total_size_bytes,
         sector_size_bytes,
@@ -37871,6 +38105,7 @@ pub fn inspect_image_disk(image_path: &Path) -> Result<DiskInspectionReport> {
         unallocated_regions,
         any_encryption_detected,
         locked_volumes,
+        archive: None,
     })
 }
 
@@ -37963,6 +38198,176 @@ mod disk_inspect_tests {
         assert!(report.partitions[1].is_hidden);
         assert!(!report.unallocated_regions.is_empty());
         assert_eq!(report.unallocated_regions[0].size_bytes, 1024 * 1024);
+    }
+
+    /// Writes a Stored-method ZIP with the given members under a temp path
+    /// ending in `extension`.
+    fn write_zip(label: &str, extension: &str, entries: &[(&str, &[u8])]) -> TempRawFile {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, bytes) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+        let path = std::env::temp_dir().join(format!(
+            "kdft_inspect_{label}_{}_{seq}.{extension}",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        TempRawFile(path)
+    }
+
+    #[test]
+    fn plain_zip_with_ppc_extension_is_a_binalyze_package_not_aff4() {
+        let ppc = write_zip(
+            "ppc",
+            "ppc",
+            &[
+                ("Case.db", b"sqlite format 3\0case"),
+                ("Hashes.csv", b"path,sha256\n"),
+                ("btmp", &[0_u8; 16]),
+            ],
+        );
+        assert_eq!(
+            classify_zip_container(ppc.path()).unwrap(),
+            ZipContainerKind::Zip
+        );
+
+        let report = inspect_image_disk(ppc.path()).unwrap();
+        assert_eq!(report.format, "binalyze_ppc_zip");
+        assert!(report.is_disk_image == false);
+        assert_eq!(report.image_format, "binalyze_ppc_zip");
+        assert_eq!(report.partition_table_type, "none");
+        assert!(report.partitions.is_empty());
+        assert!(report.unallocated_regions.is_empty());
+        let archive = report.archive.as_ref().expect("archive details");
+        assert_eq!(archive.entry_count, 3);
+        assert_eq!(archive.entries, vec!["Case.db", "Hashes.csv", "btmp"]);
+        assert!(!archive.entries_truncated);
+        assert!(archive.aff4_metadata_entries.is_empty());
+        assert!(archive.diagnostic_note.contains("Content/"));
+        assert!(archive.diagnostic_note.contains("collected-triage"));
+        assert!(archive.diagnostic_note.contains("not an AFF4 container"));
+
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["format"], "binalyze_ppc_zip");
+        assert_eq!(json["is_disk_image"], false);
+        assert_eq!(json["archive"]["entry_count"], 3);
+
+        // `evidence partitions` must not report the package as undecodable AFF4.
+        let error = list_image_volumes(ppc.path()).expect_err("a ZIP has no volumes");
+        assert!(format!("{error:#}").contains("ZIP archive, not a disk image"));
+        assert!(!format!("{error:#}").to_ascii_lowercase().contains("aff4"));
+    }
+
+    #[test]
+    fn plain_zip_without_ppc_extension_is_a_zip_archive() {
+        let zip = write_zip("plain", "zip", &[("notes/readme.txt", b"hello")]);
+        assert_eq!(
+            classify_zip_container(zip.path()).unwrap(),
+            ZipContainerKind::Zip
+        );
+        let report = inspect_image_disk(zip.path()).unwrap();
+        assert_eq!(report.format, "zip_archive");
+        assert!(!report.is_disk_image);
+        let archive = report.archive.expect("archive details");
+        assert_eq!(archive.entries, vec!["notes/readme.txt"]);
+        assert!(archive.diagnostic_note.contains("standard ZIP archive"));
+    }
+
+    #[test]
+    fn renamed_binalyze_package_is_still_recognised_by_its_members() {
+        let renamed = write_zip(
+            "renamed",
+            "zip",
+            &[("Case.db", b"sqlite"), ("Hashes.csv", b"path\n")],
+        );
+        let report = inspect_image_disk(renamed.path()).unwrap();
+        assert_eq!(report.format, "binalyze_ppc_zip");
+    }
+
+    #[test]
+    fn zip_with_aff4_metadata_still_identifies_as_aff4() {
+        let aff4 = write_zip(
+            "aff4",
+            "aff4",
+            &[
+                ("container.description", b"case image"),
+                ("information.turtle", b"@prefix aff4: <http://aff4.org/> ."),
+                ("Aff4Container", &[7_u8; 64]),
+            ],
+        );
+        assert_eq!(
+            classify_zip_container(aff4.path()).unwrap(),
+            ZipContainerKind::Aff4
+        );
+        let metadata = aff4_metadata_entries(aff4.path()).unwrap();
+        assert_eq!(
+            metadata,
+            vec!["container.description", "information.turtle"]
+        );
+
+        let error = inspect_image_disk(aff4.path()).expect_err("AFF4 is not decodable");
+        let message = format!("{error:#}");
+        assert!(message.contains("is an AFF4 container"));
+        assert!(message.contains("container.description, information.turtle"));
+        assert!(message.contains("not yet supported"));
+    }
+
+    #[test]
+    fn nested_aff4_metadata_members_are_recognised() {
+        assert!(is_aff4_metadata_entry_name("/information.turtle"));
+        assert!(is_aff4_metadata_entry_name("images/container.description"));
+        assert!(!is_aff4_metadata_entry_name(
+            "evidence/container.description.txt"
+        ));
+        assert!(!is_aff4_metadata_entry_name("information.turtle.bak"));
+    }
+
+    #[test]
+    fn non_zip_files_are_not_classified_as_zip() {
+        let raw = TempRawFile::write_bytes("notzip", &[0_u8; 512]);
+        assert_eq!(
+            classify_zip_container(raw.path()).unwrap(),
+            ZipContainerKind::NotZip
+        );
+        let report = inspect_image_disk(raw.path()).unwrap();
+        assert_eq!(report.format, "disk_image");
+        assert!(report.is_disk_image);
+        assert!(report.archive.is_none());
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["format"], "disk_image");
+        assert_eq!(json["is_disk_image"], true);
+        assert!(json.get("archive").is_none());
+    }
+
+    #[test]
+    fn unreadable_zip_signature_is_reported_as_unreadable_not_aff4() {
+        let broken = TempRawFile::write_bytes("brokenzip", b"PK\x03\x04not a zip archive");
+        let error = inspect_image_disk(broken.path()).expect_err("not a readable ZIP");
+        let message = format!("{error:#}");
+        assert!(message.contains("could not be read as a ZIP archive"));
+        assert!(!message.contains("AFF4 container"));
+    }
+
+    #[test]
+    fn zip_entry_listing_is_bounded() {
+        let entries: Vec<(String, Vec<u8>)> = (0..(ZIP_INSPECTION_ENTRY_SAMPLE_LIMIT + 5))
+            .map(|index| (format!("Content/{index:04}.bin"), vec![0_u8; 1]))
+            .collect();
+        let named: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect();
+        let big = write_zip("many", "zip", &named);
+        let report = inspect_image_disk(big.path()).unwrap();
+        let archive = report.archive.expect("archive details");
+        assert_eq!(archive.entry_count, ZIP_INSPECTION_ENTRY_SAMPLE_LIMIT + 5);
+        assert_eq!(archive.entries.len(), ZIP_INSPECTION_ENTRY_SAMPLE_LIMIT);
+        assert!(archive.entries_truncated);
     }
 }
 
