@@ -22,3 +22,7 @@ zeroize.workspace = true
 [dev-dependencies]
 kdft-case = { path = "../kdft-case", features = ["test-fixtures"] }
 rusqlite.workspace = true
+
+# PE VERSIONINFO for kdft-ui.exe (see build.rs and crates/kdft-version-info).
+[build-dependencies]
+kdft-version-info = { path = "../kdft-version-info" }

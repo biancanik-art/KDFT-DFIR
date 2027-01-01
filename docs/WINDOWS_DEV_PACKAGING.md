@@ -2,6 +2,8 @@
 
 This document specifies the safe developer-package build, smoke test, and distribution workflow for the KDFT workspace on Windows. The workflow is automated by [scripts/package-windows-dev.ps1](file:///C:/Users/xt/Documents/Codex/KDFT-agy-worktrees/urgent-registry-mft/scripts/package-windows-dev.ps1).
 
+For public releases, use [scripts/build-windows-release.ps1](../scripts/build-windows-release.ps1) instead: it targets the MSVC toolchain, embeds Windows version metadata, optionally applies an Authenticode signature, and writes checksums. See [WINDOWS_RELEASE_SIGNING.md](WINDOWS_RELEASE_SIGNING.md).
+
 ---
 
 ## 1. Architectural Roles: Workbench vs. Desktop

@@ -55,6 +55,7 @@ docs/*
 !docs/STANDALONE_DESKTOP_ARCHITECTURE.md
 !docs/LOCAL_FORENSIC_AI.md
 !docs/WINDOWS_DEV_PACKAGING.md
+!docs/WINDOWS_RELEASE_SIGNING.md
 !docs/AGY_FUNCTIONAL_WORKBENCH_HANDOFF.md
 !docs/schemas/
 !docs/schemas/forensic-ai-response.schema.json

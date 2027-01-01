@@ -27,3 +27,7 @@ rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
+
+# PE VERSIONINFO for kdft-desktop.exe (see build.rs and crates/kdft-version-info).
+[build-dependencies]
+kdft-version-info = { path = "../kdft-version-info" }

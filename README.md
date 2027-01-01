@@ -171,14 +171,24 @@ Windows x64, Linux x64, macOS Apple Silicon, and macOS Intel.
 Production crates forbid unsafe Rust. The release workflow repeats formatting, linting,
 tests, and dependency auditing before it builds platform packages and publishes checksums.
 
+### Windows release builds and code signing
+
+Every Windows executable embeds `VERSIONINFO` (product name, description, publisher,
+version), and `scripts/build-windows-release.ps1` produces a clean
+`x86_64-pc-windows-msvc` release build with SHA-256 checksums and optional Authenticode
+signing through `signtool` or Azure Trusted Signing. Signing settings are read only from
+environment variables. See [docs/WINDOWS_RELEASE_SIGNING.md](docs/WINDOWS_RELEASE_SIGNING.md),
+which also covers submitting a wrongly detected build to Microsoft.
+
 ## Repository layout
 
 - `crates/kdft-case` — case database, evidence readers, indexing, processors, and reports
 - `crates/kdft-ui` — local HTTP workbench
 - `crates/kdft-cli` — command-line interface
+- `crates/kdft-version-info` — build-time Windows `VERSIONINFO` metadata
 - `crates/*-vendored` — bounded, documented patches to upstream parsers
 - `schemas` — case-database schema
-- `scripts` — non-destructive demonstration utilities
+- `scripts` — non-destructive build and demonstration utilities
 - `testdata` — small synthetic fixtures used by automated tests
 
 ## Security and privacy

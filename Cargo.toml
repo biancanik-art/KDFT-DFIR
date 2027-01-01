@@ -14,6 +14,7 @@ members = [
     "crates/kdft-desktop",
     "crates/kdft-desktop-core",
     "crates/kdft-ui",
+    "crates/kdft-version-info",
 ]
 
 [workspace.package]
@@ -69,6 +70,10 @@ vdi = "0.2.0"
 zeroize = { version = "1.8", features = ["serde"] }
 zip = { version = "=9.0.5", default-features = false, features = ["deflate"] }
 xpress-huffman = { version = "=0.1.2", features = ["std"] }
+# Embeds PE VERSIONINFO (product name, description, publisher, version) into
+# the Windows executables so SmartScreen/Defender see a identified program
+# instead of an unnamed binary. Windows-only build dependency.
+winresource = "0.1"
 
 [patch.crates-io]
 # The vendored EWF reader uses bounded cumulative allocation while supporting

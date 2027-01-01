@@ -1,0 +1,14 @@
+[package]
+name = "kdft-version-info"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+# Build-time helper only: consumed from the executables' build scripts.
+path = "src/lib.rs"
+
+# Windows-only: the resource compiler wrapper is not needed elsewhere.
+[target.'cfg(windows)'.dependencies]
+winresource.workspace = true

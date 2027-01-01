@@ -21,3 +21,7 @@ serde_json.workspace = true
 flate2.workspace = true
 kdft-case = { path = "../kdft-case", features = ["test-fixtures"] }
 rusqlite = { workspace = true }
+
+# PE VERSIONINFO for kdft.exe (see build.rs and crates/kdft-version-info).
+[build-dependencies]
+kdft-version-info = { path = "../kdft-version-info" }

@@ -38,6 +38,7 @@ jobs:
           -p kdft-desktop
           -p kdft-desktop-core
           -p kdft-ui
+          -p kdft-version-info
           --
           -D warnings
           -D clippy::panic
