@@ -99,6 +99,42 @@ complete native JSON (potentially large/sensitive). Verified coordinates are sho
 `--export-csv-dir` remains the collected-triage bundle route; use `evtx export` for an
 explicit normalized EVTX dataset. See `kdft evtx list --help` and `kdft evtx export --help`.
 
+### Inspect a disk without a case database
+
+Run `kdft evidence partitions --path disk.E01 --json` on the first segment
+or a supported disk image. This uses the workbench's live volume reader.
+Offsets and sizes are in bytes. Partition numbers follow KDFT's displayed
+ordering. A null partition number denotes a whole-image filesystem, which
+does not establish the presence of a partition table. An empty result fails
+with a diagnostic. Volume discovery does not verify acquisition integrity.
+
+Run `kdft evidence inspect --path disk.E01 --json` for a geometry-focused
+report: partition table scheme, hidden/recovery partitions, LVM2 physical
+volumes and logical volumes, APFS/Btrfs containers, BitLocker/LUKS
+encryption headers, and unallocated gaps. Both commands are strictly
+read-only: no case is created, nothing is written to the source, and JSON
+goes to stdout while diagnostics go to stderr. Plain ZIP archives (such as
+Binalyze `.ppc` triage containers) are reported as archives rather than
+disk images; collect the triage folder itself with
+`kdft evidence add --kind collected-triage` to index its contents.
+
+### Time-bounded Deep Search
+
+`kdft search deep` accepts `--from-utc <RFC3339>` and `--to-utc <RFC3339>`
+(inclusive; either may be omitted for an open-ended window, and timezone
+offsets are converted to UTC). A hit matches when any of its recorded evidence
+timestamps—the same fields the Timeline view uses—falls inside the window:
+
+~~~powershell
+kdft search deep --case case.kdft.sqlite --query invoice --from-utc 2026-03-01T00:00:00Z --to-utc 2026-03-31T23:59:59Z --json
+~~~
+
+Hits that carry no evidence timestamp are never dropped silently: they are
+returned by default and counted in the JSON summary's `timeframe` block
+(`undated_results_returned`). Pass `--exclude-undated` to leave them out;
+it requires at least one bound. Malformed or inverted bounds are rejected
+before any output is written.
+
 ## Build from source
 
 Install the current stable Rust toolchain from [rustup.rs](https://rustup.rs/), then:
@@ -157,21 +193,3 @@ recovered files, local notes, and build output.
 KDFT-DFIR is licensed under the [Apache License 2.0](LICENSE). Vendored components retain
 their original licenses and notices; see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
 
-### Inspect a disk without a case database
-
-Run `kdft evidence partitions --path disk.E01 --json` on the first segment
-or a supported disk image. This uses the workbench's live volume reader.
-Offsets and sizes are in bytes. Partition numbers follow KDFT's displayed
-ordering. A null partition number denotes a whole-image filesystem, which
-does not establish the presence of a partition table. An empty result fails
-with a diagnostic. Volume discovery does not verify acquisition integrity.
-
-Run `kdft evidence inspect --path disk.E01 --json` for a geometry-focused
-report: partition table scheme, hidden/recovery partitions, LVM2 physical
-volumes and logical volumes, APFS/Btrfs containers, BitLocker/LUKS
-encryption headers, and unallocated gaps. Both commands are strictly
-read-only: no case is created, nothing is written to the source, and JSON
-goes to stdout while diagnostics go to stderr. Plain ZIP archives (such as
-Binalyze `.ppc` triage containers) are reported as archives rather than
-disk images; collect the triage folder itself with
-`kdft evidence add --kind collected-triage` to index its contents.
