@@ -597,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "bitlocker-decrypt"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "bitlocker-core",
  "thiserror 2.0.21",
@@ -2672,7 +2672,7 @@ dependencies = [
 
 [[package]]
 name = "kdft-ai-broker"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "chrono",
  "clap",
@@ -2684,7 +2684,7 @@ dependencies = [
 
 [[package]]
 name = "kdft-case"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2725,7 +2725,7 @@ dependencies = [
 
 [[package]]
 name = "kdft-cli"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2740,7 +2740,7 @@ dependencies = [
 
 [[package]]
 name = "kdft-desktop"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2758,7 +2758,7 @@ dependencies = [
 
 [[package]]
 name = "kdft-desktop-core"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2773,7 +2773,7 @@ dependencies = [
 
 [[package]]
 name = "kdft-ui"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "chrono",
