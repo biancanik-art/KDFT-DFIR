@@ -1751,7 +1751,7 @@ fn is_recycle_bin_i_file(name: &str, path: &str) -> bool {
     if !normalized.contains("/$recycle.bin/") && !normalized.contains("/recycle.bin/") {
         return false;
     }
-    let filename = normalized.split('/').last().unwrap_or(name);
+    let filename = normalized.split('/').next_back().unwrap_or(name);
     filename.starts_with("$i")
 }
 

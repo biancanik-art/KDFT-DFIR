@@ -149,7 +149,7 @@ pub fn parse_recycle_bin_buffer(
     let original_filename = original_path
         .replace('\\', "/")
         .split('/')
-        .last()
+        .next_back()
         .map(|s| s.to_string())
         .unwrap_or_else(|| original_path.clone());
 

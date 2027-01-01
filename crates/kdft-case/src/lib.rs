@@ -38860,7 +38860,7 @@ mod disk_inspect_tests {
 
         let report = inspect_image_disk(ppc.path()).unwrap();
         assert_eq!(report.format, "binalyze_ppc_zip");
-        assert!(report.is_disk_image == false);
+        assert!(!report.is_disk_image);
         assert_eq!(report.image_format, "binalyze_ppc_zip");
         assert_eq!(report.partition_table_type, "none");
         assert!(report.partitions.is_empty());
